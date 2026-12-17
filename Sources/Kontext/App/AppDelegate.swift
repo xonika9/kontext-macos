@@ -21,6 +21,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let popover = NSPopover()
     private var statusItem: NSStatusItem?
     private var updater: (any UpdateStarting)?
+    private var updaterStartup: Task<Void, Never>?
+    private var isTerminating = false
 
     override convenience init() {
         self.init(
@@ -63,9 +65,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         _ = notification
         prepareSupportDirectory()
+        configureMainMenu()
         configurePopover()
         configureStatusItem()
-        startUpdater()
+        scheduleUpdaterStartup()
         registerExtensionIfNeeded()
 
         SingleInstanceGate.shared.onActivationRequest = { [weak self] in
@@ -87,6 +90,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         _ = notification
+        cancelUpdaterStartup()
         popover.performClose(nil)
         statusItem = nil
     }
@@ -123,22 +127,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         )
     }
 
-    private func startUpdater() {
+    private func scheduleUpdaterStartup() {
+        guard !isTerminating, updater == nil, updaterStartup == nil else {
+            return
+        }
         guard Self.isUpdaterConfigured(info: Bundle.main.infoDictionary ?? [:]) else {
             // Unbundled development builds have no feed or key configured.
             return
         }
         updates.beginPreparing()
-        let service = SparkleUpdaterService { [weak self] report in
-            self?.updates.handle(report)
+        updaterStartup = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled, !self.isTerminating else {
+                return
+            }
+            self.updaterStartup = nil
+            let service = SparkleUpdaterService { [weak self] report in
+                guard let self, !self.isTerminating else { return }
+                self.updates.handle(report)
+            }
+            do {
+                try service.start()
+                self.updater = service
+                self.updates.attach(service)
+            } catch {
+                self.updates.startupFailed()
+            }
         }
-        do {
-            try service.start()
-            updater = service
-            updates.attach(service)
-        } catch {
-            updates.startupFailed()
-        }
+    }
+
+    private func cancelUpdaterStartup() {
+        isTerminating = true
+        updaterStartup?.cancel()
+        updaterStartup = nil
+    }
+
+    func makeMainMenu() -> NSMenu {
+        let mainMenu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu(title: "Kontext")
+
+        let settingsItem = NSMenuItem(
+            title: Self.localized("menu.settings", fallback: "Settings…"),
+            action: #selector(openSettingsFromMenu),
+            keyEquivalent: ","
+        )
+        settingsItem.target = self
+        appMenu.addItem(settingsItem)
+
+        appMenu.addItem(.separator())
+
+        let quitItem = NSMenuItem(
+            title: Self.localized("menu.quit", fallback: "Quit"),
+            action: #selector(quitFromMenu),
+            keyEquivalent: "q"
+        )
+        quitItem.target = self
+        appMenu.addItem(quitItem)
+
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+        return mainMenu
+    }
+
+    private func configureMainMenu() {
+        NSApplication.shared.mainMenu = makeMainMenu()
     }
 
     static func isUpdaterConfigured(info: [String: Any]) -> Bool {
@@ -328,7 +380,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(
-            title: Self.localized("menu.quit", fallback: "Quit Kontext"),
+            title: Self.localized("menu.quit", fallback: "Quit"),
             action: #selector(quitFromMenu),
             keyEquivalent: "q"
         )

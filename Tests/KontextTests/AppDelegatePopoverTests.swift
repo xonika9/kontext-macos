@@ -23,6 +23,17 @@ final class AppDelegatePopoverTests: XCTestCase {
         XCTAssertEqual(AppDelegate.statusItemClickAction(for: event), .showContextMenu)
     }
 
+    func testMainMenuWiresSettingsAndQuitShortcuts() throws {
+        let delegate = AppDelegate()
+        let mainMenu = delegate.makeMainMenu()
+        let appSubmenu = try XCTUnwrap(mainMenu.items.first?.submenu)
+        let shortcuts = appSubmenu.items.compactMap { item -> String? in
+            item.keyEquivalent.isEmpty ? nil : item.keyEquivalent
+        }
+        XCTAssertEqual(shortcuts, [",", "q"])
+        XCTAssertTrue(appSubmenu.items.filter { !$0.isSeparatorItem }.allSatisfy { $0.target === delegate })
+    }
+
     private func makeMouseEvent(
         type: NSEvent.EventType,
         modifiers: NSEvent.ModifierFlags

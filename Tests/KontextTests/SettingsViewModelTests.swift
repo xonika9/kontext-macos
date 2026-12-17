@@ -261,7 +261,7 @@ final class SettingsViewModelTests: XCTestCase {
         let model = fixture.makeModel()
 
         XCTAssertTrue(model.loginItemRequiresApproval)
-        XCTAssertFalse(model.launchAtLogin)
+        XCTAssertTrue(model.launchAtLogin)
 
         model.openLoginItemSettings()
         XCTAssertEqual(fixture.loginItemService.openSettingsCallCount, 1)

@@ -102,7 +102,7 @@ final class SettingsViewModel {
     }
 
     var launchAtLogin: Bool {
-        loginItemStatus == .enabled
+        loginItemStatus == .enabled || loginItemStatus == .requiresApproval
     }
 
     var loginItemRequiresApproval: Bool {

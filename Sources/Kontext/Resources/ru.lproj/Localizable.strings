@@ -4,7 +4,7 @@
 
 "menuBar.tooltip" = "Kontext — действия в Finder";
 "menu.settings" = "Настройки…";
-"menu.quit" = "Завершить Kontext";
+"menu.quit" = "Выход";
 
 "popover.subtitle" = "Меню в Finder";
 

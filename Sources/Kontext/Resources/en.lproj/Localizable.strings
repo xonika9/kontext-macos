@@ -4,7 +4,7 @@
 
 "menuBar.tooltip" = "Kontext — Finder actions";
 "menu.settings" = "Settings…";
-"menu.quit" = "Quit Kontext";
+"menu.quit" = "Quit";
 
 "popover.subtitle" = "Finder context menu";
 

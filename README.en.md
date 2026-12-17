@@ -40,7 +40,7 @@ Keep Kontext in Applications: updates cannot be installed from a mounted disk im
 
 ## Usage
 
-The Kontext icon appears in the menu bar. Left-clicking opens the popover anchored under the icon; right-clicking (or Control-clicking) opens a short context menu with the version, "Settings…" and "Quit Kontext".
+The Kontext icon appears in the menu bar. Left-clicking opens the popover anchored under the icon; right-clicking (or Control-clicking) opens a short context menu with the version, "Settings…" and "Quit".
 
 In Finder, right-click a file, a folder, several selected items or empty space inside a folder:
 

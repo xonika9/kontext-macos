@@ -456,7 +456,7 @@ struct SettingsView: View {
 
             Spacer()
 
-            Button(text("menu.quit", "Quit Kontext")) {
+            Button(text("menu.quit", "Quit")) {
                 onQuit()
             }
             .buttonStyle(QuietQuitButtonStyle())
