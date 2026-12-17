@@ -300,6 +300,197 @@ final class SingleInstanceGateTests: XCTestCase {
     }
 }
 
+final class DistributedActivationChannelTests: XCTestCase {
+    func testForwardedURLUsesPrivateQueueFileAndPayloadFreeNotification() throws {
+        let pendingDirectory = makePendingDirectory()
+        let spy = NotificationCenterSpy()
+        let primaryChannel = DistributedActivationChannel(
+            name: Notification.Name("test.activate"),
+            forwardedURLName: KontextConstants.forwardedURLNotification,
+            center: spy,
+            pendingURLsDirectory: pendingDirectory
+        )
+        let recorder = URLRecorder()
+        primaryChannel.observeForwardedURLs { url in
+            recorder.append(url)
+        }
+        XCTAssertTrue(spy.postedNotifications.isEmpty)
+        XCTAssertTrue(recorder.urls.isEmpty)
+
+        let secondaryChannel = DistributedActivationChannel(
+            name: Notification.Name("test.activate"),
+            forwardedURLName: KontextConstants.forwardedURLNotification,
+            center: spy,
+            pendingURLsDirectory: pendingDirectory
+        )
+        let url = URL(
+            string: "kontext://run?action=createFile&token=secret-token&target=%2Ftmp&template=md"
+        )!
+        secondaryChannel.postForwardedURL(url)
+
+        XCTAssertEqual(spy.postedNotifications.count, 1)
+        let posted = try XCTUnwrap(spy.postedNotifications.first)
+        XCTAssertEqual(posted.name, KontextConstants.forwardedURLNotification)
+        XCTAssertNil(posted.object)
+        XCTAssertNil(posted.userInfo, "Forwarded URL notifications must not carry the URL or IPC token")
+        XCTAssertTrue(posted.deliverImmediately)
+        XCTAssertTrue(recorder.urls.isEmpty, "Delivery happens only after the notification arrives")
+
+        let entries = try FileManager.default.contentsOfDirectory(
+            at: pendingDirectory,
+            includingPropertiesForKeys: nil
+        )
+        XCTAssertEqual(entries.count, 1)
+        let pendingFile = try XCTUnwrap(entries.first)
+        XCTAssertEqual(pendingFile.pathExtension, "url")
+        XCTAssertNotNil(UUID(uuidString: pendingFile.deletingPathExtension().lastPathComponent))
+        let fileAttributes = try FileManager.default.attributesOfItem(atPath: pendingFile.path)
+        XCTAssertEqual((fileAttributes[.posixPermissions] as? NSNumber)?.uint16Value, 0o600)
+        XCTAssertEqual(try String(contentsOf: pendingFile, encoding: .utf8), url.absoluteString)
+
+        let directoryAttributes = try FileManager.default.attributesOfItem(atPath: pendingDirectory.path)
+        XCTAssertEqual((directoryAttributes[.posixPermissions] as? NSNumber)?.uint16Value, 0o700)
+
+        spy.deliver(KontextConstants.forwardedURLNotification)
+        XCTAssertEqual(recorder.urls, [url])
+        XCTAssertTrue(
+            try FileManager.default.contentsOfDirectory(atPath: pendingDirectory.path).isEmpty,
+            "Pending URL files must be removed after delivery"
+        )
+    }
+
+    func testPreExistingPendingURLsAreDrainedOnStartupWithoutNotification() throws {
+        let pendingDirectory = makePendingDirectory()
+        let queue = ForwardedURLQueue(directoryURL: pendingDirectory)
+        let url = URL(string: "kontext://run?action=copyPath&token=abc&target=%2Ftmp")!
+        try queue.enqueue(url)
+
+        let spy = NotificationCenterSpy()
+        let channel = DistributedActivationChannel(
+            name: Notification.Name("test.activate"),
+            forwardedURLName: KontextConstants.forwardedURLNotification,
+            center: spy,
+            pendingURLsDirectory: pendingDirectory
+        )
+        let recorder = URLRecorder()
+        channel.observeForwardedURLs { url in
+            recorder.append(url)
+        }
+
+        XCTAssertEqual(recorder.urls, [url])
+        XCTAssertTrue(spy.postedNotifications.isEmpty)
+        XCTAssertTrue(
+            try FileManager.default.contentsOfDirectory(atPath: pendingDirectory.path).isEmpty
+        )
+    }
+
+    private func makePendingDirectory() -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kontext-pending-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("pending-urls", isDirectory: true)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: directory.deletingLastPathComponent())
+        }
+        return directory
+    }
+}
+
+private final class URLRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [URL] = []
+
+    func append(_ url: URL) {
+        lock.lock()
+        recorded.append(url)
+        lock.unlock()
+    }
+
+    var urls: [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recorded
+    }
+}
+
+private final class NotificationCenterSpy: InstanceNotificationCenter, @unchecked Sendable {
+    struct PostedNotification {
+        let name: Notification.Name
+        let object: String?
+        let userInfo: [AnyHashable: Any]?
+        let deliverImmediately: Bool
+    }
+
+    private final class ObservationToken: NSObject {}
+
+    private struct ObserverEntry {
+        let name: Notification.Name?
+        let handler: @Sendable (Notification) -> Void
+    }
+
+    private let lock = NSLock()
+    private var observers: [ObjectIdentifier: ObserverEntry] = [:]
+    private var posted: [PostedNotification] = []
+
+    var postedNotifications: [PostedNotification] {
+        lock.lock()
+        defer { lock.unlock() }
+        return posted
+    }
+
+    func addObserver(
+        forName name: Notification.Name?,
+        object: Any?,
+        queue: OperationQueue?,
+        using block: @escaping @Sendable (Notification) -> Void
+    ) -> any NSObjectProtocol {
+        let token = ObservationToken()
+        lock.lock()
+        observers[ObjectIdentifier(token)] = ObserverEntry(name: name, handler: block)
+        lock.unlock()
+        return token
+    }
+
+    func removeObserver(_ observer: Any) {
+        guard let token = observer as? ObservationToken else {
+            return
+        }
+        lock.lock()
+        observers.removeValue(forKey: ObjectIdentifier(token))
+        lock.unlock()
+    }
+
+    func postNotificationName(
+        _ name: Notification.Name,
+        object: String?,
+        userInfo: [AnyHashable: Any]?,
+        deliverImmediately: Bool
+    ) {
+        lock.lock()
+        posted.append(
+            PostedNotification(
+                name: name,
+                object: object,
+                userInfo: userInfo,
+                deliverImmediately: deliverImmediately
+            )
+        )
+        lock.unlock()
+    }
+
+    func deliver(_ name: Notification.Name) {
+        lock.lock()
+        let handlers = observers.values
+            .filter { $0.name == nil || $0.name == name }
+            .map(\.handler)
+        lock.unlock()
+
+        let notification = Notification(name: name, object: nil, userInfo: nil)
+        for handler in handlers {
+            handler(notification)
+        }
+    }
+}
+
 private final class SleepRecorder: @unchecked Sendable {
     private let mutex = NSLock()
     private var recorded: [Duration] = []

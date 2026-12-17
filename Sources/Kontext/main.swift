@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import KontextCore
@@ -9,9 +10,18 @@ earlyURLInterceptor.install()
 
 switch SingleInstanceGate.shared.claimSession() {
 case .secondary:
-    // A copy that is giving up the session may still receive the URL that
-    // launched it; wait briefly, then hand any captured URL to the owner.
-    RunLoop.current.run(until: Date().addingTimeInterval(0.35))
+    // Initialize the application so LaunchServices can check in and deliver
+    // any kAEGetURL event that launched this copy, then wait briefly for it
+    // and hand whatever arrived to the running owner.
+    _ = NSApplication.shared
+    let deadline = Date().addingTimeInterval(0.35)
+    while !earlyURLInterceptor.hasBufferedURLs {
+        let remaining = deadline.timeIntervalSinceNow
+        if remaining <= 0 {
+            break
+        }
+        RunLoop.current.run(until: Date().addingTimeInterval(min(0.02, remaining)))
+    }
     for url in earlyURLInterceptor.drainBufferedURLs() {
         SingleInstanceGate.shared.forwardURLToPrimary(url)
     }

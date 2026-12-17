@@ -41,7 +41,7 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
     }
 
     private func invalidateCachedState() {
-        configStore = KontextConfigStore()
+        configStore.invalidateCacheStamp()
         lastTemplatesSnapshot = []
     }
 
@@ -231,7 +231,36 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
         }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
-        NSWorkspace.shared.open(url, configuration: configuration) { _, _ in }
+        if let hostAppURL = Self.enclosingHostAppURL(
+            forExtensionBundleAt: Bundle(for: KontextFinderSync.self).bundleURL
+        ) {
+            NSWorkspace.shared.open(
+                [url],
+                withApplicationAt: hostAppURL,
+                configuration: configuration
+            ) { _, _ in }
+        } else {
+            NSWorkspace.shared.open(url, configuration: configuration) { _, _ in }
+        }
+    }
+
+    static func enclosingHostAppURL(
+        forExtensionBundleAt bundleURL: URL,
+        fileManager: FileManager = .default
+    ) -> URL? {
+        let candidate = bundleURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        guard candidate.pathExtension == "app" else {
+            return nil
+        }
+        var isDirectory: ObjCBool = false
+        guard fileManager.fileExists(atPath: candidate.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            return nil
+        }
+        return candidate
     }
 
     private static func mapMenuKind(_ menuKind: FIMenuKind) -> MenuKind? {

@@ -187,7 +187,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        settings.refreshExtensionStatus()
 
         let header = NSMenuItem(
             title: AppMetadata.menuHeader,
@@ -240,6 +239,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         quitItem.target = self
         menu.addItem(quitItem)
+
+        settings.refreshExtensionStatus()
     }
 
     private func extensionStatusMenuTitle() -> String {

@@ -125,6 +125,187 @@ enum InstanceIdentity {
     }
 }
 
+protocol InstanceNotificationCenter: AnyObject {
+    func addObserver(
+        forName name: Notification.Name?,
+        object: Any?,
+        queue: OperationQueue?,
+        using block: @escaping @Sendable (Notification) -> Void
+    ) -> any NSObjectProtocol
+    func removeObserver(_ observer: Any)
+    func postNotificationName(
+        _ name: Notification.Name,
+        object: String?,
+        userInfo: [AnyHashable: Any]?,
+        deliverImmediately: Bool
+    )
+}
+
+extension DistributedNotificationCenter: InstanceNotificationCenter {}
+
+/// Private on-disk queue for `kontext://` URLs handed from a short-lived
+/// secondary instance to the session owner. Distributed notifications carry
+/// no payload, so the IPC token never crosses the notification bus.
+final class ForwardedURLQueue: @unchecked Sendable {
+    enum QueueError: Error {
+        case unavailableQueueDirectory
+        case writeFailed
+    }
+
+    private let directoryURL: URL
+    private let fileManager: FileManager
+    private let lock = NSLock()
+
+    init(
+        directoryURL: URL = KontextConstants.pendingURLsDirectoryURL(),
+        fileManager: FileManager = .default
+    ) {
+        self.directoryURL = directoryURL
+        self.fileManager = fileManager
+    }
+
+    func enqueue(_ url: URL) throws {
+        lock.lock()
+        defer { lock.unlock() }
+
+        try prepareDirectory()
+        let identifier = UUID().uuidString
+        let tempURL = directoryURL.appendingPathComponent(".\(identifier).tmp", isDirectory: false)
+        let finalURL = directoryURL.appendingPathComponent("\(identifier).url", isDirectory: false)
+        let data = Data(url.absoluteString.utf8)
+
+        let descriptor = open(
+            tempURL.path,
+            O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+            0o600
+        )
+        guard descriptor >= 0 else {
+            throw QueueError.writeFailed
+        }
+        var shouldRemoveTemp = true
+        defer {
+            if shouldRemoveTemp {
+                unlink(tempURL.path)
+            }
+        }
+
+        guard fchmod(descriptor, 0o600) == 0, Self.writeAll(data, to: descriptor) else {
+            close(descriptor)
+            throw QueueError.writeFailed
+        }
+        close(descriptor)
+
+        guard rename(tempURL.path, finalURL.path) == 0 else {
+            throw QueueError.writeFailed
+        }
+        shouldRemoveTemp = false
+    }
+
+    func drain() -> [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let resourceKeys: Set<URLResourceKey> = [
+            .isRegularFileKey,
+            .isSymbolicLinkKey,
+            .creationDateKey
+        ]
+        guard let entries = try? fileManager.contentsOfDirectory(
+            at: directoryURL,
+            includingPropertiesForKeys: Array(resourceKeys),
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        let sortedEntries = entries
+            .filter { $0.pathExtension == "url" }
+            .sorted { lhs, rhs in
+                let lhsValues = try? lhs.resourceValues(forKeys: resourceKeys)
+                let rhsValues = try? rhs.resourceValues(forKeys: resourceKeys)
+                let lhsDate = lhsValues?.creationDate ?? .distantPast
+                let rhsDate = rhsValues?.creationDate ?? .distantPast
+                if lhsDate != rhsDate {
+                    return lhsDate < rhsDate
+                }
+                return lhs.lastPathComponent < rhs.lastPathComponent
+            }
+
+        var urls: [URL] = []
+        for entry in sortedEntries {
+            let values = try? entry.resourceValues(forKeys: resourceKeys)
+            if values?.isRegularFile == true, values?.isSymbolicLink != true,
+               let data = try? Data(contentsOf: entry),
+               let string = String(data: data, encoding: .utf8),
+               let url = URL(string: string),
+               url.scheme?.lowercased() == KontextConstants.urlScheme {
+                urls.append(url)
+            }
+            try? fileManager.removeItem(at: entry)
+        }
+        return urls
+    }
+
+    private func prepareDirectory() throws {
+        var isDirectory: ObjCBool = false
+        if fileManager.fileExists(atPath: directoryURL.path, isDirectory: &isDirectory) {
+            guard isDirectory.boolValue else {
+                throw QueueError.unavailableQueueDirectory
+            }
+            let values = try? directoryURL.resourceValues(
+                forKeys: [.isDirectoryKey, .isSymbolicLinkKey]
+            )
+            guard values?.isDirectory == true, values?.isSymbolicLink != true else {
+                throw QueueError.unavailableQueueDirectory
+            }
+        } else {
+            do {
+                try fileManager.createDirectory(
+                    at: directoryURL,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+            } catch {
+                throw QueueError.unavailableQueueDirectory
+            }
+        }
+        do {
+            try fileManager.setAttributes(
+                [.posixPermissions: 0o700],
+                ofItemAtPath: directoryURL.path
+            )
+        } catch {
+            throw QueueError.unavailableQueueDirectory
+        }
+    }
+
+    private static func writeAll(_ data: Data, to descriptor: Int32) -> Bool {
+        guard !data.isEmpty else {
+            return true
+        }
+        return data.withUnsafeBytes { rawBuffer -> Bool in
+            guard let baseAddress = rawBuffer.bindMemory(to: UInt8.self).baseAddress else {
+                return false
+            }
+            var offset = 0
+            while offset < rawBuffer.count {
+                let written = write(descriptor, baseAddress + offset, rawBuffer.count - offset)
+                if written < 0 {
+                    if errno == EINTR {
+                        continue
+                    }
+                    return false
+                }
+                if written == 0 {
+                    return false
+                }
+                offset += written
+            }
+            return true
+        }
+    }
+}
+
 /// Message channel between a copy that is starting up and the copy that is
 /// already running. Extracted as a protocol so the decision logic can be
 /// exercised without touching the real per-session notification bus.
@@ -138,18 +319,21 @@ protocol InstanceActivationChannel: AnyObject {
 final class DistributedActivationChannel: InstanceActivationChannel {
     private let name: Notification.Name
     private let forwardedURLName: Notification.Name
-    private let center: DistributedNotificationCenter
+    private let center: any InstanceNotificationCenter
+    private let pendingURLs: ForwardedURLQueue
     private var activationObserver: (any NSObjectProtocol)?
     private var forwardedURLObserver: (any NSObjectProtocol)?
 
     init(
         name: Notification.Name,
         forwardedURLName: Notification.Name = KontextConstants.forwardedURLNotification,
-        center: DistributedNotificationCenter = .default()
+        center: any InstanceNotificationCenter = DistributedNotificationCenter.default(),
+        pendingURLsDirectory: URL = KontextConstants.pendingURLsDirectoryURL()
     ) {
         self.name = name
         self.forwardedURLName = forwardedURLName
         self.center = center
+        self.pendingURLs = ForwardedURLQueue(directoryURL: pendingURLsDirectory)
     }
 
     deinit {
@@ -181,24 +365,30 @@ final class DistributedActivationChannel: InstanceActivationChannel {
     }
 
     func observeForwardedURLs(_ handler: @escaping @Sendable (URL) -> Void) {
+        let pendingURLs = pendingURLs
+        let deliverPendingURLs: @Sendable () -> Void = {
+            for url in pendingURLs.drain() {
+                handler(url)
+            }
+        }
         forwardedURLObserver = center.addObserver(
             forName: forwardedURLName,
             object: nil,
             queue: .main
-        ) { notification in
-            guard let string = notification.userInfo?["url"] as? String,
-                  let url = URL(string: string) else {
-                return
-            }
-            handler(url)
+        ) { _ in
+            deliverPendingURLs()
         }
+        deliverPendingURLs()
     }
 
     func postForwardedURL(_ url: URL) {
+        guard (try? pendingURLs.enqueue(url)) != nil else {
+            return
+        }
         center.postNotificationName(
             forwardedURLName,
             object: nil,
-            userInfo: ["url": url.absoluteString],
+            userInfo: nil,
             deliverImmediately: true
         )
     }

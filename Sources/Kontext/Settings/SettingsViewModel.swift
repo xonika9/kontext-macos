@@ -3,7 +3,7 @@ import Foundation
 import KontextCore
 import Observation
 
-protocol FinderExtensionManaging: AnyObject {
+protocol FinderExtensionManaging: AnyObject, Sendable {
     func currentStatus() -> FinderExtensionManager.Status
     func registerAndEnable(appBundleURL: URL) throws
     func openExtensionSettings()
@@ -61,6 +61,7 @@ final class SettingsViewModel {
     @ObservationIgnored private let appBundleURL: URL
     @ObservationIgnored private let bundle: Bundle
     @ObservationIgnored private let fileManager: FileManager
+    @ObservationIgnored private var extensionStatusRefreshTask: Task<Void, Never>?
 
     init(
         configStore: KontextConfigStore = KontextConfigStore(),
@@ -89,8 +90,9 @@ final class SettingsViewModel {
 
         self.actions = configStore.loadCached().actions
         self.isVSCodeInstalled = vsCodeLocator.isInstalled
-        self.extensionStatus = extensionManager.currentStatus()
+        self.extensionStatus = .unknown
         self.loginItemStatus = loginItem.status
+        refreshExtensionStatus()
     }
 
     // MARK: - Display state
@@ -224,8 +226,25 @@ final class SettingsViewModel {
         isVSCodeInstalled = vsCodeLocator.isInstalled
     }
 
-    func refreshExtensionStatus() {
-        extensionStatus = extensionManager.currentStatus()
+    @discardableResult
+    func refreshExtensionStatus() -> Task<Void, Never> {
+        extensionStatusRefreshTask?.cancel()
+        let manager = extensionManager
+        let task = Task { [weak self] in
+            let status = await Task.detached(priority: .utility) {
+                manager.currentStatus()
+            }.value
+            guard !Task.isCancelled else {
+                return
+            }
+            self?.extensionStatus = status
+        }
+        extensionStatusRefreshTask = task
+        return task
+    }
+
+    func waitForExtensionStatusRefresh() async {
+        await extensionStatusRefreshTask?.value
     }
 
     func refreshLoginItemStatus() {

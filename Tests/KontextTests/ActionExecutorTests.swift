@@ -159,6 +159,113 @@ final class ActionExecutorTests: XCTestCase {
         XCTAssertEqual(revealer.revealedBatches, [[first], [second]])
     }
 
+    func testCreateFileUsesExclusiveCreationWhenCopyCollidesAndPreservesExistingFile() throws {
+        let root = try makeTempDirectory()
+        let destination = root.appendingPathComponent("Destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let templatesDirectory = root.appendingPathComponent("Templates", isDirectory: true)
+        try FileManager.default.createDirectory(at: templatesDirectory, withIntermediateDirectories: true)
+        let templateURL = templatesDirectory.appendingPathComponent("Meeting.md")
+        let templateContent = Data("# Agenda\n".utf8)
+        try templateContent.write(to: templateURL)
+
+        let collidingFileManager = CollidingFileManager()
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(
+            revealer: revealer,
+            root: root,
+            templatesDirectory: templatesDirectory,
+            fileManager: collidingFileManager
+        )
+
+        let created = try executor.createFile(
+            destination: destination,
+            templateID: "custom:Meeting.md"
+        )
+
+        XCTAssertEqual(collidingFileManager.collisionCount, 1)
+        XCTAssertEqual(
+            collidingFileManager.simulatedCollisionURL?.lastPathComponent,
+            "Meeting.md"
+        )
+        XCTAssertEqual(created.lastPathComponent, "Meeting 2.md")
+        XCTAssertEqual(try Data(contentsOf: created), templateContent)
+        XCTAssertEqual(
+            try Data(contentsOf: destination.appendingPathComponent("Meeting.md")),
+            Data("concurrent creator".utf8)
+        )
+        XCTAssertEqual(revealer.revealedBatches, [[created]])
+    }
+
+    func testCreateFileNeverOverwritesExistingOrConcurrentlyCreatedFiles() throws {
+        let root = try makeTempDirectory()
+        let destination = root.appendingPathComponent("Destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let existing = destination.appendingPathComponent("Untitled.txt")
+        try Data("existing".utf8).write(to: existing)
+
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(revealer: revealer, root: root)
+        let results = ConcurrentCreationResults()
+
+        DispatchQueue.concurrentPerform(iterations: 8) { _ in
+            do {
+                let created = try executor.createFile(destination: destination, templateID: "txt")
+                results.recordSuccess(created)
+            } catch {
+                results.recordFailure(error)
+            }
+        }
+
+        XCTAssertTrue(results.failures.isEmpty)
+        let createdURLs = results.createdURLs
+        XCTAssertEqual(createdURLs.count, 8)
+        XCTAssertEqual(
+            Set(createdURLs.map(\.lastPathComponent)),
+            Set((2...9).map { "Untitled \($0).txt" }),
+            "Concurrent creations must advance to distinct candidates without overwriting"
+        )
+        XCTAssertEqual(try Data(contentsOf: existing), Data("existing".utf8))
+        let namesOnDisk = try FileManager.default.contentsOfDirectory(atPath: destination.path)
+        XCTAssertEqual(namesOnDisk.count, 9)
+        for url in createdURLs {
+            XCTAssertEqual(try Data(contentsOf: url), Data())
+        }
+        XCTAssertEqual(revealer.revealedBatches.count, 8)
+    }
+
+    func testCreateFileKeepsBuiltInIDsSeparateFromCustomFilesNamedMDAndTXT() throws {
+        let root = try makeTempDirectory()
+        let destination = root.appendingPathComponent("Destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let templatesDirectory = root.appendingPathComponent("Templates", isDirectory: true)
+        try FileManager.default.createDirectory(at: templatesDirectory, withIntermediateDirectories: true)
+        try Data("custom markdown".utf8).write(
+            to: templatesDirectory.appendingPathComponent("md")
+        )
+        try Data("custom text".utf8).write(
+            to: templatesDirectory.appendingPathComponent("txt")
+        )
+
+        let executor = makeExecutor(root: root, templatesDirectory: templatesDirectory)
+
+        let builtInMD = try executor.createFile(destination: destination, templateID: "md")
+        XCTAssertEqual(builtInMD.lastPathComponent, "Untitled.md")
+        XCTAssertEqual(try Data(contentsOf: builtInMD), Data())
+
+        let builtInTXT = try executor.createFile(destination: destination, templateID: "txt")
+        XCTAssertEqual(builtInTXT.lastPathComponent, "Untitled.txt")
+        XCTAssertEqual(try Data(contentsOf: builtInTXT), Data())
+
+        let customMD = try executor.createFile(destination: destination, templateID: "custom:md")
+        XCTAssertEqual(customMD.lastPathComponent, "md")
+        XCTAssertEqual(try Data(contentsOf: customMD), Data("custom markdown".utf8))
+
+        let customTXT = try executor.createFile(destination: destination, templateID: "custom:txt")
+        XCTAssertEqual(customTXT.lastPathComponent, "txt")
+        XCTAssertEqual(try Data(contentsOf: customTXT), Data("custom text".utf8))
+    }
+
     func testCreateFileRejectsNonDirectoryAndMissingDestinations() throws {
         let root = try makeTempDirectory()
         let file = root.appendingPathComponent("plain.txt")
@@ -255,7 +362,8 @@ final class ActionExecutorTests: XCTestCase {
         pasteboard: FakePasteboard = FakePasteboard(),
         revealer: FakeFileRevealer = FakeFileRevealer(),
         root: URL? = nil,
-        templatesDirectory: URL? = nil
+        templatesDirectory: URL? = nil,
+        fileManager: FileManager = .default
     ) -> ActionExecutor {
         let base = root ?? FileManager.default.temporaryDirectory
         let templatesURL = templatesDirectory ?? base.appendingPathComponent("Templates", isDirectory: true)
@@ -264,7 +372,8 @@ final class ActionExecutorTests: XCTestCase {
             launcher: launcher,
             pasteboard: pasteboard,
             fileRevealer: revealer,
-            templateCatalog: SystemTemplateCatalog(),
+            fileManager: fileManager,
+            templateCatalog: SystemTemplateCatalog(fileManager: fileManager),
             templatesDirectoryURL: templatesURL
         )
     }
@@ -374,5 +483,70 @@ private final class FakeFileRevealer: FileRevealing, @unchecked Sendable {
         mutex.lock()
         recordedBatches.append(urls)
         mutex.unlock()
+    }
+}
+
+private final class CollidingFileManager: FileManager, @unchecked Sendable {
+    private let collisionLock = NSLock()
+    private var didSimulateCollision = false
+    private var recordedCollisionURL: URL?
+    private var recordedCollisionCount = 0
+
+    var simulatedCollisionURL: URL? {
+        collisionLock.lock()
+        defer { collisionLock.unlock() }
+        return recordedCollisionURL
+    }
+
+    var collisionCount: Int {
+        collisionLock.lock()
+        defer { collisionLock.unlock() }
+        return recordedCollisionCount
+    }
+
+    override func copyItem(at srcURL: URL, to dstURL: URL) throws {
+        collisionLock.lock()
+        let shouldCollide = !didSimulateCollision
+        if shouldCollide {
+            didSimulateCollision = true
+            recordedCollisionURL = dstURL
+            recordedCollisionCount += 1
+        }
+        collisionLock.unlock()
+
+        if shouldCollide {
+            try Data("concurrent creator".utf8).write(to: dstURL, options: .withoutOverwriting)
+        }
+        try super.copyItem(at: srcURL, to: dstURL)
+    }
+}
+
+private final class ConcurrentCreationResults: @unchecked Sendable {
+    private let lock = NSLock()
+    private var successes: [URL] = []
+    private var recordedFailures: [Error] = []
+
+    func recordSuccess(_ url: URL) {
+        lock.lock()
+        successes.append(url)
+        lock.unlock()
+    }
+
+    func recordFailure(_ error: Error) {
+        lock.lock()
+        recordedFailures.append(error)
+        lock.unlock()
+    }
+
+    var createdURLs: [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return successes
+    }
+
+    var failures: [Error] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedFailures
     }
 }

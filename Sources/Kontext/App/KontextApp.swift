@@ -69,6 +69,12 @@ final class EarlyURLInterceptor: NSObject, @unchecked Sendable {
         return buffered
     }
 
+    var hasBufferedURLs: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !bufferedURLs.isEmpty
+    }
+
     func drainBufferedURLs() -> [URL] {
         lock.lock()
         defer { lock.unlock() }

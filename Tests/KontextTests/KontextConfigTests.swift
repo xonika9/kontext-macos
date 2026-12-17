@@ -167,6 +167,36 @@ final class KontextConfigTests: XCTestCase {
         XCTAssertEqual(reader.loadCached(), second)
     }
 
+    func testInvalidateCacheStampRetainsLastValidConfigThenPicksUpNewConfig() throws {
+        let directory = try makeTempDirectory()
+        let fileURL = directory.appendingPathComponent("config.json")
+        let store = KontextConfigStore(fileURL: fileURL)
+
+        var first = KontextConfig.default
+        first.actions = [
+            ActionEntry(id: .copyPath, isEnabled: true),
+            ActionEntry(id: .openInVSCode, isEnabled: false),
+            ActionEntry(id: .createFile, isEnabled: true)
+        ]
+        try store.save(first)
+        XCTAssertEqual(store.loadCached(), first)
+
+        store.invalidateCacheStamp()
+        try Data("{ temporarily corrupted".utf8).write(to: fileURL)
+        XCTAssertEqual(store.loadCached(), first)
+
+        var second = KontextConfig.default
+        second.actions = [
+            ActionEntry(id: .createFile, isEnabled: false),
+            ActionEntry(id: .copyPath, isEnabled: true),
+            ActionEntry(id: .openInVSCode, isEnabled: true)
+        ]
+        let writer = KontextConfigStore(fileURL: fileURL)
+        try writer.save(second)
+
+        XCTAssertEqual(store.loadCached(), second)
+    }
+
     // MARK: - IPCTokenStore
 
     func testEnsureTokenCreatesValid0600TokenAndReusesIt() throws {

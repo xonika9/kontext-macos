@@ -141,6 +141,15 @@ public final class KontextConfigStore: @unchecked Sendable {
         }
     }
 
+    /// Clears the cached file metadata stamp while keeping the last valid
+    /// config, so the next read re-checks the file and still falls back to
+    /// that config if the file is temporarily unreadable or malformed.
+    public func invalidateCacheStamp() {
+        withLock {
+            cachedStamp = nil
+        }
+    }
+
     /// Writes the config atomically via a temp file in the same directory and a POSIX rename.
     public func save(_ config: KontextConfig) throws {
         try withLock {

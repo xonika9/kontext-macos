@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import KontextCore
 
@@ -177,29 +178,58 @@ final class ActionExecutor: @unchecked Sendable {
             throw ActionExecutorError.templateNotFound(templateID)
         }
 
-        let createdURL = FileTemplateCatalog.nextAvailableURL(
-            in: directory,
-            baseName: template.baseName,
-            fileExtension: template.fileExtension,
-            fileManager: fileManager
-        )
-
-        do {
-            if template.isBuiltIn {
-                try template.content.write(to: createdURL, options: .atomic)
-            } else {
-                let sourceURL = templatesDirectoryURL.appendingPathComponent(
-                    template.fileName,
-                    isDirectory: false
-                )
-                try fileManager.copyItem(at: sourceURL, to: createdURL)
-            }
-        } catch {
-            throw ActionExecutorError.creationFailed(createdURL.path)
-        }
-
+        let createdURL = try createUniqueFile(for: template, in: directory)
         fileRevealer.reveal([createdURL])
         return createdURL
+    }
+
+    private static let maximumCreationAttempts = 100
+
+    private func createUniqueFile(for template: FileTemplate, in directory: URL) throws -> URL {
+        guard template.isBuiltIn || template.sourceURL != nil else {
+            throw ActionExecutorError.creationFailed(directory.path)
+        }
+
+        var lastCandidate = directory
+        for index in 1...Self.maximumCreationAttempts {
+            let candidate = FileTemplateCatalog.candidateURL(
+                in: directory,
+                baseName: template.baseName,
+                fileExtension: template.fileExtension,
+                index: index
+            )
+            lastCandidate = candidate
+            do {
+                if template.isBuiltIn {
+                    try Data().write(to: candidate, options: .withoutOverwriting)
+                } else if let sourceURL = template.sourceURL {
+                    try fileManager.copyItem(at: sourceURL, to: candidate)
+                } else {
+                    throw ActionExecutorError.creationFailed(candidate.path)
+                }
+                return candidate
+            } catch let error as ActionExecutorError {
+                throw error
+            } catch {
+                guard Self.isFileExistsError(error) else {
+                    throw ActionExecutorError.creationFailed(candidate.path)
+                }
+            }
+        }
+        throw ActionExecutorError.creationFailed(lastCandidate.path)
+    }
+
+    private static func isFileExistsError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain,
+           nsError.code == CocoaError.Code.fileWriteFileExists.rawValue {
+            return true
+        }
+        if nsError.domain == NSPOSIXErrorDomain,
+           nsError.code == Int(EEXIST) {
+            return true
+        }
+        return false
     }
 
     func copyPath(targets: [URL]) throws {

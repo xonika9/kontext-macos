@@ -4,20 +4,20 @@ public struct FileTemplate: Equatable, Sendable {
     public let id: String
     public let fileName: String
     public let localizationKey: String?
-    public let content: Data
+    public let sourceURL: URL?
     public let isBuiltIn: Bool
 
     public init(
         id: String,
         fileName: String,
         localizationKey: String?,
-        content: Data,
+        sourceURL: URL?,
         isBuiltIn: Bool
     ) {
         self.id = id
         self.fileName = fileName
         self.localizationKey = localizationKey
-        self.content = content
+        self.sourceURL = sourceURL
         self.isBuiltIn = isBuiltIn
     }
 
@@ -36,19 +36,21 @@ public struct FileTemplate: Equatable, Sendable {
 }
 
 public enum FileTemplateCatalog {
+    public static let customIDPrefix = "custom:"
+
     public static let builtInTemplates: [FileTemplate] = [
         FileTemplate(
             id: "txt",
             fileName: "Untitled.txt",
             localizationKey: "template.txt",
-            content: Data(),
+            sourceURL: nil,
             isBuiltIn: true
         ),
         FileTemplate(
             id: "md",
             fileName: "Untitled.md",
             localizationKey: "template.md",
-            content: Data(),
+            sourceURL: nil,
             isBuiltIn: true
         )
     ]
@@ -76,16 +78,15 @@ public enum FileTemplateCatalog {
             }
             guard let values = try? entry.resourceValues(forKeys: resourceKeys),
                   values.isRegularFile == true,
-                  values.isSymbolicLink != true,
-                  let content = try? Data(contentsOf: entry) else {
+                  values.isSymbolicLink != true else {
                 continue
             }
             customTemplates.append(
                 FileTemplate(
-                    id: name,
+                    id: "\(customIDPrefix)\(name)",
                     fileName: name,
                     localizationKey: nil,
-                    content: content,
+                    sourceURL: entry,
                     isBuiltIn: false
                 )
             )
@@ -108,6 +109,17 @@ public enum FileTemplateCatalog {
         templates.first { $0.id == id }
     }
 
+    public static func candidateURL(
+        in directory: URL,
+        baseName: String,
+        fileExtension: String,
+        index: Int
+    ) -> URL {
+        let stem = index <= 1 ? baseName : "\(baseName) \(index)"
+        let candidateName = fileExtension.isEmpty ? stem : "\(stem).\(fileExtension)"
+        return directory.appendingPathComponent(candidateName, isDirectory: false)
+    }
+
     public static func nextAvailableURL(
         in directory: URL,
         baseName: String,
@@ -116,9 +128,12 @@ public enum FileTemplateCatalog {
     ) -> URL {
         var index = 1
         while true {
-            let stem = index == 1 ? baseName : "\(baseName) \(index)"
-            let candidateName = fileExtension.isEmpty ? stem : "\(stem).\(fileExtension)"
-            let candidate = directory.appendingPathComponent(candidateName, isDirectory: false)
+            let candidate = candidateURL(
+                in: directory,
+                baseName: baseName,
+                fileExtension: fileExtension,
+                index: index
+            )
             if !fileManager.fileExists(atPath: candidate.path) {
                 return candidate
             }

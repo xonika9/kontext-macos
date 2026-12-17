@@ -48,7 +48,7 @@ enum FinderExtensionManagerError: Error, Equatable, Sendable, LocalizedError {
     }
 }
 
-final class FinderExtensionManager {
+final class FinderExtensionManager: @unchecked Sendable {
     enum Status: Equatable, Sendable {
         case enabled
         case disabled
@@ -142,6 +142,15 @@ final class FinderExtensionManager {
         )
     }
 
+    static func registrationMarker(version: String, appBundleURL: URL) -> String {
+        "\(version)|\(appBundleURL.standardizedFileURL.path)"
+    }
+
+    static func shouldPersistRegistrationMarker(for appBundleURL: URL) -> Bool {
+        let path = appBundleURL.standardizedFileURL.path
+        return !path.hasPrefix("/Volumes/") && !path.contains("/AppTranslocation/")
+    }
+
     @discardableResult
     func ensureRegisteredIfNeeded(
         currentVersion: String,
@@ -152,12 +161,16 @@ final class FinderExtensionManager {
         if resolvedEnvironment[Self.smokeSkipRegistrationEnvironmentKey] == "1" {
             return false
         }
-        if userDefaults.string(forKey: Self.lastRegisteredVersionKey) == currentVersion {
+        let bundleURL = appBundleURL.standardizedFileURL
+        let marker = Self.registrationMarker(version: currentVersion, appBundleURL: bundleURL)
+        if userDefaults.string(forKey: Self.lastRegisteredVersionKey) == marker {
             return false
         }
 
-        try registerAndEnable(appBundleURL: appBundleURL)
-        userDefaults.set(currentVersion, forKey: Self.lastRegisteredVersionKey)
+        try registerAndEnable(appBundleURL: bundleURL)
+        if Self.shouldPersistRegistrationMarker(for: bundleURL) {
+            userDefaults.set(marker, forKey: Self.lastRegisteredVersionKey)
+        }
         return true
     }
 

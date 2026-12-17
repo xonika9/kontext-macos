@@ -38,4 +38,8 @@ public enum KontextConstants {
     public static func templatesDirectoryURL() -> URL {
         supportDirectoryURL().appendingPathComponent("Templates", isDirectory: true)
     }
+
+    public static func pendingURLsDirectoryURL() -> URL {
+        supportDirectoryURL().appendingPathComponent("pending-urls", isDirectory: true)
+    }
 }

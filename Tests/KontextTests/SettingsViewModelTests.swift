@@ -130,18 +130,21 @@ final class SettingsViewModelTests: XCTestCase {
 
     // MARK: - Finder extension
 
-    func testRefreshingAndEnablingExtensionUpdatesStatus() throws {
+    func testRefreshingAndEnablingExtensionUpdatesStatus() async throws {
         let fixture = try makeFixture()
         fixture.extensionManager.status = .notRegistered
         fixture.extensionManager.statusAfterRegister = .enabled
         let model = fixture.makeModel()
+        await model.waitForExtensionStatusRefresh()
         XCTAssertEqual(model.extensionStatus, .notRegistered)
 
         fixture.extensionManager.status = .disabled
         model.refreshExtensionStatus()
+        await model.waitForExtensionStatusRefresh()
         XCTAssertEqual(model.extensionStatus, .disabled)
 
         model.reloadExtension()
+        await model.waitForExtensionStatusRefresh()
 
         XCTAssertEqual(fixture.extensionManager.registerCallCount, 1)
         XCTAssertEqual(fixture.extensionManager.lastAppBundleURL, Bundle.main.bundleURL)
@@ -154,13 +157,15 @@ final class SettingsViewModelTests: XCTestCase {
         )
     }
 
-    func testExtensionRegistrationFailureIsReportedAndStatusStillRefreshes() throws {
+    func testExtensionRegistrationFailureIsReportedAndStatusStillRefreshes() async throws {
         let fixture = try makeFixture()
         fixture.extensionManager.status = .notRegistered
         fixture.extensionManager.registerError = StubError(message: "Registration failed")
         let model = fixture.makeModel()
+        await model.waitForExtensionStatusRefresh()
 
         model.reloadExtension()
+        await model.waitForExtensionStatusRefresh()
 
         XCTAssertEqual(model.extensionStatus, .notRegistered)
         XCTAssertEqual(model.extensionErrorMessage, "Registration failed")
@@ -168,9 +173,33 @@ final class SettingsViewModelTests: XCTestCase {
         fixture.extensionManager.registerError = nil
         fixture.extensionManager.statusAfterRegister = .enabled
         model.reloadExtension()
+        await model.waitForExtensionStatusRefresh()
 
         XCTAssertEqual(model.extensionStatus, .enabled)
         XCTAssertNil(model.extensionErrorMessage)
+    }
+
+    func testExtensionStatusRefreshIsOffMainActorAndDoesNotBlock() async throws {
+        let fixture = try makeFixture()
+        fixture.extensionManager.status = .enabled
+        let gate = DispatchSemaphore(value: 0)
+        fixture.extensionManager.queryGate = gate
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
+            gate.signal()
+        }
+        let model = fixture.makeModel()
+
+        XCTAssertEqual(
+            model.extensionStatus,
+            .unknown,
+            "Cached status is returned immediately while the status query is still pending"
+        )
+        await model.waitForExtensionStatusRefresh()
+        XCTAssertEqual(model.extensionStatus, .enabled)
+        XCTAssertFalse(
+            try XCTUnwrap(fixture.extensionManager.lastQueryWasOnMainThread),
+            "Status queries must run off the main thread"
+        )
     }
 
     func testOpenExtensionSettingsDelegatesToManager() throws {
@@ -405,6 +434,27 @@ private final class FinderExtensionManagerSpy: FinderExtensionManaging, @uncheck
     private var storedOpenSettingsCallCount = 0
     private var storedLastAppBundleURL: URL?
     private var storedStatusRequestsAtRegister: FinderExtensionManager.Status?
+    private var storedQueryGate: DispatchSemaphore?
+    private var storedLastQueryWasOnMainThread: Bool?
+
+    var queryGate: DispatchSemaphore? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return storedQueryGate
+        }
+        set {
+            lock.lock()
+            storedQueryGate = newValue
+            lock.unlock()
+        }
+    }
+
+    var lastQueryWasOnMainThread: Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedLastQueryWasOnMainThread
+    }
 
     var status: FinderExtensionManager.Status {
         get {
@@ -459,7 +509,13 @@ private final class FinderExtensionManagerSpy: FinderExtensionManaging, @uncheck
     }
 
     func currentStatus() -> FinderExtensionManager.Status {
-        status
+        lock.lock()
+        let current = storedStatus
+        let gate = storedQueryGate
+        storedLastQueryWasOnMainThread = Thread.isMainThread
+        lock.unlock()
+        gate?.wait()
+        return current
     }
 
     func registerAndEnable(appBundleURL: URL) throws {

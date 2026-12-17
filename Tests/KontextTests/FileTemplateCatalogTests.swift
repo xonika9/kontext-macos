@@ -12,7 +12,7 @@ final class FileTemplateCatalogTests: XCTestCase {
         XCTAssertEqual(txt.id, "txt")
         XCTAssertEqual(txt.fileName, "Untitled.txt")
         XCTAssertEqual(txt.localizationKey, "template.txt")
-        XCTAssertEqual(txt.content, Data())
+        XCTAssertNil(txt.sourceURL)
         XCTAssertTrue(txt.isBuiltIn)
         XCTAssertEqual(txt.baseName, "Untitled")
         XCTAssertEqual(txt.fileExtension, "txt")
@@ -21,13 +21,13 @@ final class FileTemplateCatalogTests: XCTestCase {
         XCTAssertEqual(md.id, "md")
         XCTAssertEqual(md.fileName, "Untitled.md")
         XCTAssertEqual(md.localizationKey, "template.md")
-        XCTAssertEqual(md.content, Data())
+        XCTAssertNil(md.sourceURL)
         XCTAssertTrue(md.isBuiltIn)
         XCTAssertEqual(md.baseName, "Untitled")
         XCTAssertEqual(md.fileExtension, "md")
     }
 
-    func testAECollisionYieldsUntitled2ThenUntitled3() throws {
+    func testCollisionYieldsUntitled2ThenUntitled3() throws {
         let directory = try makeTempDirectory()
         let existing = directory.appendingPathComponent("Untitled.md")
         try Data("existing".utf8).write(to: existing)
@@ -101,27 +101,102 @@ final class FileTemplateCatalogTests: XCTestCase {
 
         let templates = FileTemplateCatalog.loadTemplates(templatesDirectory: templatesDirectory)
 
-        XCTAssertEqual(templates.map(\.id), ["txt", "md", "alpha.txt", "Beta.md"])
+        XCTAssertEqual(
+            templates.map(\.id),
+            ["txt", "md", "custom:alpha.txt", "custom:Beta.md"]
+        )
         XCTAssertEqual(Array(templates.prefix(2)), FileTemplateCatalog.builtInTemplates)
         XCTAssertEqual(templates.map(\.isBuiltIn), [true, true, false, false])
 
         let customAlpha = templates[2]
         XCTAssertEqual(customAlpha.fileName, "alpha.txt")
         XCTAssertNil(customAlpha.localizationKey)
-        XCTAssertEqual(customAlpha.content, Data("alpha".utf8))
+        XCTAssertEqual(customAlpha.sourceURL?.resolvingSymlinksInPath(), alpha.resolvingSymlinksInPath())
         XCTAssertEqual(customAlpha.baseName, "alpha")
         XCTAssertEqual(customAlpha.fileExtension, "txt")
 
         let customBeta = templates[3]
         XCTAssertEqual(customBeta.fileName, "Beta.md")
-        XCTAssertEqual(customBeta.content, Data("# Beta".utf8))
+        XCTAssertEqual(customBeta.sourceURL?.resolvingSymlinksInPath(), beta.resolvingSymlinksInPath())
         XCTAssertEqual(customBeta.baseName, "Beta")
         XCTAssertEqual(customBeta.fileExtension, "md")
 
         // Repeated loads stay deterministic.
         XCTAssertEqual(FileTemplateCatalog.loadTemplates(templatesDirectory: templatesDirectory), templates)
         XCTAssertEqual(FileTemplateCatalog.template(withID: "md", in: templates)?.fileName, "Untitled.md")
-        XCTAssertEqual(FileTemplateCatalog.template(withID: "Beta.md", in: templates)?.content, Data("# Beta".utf8))
+        XCTAssertEqual(
+            FileTemplateCatalog.template(withID: "custom:Beta.md", in: templates)?
+                .sourceURL?.resolvingSymlinksInPath(),
+            beta.resolvingSymlinksInPath()
+        )
+        XCTAssertEqual(
+            try Data(contentsOf: XCTUnwrap(
+                FileTemplateCatalog.template(withID: "custom:Beta.md", in: templates)?.sourceURL
+            )),
+            Data("# Beta".utf8)
+        )
+    }
+
+    func testCustomTemplatesNamedLikeBuiltInsAreNamespacedWithoutCollision() throws {
+        let root = try makeTempDirectory()
+        let templatesDirectory = root.appendingPathComponent("Templates", isDirectory: true)
+        try FileManager.default.createDirectory(at: templatesDirectory, withIntermediateDirectories: true)
+        let customMD = templatesDirectory.appendingPathComponent("md")
+        let customTXT = templatesDirectory.appendingPathComponent("txt")
+        try Data("custom markdown".utf8).write(to: customMD)
+        try Data("custom text".utf8).write(to: customTXT)
+
+        let templates = FileTemplateCatalog.loadTemplates(templatesDirectory: templatesDirectory)
+
+        XCTAssertEqual(
+            templates.map(\.id),
+            ["txt", "md", "custom:md", "custom:txt"]
+        )
+        let builtInMD = try XCTUnwrap(FileTemplateCatalog.template(withID: "md", in: templates))
+        XCTAssertTrue(builtInMD.isBuiltIn)
+        XCTAssertEqual(builtInMD.fileName, "Untitled.md")
+        XCTAssertNil(builtInMD.sourceURL)
+
+        let builtInTXT = try XCTUnwrap(FileTemplateCatalog.template(withID: "txt", in: templates))
+        XCTAssertTrue(builtInTXT.isBuiltIn)
+        XCTAssertEqual(builtInTXT.fileName, "Untitled.txt")
+        XCTAssertNil(builtInTXT.sourceURL)
+
+        let customMDTemplate = try XCTUnwrap(
+            FileTemplateCatalog.template(withID: "custom:md", in: templates)
+        )
+        XCTAssertFalse(customMDTemplate.isBuiltIn)
+        XCTAssertEqual(customMDTemplate.fileName, "md")
+        XCTAssertEqual(customMDTemplate.sourceURL?.resolvingSymlinksInPath(), customMD.resolvingSymlinksInPath())
+        XCTAssertEqual(customMDTemplate.baseName, "md")
+        XCTAssertEqual(customMDTemplate.fileExtension, "")
+
+        let customTXTTemplate = try XCTUnwrap(
+            FileTemplateCatalog.template(withID: "custom:txt", in: templates)
+        )
+        XCTAssertFalse(customTXTTemplate.isBuiltIn)
+        XCTAssertEqual(customTXTTemplate.fileName, "txt")
+        XCTAssertEqual(customTXTTemplate.sourceURL?.resolvingSymlinksInPath(), customTXT.resolvingSymlinksInPath())
+    }
+
+    func testLoadingCustomTemplatesDoesNotReadFileContents() throws {
+        let root = try makeTempDirectory()
+        let templatesDirectory = root.appendingPathComponent("Templates", isDirectory: true)
+        try FileManager.default.createDirectory(at: templatesDirectory, withIntermediateDirectories: true)
+        let unreadable = templatesDirectory.appendingPathComponent("Restricted.md")
+        try Data("secret".utf8).write(to: unreadable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: unreadable.path)
+        addTeardownBlock {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: unreadable.path)
+        }
+
+        let templates = FileTemplateCatalog.loadTemplates(templatesDirectory: templatesDirectory)
+
+        let template = try XCTUnwrap(
+            FileTemplateCatalog.template(withID: "custom:Restricted.md", in: templates)
+        )
+        XCTAssertEqual(template.sourceURL?.resolvingSymlinksInPath(), unreadable.resolvingSymlinksInPath())
+        XCTAssertFalse(template.isBuiltIn)
     }
 
     func testMissingTemplatesDirectoryReturnsBuiltInsOnly() throws {

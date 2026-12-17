@@ -589,4 +589,24 @@ plugin_listing=$(pluginkit -m -v -i "$appex_bundle_identifier" 2>/dev/null) \
 print -r -- "$plugin_listing" | grep -F -- "$appex_path" >/dev/null \
   || fail "pluginkit does not list the staged Finder extension: $appex_path"
 
+# Explicitly remove the staged registrations and confirm PlugInKit no longer
+# lists this copy before declaring success, so a stale entry cannot survive.
+pluginkit -r "$appex_path" >/dev/null 2>&1 || true
+"$lsregister_tool" -u "$app_path" >/dev/null 2>&1 || true
+
+deadline=$((SECONDS + 5))
+while true; do
+  plugin_listing=$(pluginkit -m -v -i "$appex_bundle_identifier" 2>/dev/null) \
+    || fail "Could not query pluginkit for $appex_bundle_identifier"
+  if ! print -r -- "$plugin_listing" | grep -F -- "$appex_path" >/dev/null; then
+    break
+  fi
+  if (( SECONDS >= deadline )); then
+    fail "Stale Finder extension registration remains in pluginkit: $appex_path"
+  fi
+  sleep 0.1
+done
+registered_appex=
+registered_app=
+
 print "Smoke test passed: $app_path"
