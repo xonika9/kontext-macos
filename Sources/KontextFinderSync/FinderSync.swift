@@ -3,7 +3,6 @@ import FinderSync
 import Foundation
 import KontextCore
 
-@MainActor
 @objc(KontextFinderSync)
 final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
     private static let vsCodeFallbackPath = "/Applications/Visual Studio Code.app"
@@ -14,10 +13,13 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
     private static let toolbarSymbolName = "ellipsis.rectangle"
     private static let toolbarFallbackSymbolName = "doc.on.clipboard"
 
+    // FIFinderSync instantiates and invokes extensions on XPC queues rather than
+    // the main queue, so guard mutable state with a lock instead of @MainActor.
+    private let stateLock = NSLock()
     private var configStore = KontextConfigStore()
     private var lastMenuKind: MenuKind = .items
     private var lastTemplatesSnapshot: [FileTemplate] = []
-    private nonisolated(unsafe) var configObserver: NSObjectProtocol?
+    private var configObserver: NSObjectProtocol?
 
     override init() {
         super.init()
@@ -26,11 +28,9 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
         configObserver = DistributedNotificationCenter.default().addObserver(
             forName: KontextConstants.configChangedNotification,
             object: nil,
-            queue: .main
+            queue: nil
         ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.invalidateCachedState()
-            }
+            self?.invalidateCachedState()
         }
     }
 
@@ -41,29 +41,23 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
     }
 
     private func invalidateCachedState() {
+        stateLock.lock()
+        defer { stateLock.unlock() }
         configStore.invalidateCacheStamp()
         lastTemplatesSnapshot = []
     }
 
     // MARK: - Toolbar item
 
-    override nonisolated var toolbarItemName: String {
-        MainActor.assumeIsolated { localized("toolbar.name") }
+    override var toolbarItemName: String {
+        localized("toolbar.name")
     }
 
-    override nonisolated var toolbarItemToolTip: String {
-        MainActor.assumeIsolated { localized("toolbar.tooltip") }
+    override var toolbarItemToolTip: String {
+        localized("toolbar.tooltip")
     }
 
-    override nonisolated var toolbarItemImage: NSImage {
-        nonisolated(unsafe) var result = NSImage()
-        MainActor.assumeIsolated {
-            result = toolbarImage()
-        }
-        return result
-    }
-
-    private func toolbarImage() -> NSImage {
+    override var toolbarItemImage: NSImage {
         let image = NSImage(systemSymbolName: Self.toolbarSymbolName, accessibilityDescription: nil)
             ?? NSImage(systemSymbolName: Self.toolbarFallbackSymbolName, accessibilityDescription: nil)
             ?? NSImage()
@@ -73,28 +67,19 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
 
     // MARK: - Menu
 
-    override nonisolated func menu(for menuKind: FIMenuKind) -> NSMenu? {
-        nonisolated(unsafe) var result: NSMenu?
-        MainActor.assumeIsolated {
-            result = buildMenu(for: menuKind)
-        }
-        return result
-    }
-
-    private func buildMenu(for menuKind: FIMenuKind) -> NSMenu? {
+    override func menu(for menuKind: FIMenuKind) -> NSMenu? {
         guard let mappedKind = Self.mapMenuKind(menuKind) else {
             return nil
         }
+
+        let config: KontextConfig
+        let templates: [FileTemplate]
+        stateLock.lock()
         lastMenuKind = mappedKind
-
-        let config = configStore.loadCached()
-        let bundle = Bundle(for: KontextFinderSync.self)
-        let menu = NSMenu(title: "Kontext")
-
+        config = configStore.loadCached()
         let createFileEnabled = config.actions.contains { entry in
             entry.id == .createFile && entry.isEnabled
         }
-        let templates: [FileTemplate]
         if createFileEnabled {
             templates = FileTemplateCatalog.loadTemplates(
                 templatesDirectory: KontextConstants.templatesDirectoryURL()
@@ -103,6 +88,10 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
             templates = []
         }
         lastTemplatesSnapshot = templates
+        stateLock.unlock()
+
+        let bundle = Bundle(for: KontextFinderSync.self)
+        let menu = NSMenu(title: "Kontext")
 
         for entry in config.actions where entry.isEnabled {
             guard let descriptor = KontextAction.descriptor(for: entry.id),
@@ -192,14 +181,23 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
     }
 
     @objc func createFileAction(_ sender: AnyObject?) {
-        guard let menuItem = sender as? NSMenuItem,
-              lastTemplatesSnapshot.indices.contains(menuItem.tag) else {
+        guard let menuItem = sender as? NSMenuItem else {
             return
         }
-        let template = lastTemplatesSnapshot[menuItem.tag]
+        let menuKind: MenuKind
+        let template: FileTemplate
+        stateLock.lock()
+        guard lastTemplatesSnapshot.indices.contains(menuItem.tag) else {
+            stateLock.unlock()
+            return
+        }
+        template = lastTemplatesSnapshot[menuItem.tag]
+        menuKind = lastMenuKind
+        stateLock.unlock()
+
         let controller = FIFinderSyncController.default()
         guard let directoryURL = SelectionResolver.resolveCreationDirectory(
-            menuKind: lastMenuKind,
+            menuKind: menuKind,
             selectedItemURLs: controller.selectedItemURLs() ?? [],
             targetedURL: controller.targetedURL()
         ), let token = IPCTokenStore().readToken() else {
@@ -217,9 +215,13 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
     // MARK: - Helpers
 
     private func currentTargets() -> [URL] {
+        stateLock.lock()
+        let menuKind = lastMenuKind
+        stateLock.unlock()
+
         let controller = FIFinderSyncController.default()
         return SelectionResolver.resolveTargets(
-            menuKind: lastMenuKind,
+            menuKind: menuKind,
             selectedItemURLs: controller.selectedItemURLs() ?? [],
             targetedURL: controller.targetedURL()
         )
@@ -293,12 +295,9 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
         }
 
         let appIcon = NSWorkspace.shared.icon(forFile: appURL.path)
-        let targetSize = NSSize(width: 16, height: 16)
-        let resized = NSImage(size: targetSize, flipped: false) { rect in
-            appIcon.draw(in: rect)
-            return true
-        }
-        return resized
+        let copy = (appIcon.copy() as? NSImage) ?? appIcon
+        copy.size = NSSize(width: 16, height: 16)
+        return copy
     }
 
     private func makeItem(
