@@ -1,0 +1,65 @@
+"action.copyPath" = "Copy Path";
+"action.openInVSCode" = "Open in VS Code";
+"action.createFile" = "New File";
+
+"menuBar.tooltip" = "Kontext — Finder actions";
+"menu.settings" = "Settings…";
+"menu.checkForUpdates" = "Check for Updates…";
+"menu.quit" = "Quit Kontext";
+"menu.extension.enable" = "Enable / Reload Finder Extension";
+"menu.extension.status.enabled" = "Finder Extension: Enabled";
+"menu.extension.status.disabled" = "Finder Extension: Disabled";
+"menu.extension.status.notRegistered" = "Finder Extension: Not Registered";
+"menu.extension.status.unknown" = "Finder Extension: Unknown";
+
+"settings.window.title" = "Kontext Settings";
+"settings.actions.section" = "Finder Menu Actions";
+"settings.actions.footer" = "Turn actions on or off and arrange them in the order you prefer. Changes apply in Finder immediately.";
+"settings.actions.moveUp" = "Move Up";
+"settings.actions.moveDown" = "Move Down";
+"settings.actions.saveError" = "Couldn't save settings.";
+"settings.vscode.detected" = "VS Code detected";
+"settings.vscode.notInstalled" = "VS Code not installed";
+"settings.templates.title" = "Custom Templates";
+"settings.templates.open" = "Open Templates Folder";
+
+"settings.extension.section" = "Finder Extension";
+"settings.extension.status" = "Status";
+"settings.extension.status.enabled" = "Enabled";
+"settings.extension.status.disabled" = "Disabled";
+"settings.extension.status.notRegistered" = "Not Registered";
+"settings.extension.status.unknown" = "Unknown";
+"settings.extension.reload" = "Enable / Reload Extension";
+"settings.extension.openSystemSettings" = "Open System Settings";
+"settings.extension.refresh" = "Refresh Status";
+"settings.extension.footer" = "If Kontext items don't appear in Finder, enable the extension in System Settings under Login Items & Extensions.";
+
+"settings.general.section" = "General";
+"settings.general.launchAtLogin" = "Launch at Login";
+"settings.general.version" = "Version";
+"settings.general.loginItemApproval" = "Approval is required in System Settings.";
+"settings.general.openLoginItems" = "Open System Settings";
+
+"settings.updates.section" = "Updates";
+"settings.updates.check" = "Check for Updates";
+"settings.updates.checking" = "Checking for updates…";
+"settings.updates.upToDate" = "Kontext is up to date.";
+"settings.updates.available" = "Version %@ is available.";
+
+"finderExtension.error.registrationFailed" = "Couldn't register the Finder extension.";
+
+"loginItem.error.applicationMustBeInstalled" = "Move Kontext to the Applications folder and open it from there.";
+"loginItem.error.foreignLaunchAgent" = "The login item file is already owned by another application.";
+
+"update.error.generic" = "Couldn't check for updates. Try again later.";
+"update.error.diskImage" = "Copy the app to Applications — updates can't be installed from a disk image.";
+"update.error.translocated" = "Copy the app to Applications and launch it from there, otherwise updates can't be installed.";
+"update.error.insecureFeed" = "The update feed URL must use HTTPS.";
+"update.error.readData" = "Couldn't read the update information.";
+"update.error.download" = "Couldn't download the update. Check your connection.";
+"update.error.authenticity" = "Couldn't verify the update's authenticity.";
+"update.error.install" = "Couldn't install the update.";
+"update.error.preparation" = "Couldn't prepare updates. Restart the app.";
+"update.error.unavailable" = "Updates aren't available in this build.";
+"update.installed.version" = "Version %@ is installed";
+"update.installed.versionWithBuild" = "Version %@ (%@) is installed";

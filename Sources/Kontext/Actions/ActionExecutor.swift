@@ -212,6 +212,25 @@ final class ActionExecutor: @unchecked Sendable {
         }
     }
 
+    /// Runs a command that was decoded from an authenticated `kontext://` URL.
+    /// Failures are intentionally silent: the extension does not wait for a reply.
+    func execute(_ command: KontextCommand) async {
+        switch command.action {
+        case .copyPath:
+            try? copyPath(targets: command.targets)
+        case .openInVSCode:
+            try? await openInVSCode(targets: command.targets)
+        case .createFile:
+            guard let destination = command.targets.first else {
+                return
+            }
+            let templateID = command.templateID
+                ?? FileTemplateCatalog.builtInTemplates.first?.id
+                ?? "txt"
+            _ = try? createFile(destination: destination, templateID: templateID)
+        }
+    }
+
     private static func resolveTemplate(templateID: String, in templates: [FileTemplate]) -> FileTemplate? {
         if let match = FileTemplateCatalog.template(withID: templateID, in: templates) {
             return match
