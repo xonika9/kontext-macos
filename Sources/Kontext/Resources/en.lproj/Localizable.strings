@@ -6,39 +6,47 @@
 "menu.settings" = "Settings…";
 "menu.quit" = "Quit Kontext";
 
-"settings.window.title" = "Kontext Settings";
+"popover.subtitle" = "Finder context menu";
+
 "settings.actions.section" = "Finder Menu Actions";
-"settings.actions.footer" = "Turn actions on or off and arrange them in the order you prefer. Changes apply in Finder immediately.";
+"settings.actions.footer" = "Turn actions on or off and arrange their order. Changes apply in Finder immediately.";
 "settings.actions.moveUp" = "Move Up";
 "settings.actions.moveDown" = "Move Down";
 "settings.actions.saveError" = "Couldn't save settings.";
 "settings.vscode.detected" = "VS Code detected";
 "settings.vscode.notInstalled" = "VS Code not installed";
 "settings.templates.title" = "Custom Templates";
-"settings.templates.open" = "Open Templates Folder";
+"settings.templates.open" = "Open Folder";
 
-"settings.extension.section" = "Finder Extension";
-"settings.extension.status" = "Status";
+"settings.extension.titleFormat" = "Finder Extension: %@";
 "settings.extension.status.enabled" = "Enabled";
 "settings.extension.status.disabled" = "Disabled";
 "settings.extension.status.notRegistered" = "Not Registered";
 "settings.extension.status.unknown" = "Unknown";
-"settings.extension.reload" = "Enable / Reload Extension";
+"settings.extension.activeDetail" = "Kontext actions are active in the Finder context menu.";
+"settings.extension.reload" = "Reload";
 "settings.extension.openSystemSettings" = "Open System Settings";
 "settings.extension.refresh" = "Refresh Status";
 "settings.extension.footer" = "If Kontext items don't appear in Finder, enable the extension in System Settings under Login Items & Extensions.";
 
-"settings.general.section" = "General";
 "settings.general.launchAtLogin" = "Launch at Login";
-"settings.general.version" = "Version";
-"settings.general.loginItemApproval" = "Approval is required in System Settings.";
-"settings.general.openLoginItems" = "Open System Settings";
+"settings.general.loginItem.disabled" = "Launch at login is off";
+"settings.general.loginItem.enabled" = "Icon will appear in the menu bar";
+"settings.general.loginItem.requiresApproval" = "macOS is waiting for approval";
+"settings.general.loginItem.unavailable" = "Available after moving to Applications";
+"settings.general.openLoginItems" = "Approve in System Settings";
 
 "settings.updates.section" = "Updates";
-"settings.updates.check" = "Check for Updates";
+"settings.updates.unavailableTitle" = "Updates Unavailable";
+"settings.updates.preparingTitle" = "Preparing updates…";
+"settings.updates.preparingDetail" = "Checking will become available once ready.";
+"settings.updates.checkingButton" = "Checking…";
+"settings.updates.check" = "Check";
 "settings.updates.checking" = "Checking for updates…";
-"settings.updates.upToDate" = "Kontext is up to date.";
-"settings.updates.available" = "Version %@ is available.";
+"settings.updates.upToDate" = "Kontext is up to date";
+"settings.updates.available" = "Version %@ is available";
+"settings.updates.availableDetail" = "Confirm installation in the update window.";
+"settings.updates.failedTitle" = "Couldn't check for updates";
 
 "finderExtension.error.registrationFailed" = "Couldn't register the Finder extension.";
 

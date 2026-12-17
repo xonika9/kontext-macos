@@ -6,39 +6,47 @@
 "menu.settings" = "Настройки…";
 "menu.quit" = "Завершить Kontext";
 
-"settings.window.title" = "Настройки Kontext";
+"popover.subtitle" = "Меню в Finder";
+
 "settings.actions.section" = "Действия в меню Finder";
-"settings.actions.footer" = "Включайте нужные действия и располагайте их в удобном порядке. Изменения сразу применяются в Finder.";
+"settings.actions.footer" = "Включайте нужные действия и меняйте их порядок. Изменения сразу применяются в Finder.";
 "settings.actions.moveUp" = "Переместить выше";
 "settings.actions.moveDown" = "Переместить ниже";
 "settings.actions.saveError" = "Не удалось сохранить настройки.";
 "settings.vscode.detected" = "VS Code обнаружен";
 "settings.vscode.notInstalled" = "VS Code не найден";
 "settings.templates.title" = "Пользовательские шаблоны";
-"settings.templates.open" = "Открыть папку шаблонов";
+"settings.templates.open" = "Открыть папку";
 
-"settings.extension.section" = "Расширение Finder";
-"settings.extension.status" = "Статус";
+"settings.extension.titleFormat" = "Расширение Finder: %@";
 "settings.extension.status.enabled" = "Включено";
 "settings.extension.status.disabled" = "Отключено";
 "settings.extension.status.notRegistered" = "Не зарегистрировано";
 "settings.extension.status.unknown" = "Неизвестно";
-"settings.extension.reload" = "Включить / переустановить";
+"settings.extension.activeDetail" = "Пункты Kontext активны в контекстном меню Finder.";
+"settings.extension.reload" = "Переустановить";
 "settings.extension.openSystemSettings" = "Открыть системные настройки";
 "settings.extension.refresh" = "Обновить статус";
 "settings.extension.footer" = "Если пункты Kontext не видны в Finder, включите расширение в разделе «Объекты входа и расширения» системных настроек.";
 
-"settings.general.section" = "Основные";
-"settings.general.launchAtLogin" = "Запускать при входе в систему";
-"settings.general.version" = "Версия";
-"settings.general.loginItemApproval" = "Требуется подтверждение в системных настройках.";
-"settings.general.openLoginItems" = "Открыть системные настройки";
+"settings.general.launchAtLogin" = "Запускать при входе";
+"settings.general.loginItem.disabled" = "Автозапуск выключен";
+"settings.general.loginItem.enabled" = "Значок появится в строке меню";
+"settings.general.loginItem.requiresApproval" = "macOS ожидает подтверждения";
+"settings.general.loginItem.unavailable" = "Доступно после установки в «Программы»";
+"settings.general.openLoginItems" = "Подтвердить в системных настройках";
 
 "settings.updates.section" = "Обновления";
-"settings.updates.check" = "Проверить обновления";
+"settings.updates.unavailableTitle" = "Обновления недоступны";
+"settings.updates.preparingTitle" = "Подготавливаю обновления…";
+"settings.updates.preparingDetail" = "Проверка станет доступна после подготовки.";
+"settings.updates.checkingButton" = "Проверяю…";
+"settings.updates.check" = "Проверить";
 "settings.updates.checking" = "Проверка обновлений…";
-"settings.updates.upToDate" = "Установлена последняя версия Kontext.";
-"settings.updates.available" = "Доступна версия %@.";
+"settings.updates.upToDate" = "Установлена последняя версия";
+"settings.updates.available" = "Доступна версия %@";
+"settings.updates.availableDetail" = "Установку подтвердите в окне обновления.";
+"settings.updates.failedTitle" = "Не удалось проверить обновления";
 
 "finderExtension.error.registrationFailed" = "Не удалось зарегистрировать расширение Finder.";
 

@@ -4,7 +4,12 @@ import KontextCore
 import SwiftUI
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    enum StatusItemClickAction: Equatable {
+        case togglePopover
+        case showContextMenu
+    }
+
     private let tokenStore: IPCTokenStore
     private let extensionManager: FinderExtensionManager
     private let executor: ActionExecutor
@@ -13,8 +18,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let updates: UpdateViewModel
     let settings: SettingsViewModel
 
+    private let popover = NSPopover()
     private var statusItem: NSStatusItem?
-    private var settingsWindow: NSWindow?
     private var updater: (any UpdateStarting)?
 
     override convenience init() {
@@ -58,12 +63,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         _ = notification
         prepareSupportDirectory()
+        configurePopover()
         configureStatusItem()
         startUpdater()
         registerExtensionIfNeeded()
 
         SingleInstanceGate.shared.onActivationRequest = { [weak self] in
-            self?.showSettings()
+            self?.activateFromAnotherInstance()
         }
         SingleInstanceGate.shared.onForwardedURL = { [weak self] url in
             self?.handleIncomingURL(url)
@@ -81,6 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         _ = notification
+        popover.performClose(nil)
         statusItem = nil
     }
 
@@ -95,7 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     ) -> Bool {
         _ = sender
         _ = flag
-        showSettings()
+        showPopover()
         return true
     }
 
@@ -162,6 +169,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    // MARK: - Popover
+
+    private func configurePopover() {
+        // The popover draws fixed light surfaces, so its controls must resolve
+        // native colors against Aqua even when the system uses Dark Mode.
+        popover.appearance = NSAppearance(named: .aqua)
+        popover.behavior = .transient
+        popover.animates = true
+        popover.delegate = self
+        popover.contentSize = NSSize(
+            width: PopoverLayout.width,
+            height: PopoverLayout.height
+        )
+    }
+
+    private func installPopoverContentIfNeeded() {
+        guard popover.contentViewController == nil else {
+            return
+        }
+        let controller = NSHostingController(
+            rootView: SettingsView(
+                model: settings,
+                onQuit: { [weak self] in
+                    self?.quit()
+                }
+            )
+        )
+        controller.view.appearance = NSAppearance(named: .aqua)
+        popover.contentViewController = controller
+    }
+
+    func popoverWillShow(_ notification: Notification) {
+        _ = notification
+        settings.refresh()
+    }
+
+    func showSettings() {
+        showPopover()
+    }
+
+    func quit() {
+        NSApplication.shared.terminate(nil)
+    }
+
+    private func activateFromAnotherInstance() {
+        NSApplication.shared.activate()
+        showPopover()
+    }
+
+    private func togglePopover() {
+        if popover.isShown {
+            popover.performClose(nil)
+        } else {
+            showPopover()
+        }
+    }
+
+    private func showPopover() {
+        guard let button = statusItem?.button else {
+            return
+        }
+
+        installPopoverContentIfNeeded()
+
+        if popover.isShown {
+            popover.contentViewController?.view.window?.makeKey()
+            return
+        }
+
+        popover.show(
+            relativeTo: button.bounds,
+            of: button,
+            preferredEdge: .minY
+        )
+        popover.contentViewController?.view.window?.makeKey()
+    }
+
     // MARK: - Status item
 
     private func configureStatusItem() {
@@ -171,22 +255,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         let symbolName = "ellipsis.rectangle"
-        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
-            ?? NSImage(systemSymbolName: "menubar.rectangle", accessibilityDescription: nil)
+        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "Kontext")
+            ?? NSImage(systemSymbolName: "menubar.rectangle", accessibilityDescription: "Kontext")
         image?.isTemplate = true
         button.image = image
         button.imagePosition = .imageOnly
         button.toolTip = Self.localized("menuBar.tooltip", fallback: "Kontext — Finder actions")
-
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        menu.delegate = self
-        item.menu = menu
+        button.target = self
+        button.action = #selector(statusItemClicked(_:))
+        button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         statusItem = item
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
+    static func statusItemClickAction(for event: NSEvent?) -> StatusItemClickAction {
+        guard let event else {
+            return .togglePopover
+        }
+
+        switch event.type {
+        case .rightMouseUp:
+            return .showContextMenu
+        case .leftMouseUp where event.modifierFlags.contains(.control):
+            return .showContextMenu
+        default:
+            return .togglePopover
+        }
+    }
+
+    @objc private func statusItemClicked(_ sender: Any?) {
+        _ = sender
+        switch Self.statusItemClickAction(for: NSApplication.shared.currentEvent) {
+        case .showContextMenu:
+            showContextMenu()
+        case .togglePopover:
+            togglePopover()
+        }
+    }
+
+    private func showContextMenu() {
+        popover.performClose(nil)
+        guard let statusItem, let button = statusItem.button else {
+            return
+        }
+
+        let menu = makeContextMenu()
+        statusItem.menu = menu
+        button.performClick(nil)
+        statusItem.menu = nil
+    }
+
+    private func makeContextMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
 
         let header = NSMenuItem(
             title: AppMetadata.menuHeader,
@@ -214,6 +334,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         quitItem.target = self
         menu.addItem(quitItem)
+
+        return menu
     }
 
     @objc private func openSettingsFromMenu() {
@@ -221,33 +343,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func quitFromMenu() {
-        NSApplication.shared.terminate(nil)
-    }
-
-    // MARK: - Settings window
-
-    func showSettings() {
-        let window = settingsWindow ?? makeSettingsWindow()
-        settings.refresh()
-        NSApplication.shared.activate()
-        window.makeKeyAndOrderFront(nil)
-    }
-
-    private func makeSettingsWindow() -> NSWindow {
-        let hosting = NSHostingController(rootView: SettingsView(model: settings))
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 560),
-            styleMask: [.titled, .closable, .miniaturizable],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = Self.localized("settings.window.title", fallback: "Kontext Settings")
-        window.contentViewController = hosting
-        window.isReleasedWhenClosed = false
-        window.setContentSize(NSSize(width: 520, height: 560))
-        window.center()
-        settingsWindow = window
-        return window
+        quit()
     }
 
     // MARK: - Incoming URLs

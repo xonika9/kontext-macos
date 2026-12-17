@@ -14,7 +14,7 @@ A Finder utility that adds useful actions on files and folders to the right-clic
 - Copy Path copies the full path of a file or folder, including the item's own name. With several selected items each path goes on its own line, and right-clicking empty space inside an open folder copies that folder's path.
 - Open in VS Code opens the selected files and folders (or the current folder) in Visual Studio Code straight from the top level of the menu. If VS Code is not installed, the item is hidden.
 - New File is off by default and can be enabled in Settings. Its submenu holds the built-in text file and Markdown templates plus your own templates. Existing files are never overwritten: the next name becomes `Untitled 2`, `Untitled 3` and so on, and Finder selects the new file right away.
-- Lives in the menu bar and stays out of the Dock. Actions can be turned on or off and reordered in the Settings window; changes apply in Finder immediately, without a restart.
+- Lives in the menu bar and stays out of the Dock. Actions can be turned on or off and reordered right inside the menu-bar popover; changes apply in Finder immediately, without a restart.
 - The interface, the menu-bar menu and the Finder menu are localized into Russian and English and follow the system language.
 - Updates arrive through [Sparkle](https://sparkle-project.org) over HTTPS with EdDSA signature verification.
 
@@ -34,13 +34,13 @@ The application carries a local ad-hoc signature and no Apple Developer ID certi
 
 After that it opens on a double click like anything else. The limits of this arrangement are described under [Signing and Gatekeeper](#signing-and-gatekeeper).
 
-After the first launch Kontext registers the Finder extension itself. If Kontext items do not appear in the right-click menu, enable the extension by hand: System Settings → Login Items & Extensions → File Providers / Finder Extensions → Kontext. The "Open System Settings" button in Kontext Settings opens that section, and "Enable / Reload Extension" registers the extension again.
+After the first launch Kontext registers the Finder extension itself. If Kontext items do not appear in the right-click menu, enable the extension by hand: System Settings → Login Items & Extensions → File Providers / Finder Extensions → Kontext. The "Open System Settings" link in the Kontext popover opens that section, and "Reload" registers the extension again.
 
 Keep Kontext in Applications: updates cannot be installed from a mounted disk image or a quarantined copy, and "Launch at Login" only works for a copy in Applications.
 
 ## Usage
 
-The Kontext icon appears in the menu bar. Clicking it opens a menu with the version, "Settings…", the Finder extension status, "Enable / Reload Finder Extension", "Check for Updates…" and "Quit Kontext".
+The Kontext icon appears in the menu bar. Left-clicking opens the popover anchored under the icon; right-clicking (or Control-clicking) opens a short context menu with the version, "Settings…" and "Quit Kontext".
 
 In Finder, right-click a file, a folder, several selected items or empty space inside a folder:
 
@@ -52,12 +52,12 @@ By default Copy Path and Open in VS Code are enabled, while New File is off.
 
 ### Settings
 
-The Settings window opens from the menu-bar menu.
+The popover opens when you click the Kontext icon in the menu bar:
 
-- **Finder Menu Actions** — turn actions on or off and arrange them in the order you prefer with the arrow buttons. Next to "Open in VS Code" you can see whether VS Code was found. The "Open Templates Folder" button lives here too.
-- **Finder Extension** — the extension status and the buttons "Enable / Reload Extension", "Open System Settings" and "Refresh Status".
-- **General** — "Launch at Login" and the application version. If the system needs you to approve the login item, Settings says so and offers to open System Settings.
-- **Updates** — the "Check for Updates" button and the state of the last check.
+- **Finder Menu Actions** — turn actions on or off and arrange them in the order you prefer with the arrow buttons. Next to "Open in VS Code" you can see whether VS Code was found. The "Open Folder" button for custom templates lives here too.
+- **Launch at Login** — toggle auto-launch at login. If macOS needs your approval, a link to System Settings appears right underneath.
+- **Finder Extension** — extension status, the "Reload" button and an "Open System Settings" link. Use the refresh button in the header to recheck status at any time.
+- **Updates** — the "Check" button and the state of the last check.
 
 ### Custom templates
 
@@ -68,11 +68,11 @@ If the folder already contains `Untitled.md`, the first file created from the bu
 Two habits worth knowing in advance:
 
 - **One instance per session.** A second launch opens the running copy's Settings and exits immediately — no second menu bar icon appears.
-- **Changes apply in Finder immediately.** A toggle in Settings notifies the Finder extension on its own; there is no need to restart Finder or the Mac. If Finder still shows the old set of items, press "Enable / Reload Extension" in Settings.
+- **Changes apply in Finder immediately.** A toggle in Settings notifies the Finder extension on its own; there is no need to restart Finder or the Mac. If Finder still shows the old set of items, press "Reload" in the Finder Extension card.
 
 ## Updates
 
-The "Check for Updates" button is available in Settings and in the menu-bar menu; in Settings the state next to it shows whether a check is running, the latest version is installed, a new version is available or the check failed. Just after launch, the panel may briefly show that updates are being prepared; checking is unavailable until preparation finishes. Automatic updates do not require opening the window. Once a day the application consults the channel quietly and never interrupts your work — the update window only opens on an explicit click.
+The "Check" button lives in the Updates card of the popover; next to it you can see whether a check is running, the latest version is installed, a new version is available or the check failed. Just after launch, the card may briefly show that updates are being prepared; checking is unavailable until preparation finishes. Automatic updates do not require opening the popover. Once a day the application consults the channel quietly and never interrupts your work — the update window only opens on an explicit click.
 
 Updates run on [Sparkle](https://sparkle-project.org), the standard update mechanism for macOS applications distributed outside the App Store:
 

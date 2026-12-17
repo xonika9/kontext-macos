@@ -584,7 +584,7 @@ fi
 registered_appex=1
 pluginkit -a "$appex_path" >/dev/null 2>&1 \
   || fail "Could not register Finder extension with pluginkit: $appex_path"
-plugin_listing=$(pluginkit -m -v -i "$appex_bundle_identifier" 2>/dev/null) \
+plugin_listing=$(pluginkit -m -v -D -i "$appex_bundle_identifier" 2>/dev/null) \
   || fail "Could not query pluginkit for $appex_bundle_identifier"
 print -r -- "$plugin_listing" | grep -F -- "$appex_path" >/dev/null \
   || fail "pluginkit does not list the staged Finder extension: $appex_path"
@@ -596,7 +596,7 @@ pluginkit -r "$appex_path" >/dev/null 2>&1 || true
 
 deadline=$((SECONDS + 5))
 while true; do
-  plugin_listing=$(pluginkit -m -v -i "$appex_bundle_identifier" 2>/dev/null) \
+  plugin_listing=$(pluginkit -m -v -D -i "$appex_bundle_identifier" 2>/dev/null) \
     || fail "Could not query pluginkit for $appex_bundle_identifier"
   if ! print -r -- "$plugin_listing" | grep -F -- "$appex_path" >/dev/null; then
     break
