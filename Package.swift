@@ -8,7 +8,8 @@ let package = Package(
         .macOS(.v26)
     ],
     products: [
-        .library(name: "KontextCore", targets: ["KontextCore"])
+        .library(name: "KontextCore", targets: ["KontextCore"]),
+        .executable(name: "Kontext", targets: ["Kontext"])
     ],
     dependencies: [
         .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.9.4")
@@ -23,9 +24,29 @@ let package = Package(
                 .unsafeFlags(["-application-extension"])
             ]
         ),
+        .executableTarget(
+            name: "Kontext",
+            dependencies: [
+                "KontextCore",
+                .product(name: "Sparkle", package: "Sparkle")
+            ],
+            path: "Sources/Kontext",
+            exclude: ["Resources"],
+            swiftSettings: [
+                .swiftLanguageMode(.v6)
+            ],
+            linkerSettings: [
+                // The bundle is assembled by scripts/package-app.sh, which places
+                // Sparkle.framework in Contents/Frameworks.
+                .unsafeFlags([
+                    "-Xlinker", "-rpath",
+                    "-Xlinker", "@executable_path/../Frameworks"
+                ])
+            ]
+        ),
         .testTarget(
             name: "KontextTests",
-            dependencies: ["KontextCore"],
+            dependencies: ["KontextCore", "Kontext"],
             path: "Tests/KontextTests",
             swiftSettings: [
                 .swiftLanguageMode(.v6)

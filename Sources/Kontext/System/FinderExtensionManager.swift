@@ -1,0 +1,178 @@
+import AppKit
+import Foundation
+import KontextCore
+
+struct ProcessResult: Equatable, Sendable {
+    let exitCode: Int32
+    let standardOutput: String
+    let standardError: String
+
+    init(exitCode: Int32, standardOutput: String = "", standardError: String = "") {
+        self.exitCode = exitCode
+        self.standardOutput = standardOutput
+        self.standardError = standardError
+    }
+}
+
+protocol ProcessRunning: Sendable {
+    func run(executablePath: String, arguments: [String]) throws -> ProcessResult
+}
+
+struct SystemProcessRunner: ProcessRunning {
+    func run(executablePath: String, arguments: [String]) throws -> ProcessResult {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executablePath)
+        process.arguments = arguments
+        let outputPipe = Pipe()
+        process.standardOutput = outputPipe
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        let data = outputPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return ProcessResult(
+            exitCode: process.terminationStatus,
+            standardOutput: String(decoding: data, as: UTF8.self)
+        )
+    }
+}
+
+enum FinderExtensionManagerError: Error, Equatable, Sendable, LocalizedError {
+    case commandFailed(executablePath: String, arguments: [String], exitCode: Int32)
+
+    var errorDescription: String? {
+        KontextLocalization.localized(
+            "finderExtension.error.registrationFailed",
+            bundle: .main,
+            value: "Couldn't register the Finder extension."
+        )
+    }
+}
+
+final class FinderExtensionManager {
+    enum Status: Equatable, Sendable {
+        case enabled
+        case disabled
+        case notRegistered
+        case unknown
+    }
+
+    static let lastRegisteredVersionKey = "lastRegisteredExtensionVersion"
+    static let smokeSkipRegistrationEnvironmentKey = "KONTEXT_SMOKE_SKIP_REGISTRATION"
+    static let pluginkitPath = "/usr/bin/pluginkit"
+    static let lsregisterPath = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    static let appExtensionRelativePath = "Contents/PlugIns/KontextFinderSync.appex"
+    static let loginItemsSettingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"
+    )!
+
+    private let runner: any ProcessRunning
+    private let userDefaults: UserDefaults
+    private let environment: [String: String]
+    private let extensionBundleIdentifier: String
+
+    init(
+        runner: any ProcessRunning = SystemProcessRunner(),
+        userDefaults: UserDefaults = .standard,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        extensionBundleIdentifier: String = KontextConstants.extensionBundleIdentifier
+    ) {
+        self.runner = runner
+        self.userDefaults = userDefaults
+        self.environment = environment
+        self.extensionBundleIdentifier = extensionBundleIdentifier
+    }
+
+    func currentStatus() -> Status {
+        let result: ProcessResult
+        do {
+            result = try runner.run(
+                executablePath: Self.pluginkitPath,
+                arguments: ["-m", "-v", "-i", extensionBundleIdentifier]
+            )
+        } catch {
+            return .unknown
+        }
+        guard result.exitCode == 0 else {
+            return .unknown
+        }
+        return Self.parseStatus(
+            from: result.standardOutput,
+            extensionBundleIdentifier: extensionBundleIdentifier
+        )
+    }
+
+    static func parseStatus(
+        from output: String,
+        extensionBundleIdentifier: String = KontextConstants.extensionBundleIdentifier
+    ) -> Status {
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.contains(extensionBundleIdentifier) else {
+                continue
+            }
+            if line.hasPrefix("+") {
+                return .enabled
+            }
+            if line.hasPrefix("-") {
+                return .disabled
+            }
+            return .unknown
+        }
+        return .notRegistered
+    }
+
+    func registerAndEnable(appBundleURL: URL) throws {
+        let bundleURL = appBundleURL.standardizedFileURL
+        let appexURL = bundleURL.appendingPathComponent(
+            Self.appExtensionRelativePath,
+            isDirectory: true
+        )
+
+        try runChecked(
+            executablePath: Self.lsregisterPath,
+            arguments: ["-f", bundleURL.path]
+        )
+        try runChecked(
+            executablePath: Self.pluginkitPath,
+            arguments: ["-a", appexURL.path]
+        )
+        try runChecked(
+            executablePath: Self.pluginkitPath,
+            arguments: ["-e", "use", "-i", extensionBundleIdentifier]
+        )
+    }
+
+    @discardableResult
+    func ensureRegisteredIfNeeded(
+        currentVersion: String,
+        appBundleURL: URL,
+        environment: [String: String]? = nil
+    ) throws -> Bool {
+        let resolvedEnvironment = environment ?? self.environment
+        if resolvedEnvironment[Self.smokeSkipRegistrationEnvironmentKey] == "1" {
+            return false
+        }
+        if userDefaults.string(forKey: Self.lastRegisteredVersionKey) == currentVersion {
+            return false
+        }
+
+        try registerAndEnable(appBundleURL: appBundleURL)
+        userDefaults.set(currentVersion, forKey: Self.lastRegisteredVersionKey)
+        return true
+    }
+
+    func openExtensionSettings() {
+        _ = NSWorkspace.shared.open(Self.loginItemsSettingsURL)
+    }
+
+    private func runChecked(executablePath: String, arguments: [String]) throws {
+        let result = try runner.run(executablePath: executablePath, arguments: arguments)
+        guard result.exitCode == 0 else {
+            throw FinderExtensionManagerError.commandFailed(
+                executablePath: executablePath,
+                arguments: arguments,
+                exitCode: result.exitCode
+            )
+        }
+    }
+}
