@@ -1,0 +1,1744 @@
+#!/usr/bin/env python3
+"""Exercise release guards in disposable repositories, without Keychain or builds."""
+
+import base64
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+
+REPOSITORY = Path(__file__).resolve().parent.parent
+
+# Public Ed25519 test vector for the message "fixture-disk-image"; the private
+# key is deliberately not kept in the repository.
+TEST_MESSAGE = "fixture-disk-image"
+TEST_PUBLIC_KEY = "YLwQ19H61z4gE5jHGdvMaaA6cCLUqyGa060rOqyDJng="
+TEST_WRONG_PUBLIC_KEY = "NEJLM7VIaGmlmjdaXiluh0dHuPq7WxaTdzZwTBkYqi0="
+TEST_SIGNATURE = (
+    "ANVQK/g7fLDRv8GY80nnflyAZRhPiiLvXo1rS1lnQ2d4VsGEdJZpLUou0H5zJDvE"
+    "wDDgQX9VshrEfCoF5kYhCA=="
+)
+
+ENTITLEMENTS = {
+    "com.apple.security.app-sandbox": True,
+    "com.apple.security.temporary-exception.files.home-relative-path.read-only": [
+        "/Library/Application Support/Kontext/",
+    ],
+}
+
+HOST_VERSION = "26.11.22.1"
+EXTENSION_VERSION = "26.11.22.1"
+
+
+class ReleaseScriptTests(unittest.TestCase):
+    dmg_name = "Kontext-26.11.22.1.dmg"
+
+    @classmethod
+    def setUpClass(cls):
+        binaries = tempfile.TemporaryDirectory(prefix="kontext-stub-binaries-")
+        cls.addClassCleanup(binaries.cleanup)
+        cls.stub_binaries = {}
+        source = b"int main(void) { return 0; }\n"
+        for name, architecture in (
+            ("arm64", "arm64"), ("x86_64", "x86_64"),
+        ):
+            binary = Path(binaries.name) / name
+            subprocess.run(
+                ["clang", "-arch", architecture, "-x", "c", "-", "-o", str(binary)],
+                input=source, check=True, capture_output=True, timeout=30,
+            )
+            cls.stub_binaries[architecture] = binary
+        appex_binary = Path(binaries.name) / "appex-arm64"
+        subprocess.run(
+            [
+                "clang", "-arch", "arm64", "-x", "c", "-",
+                "-Wl,-undefined,dynamic_lookup", "-o", str(appex_binary),
+            ],
+            input=b"extern int NSExtensionMain(void);\n"
+                  b"int main(void) { return NSExtensionMain(); }\n",
+            check=True, capture_output=True, timeout=30,
+        )
+        cls.stub_binaries["appex"] = appex_binary
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="kontext-release-tests-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.scripts = self.root / "scripts"
+        self.scripts.mkdir()
+        for name in (
+            "release-metadata.sh", "release-checks.sh", "verify-release-artifacts.sh",
+            "smoke-test-app.sh", "package-app.sh",
+            "build-release-artifacts.sh",
+        ):
+            shutil.copy2(REPOSITORY / "scripts" / name, self.scripts / name)
+        # release-checks.sh runs this script; fixtures stub it to avoid recursion.
+        self.write_executable(
+            self.scripts / "test-release-scripts.py", "#!/usr/bin/env python3\n"
+        )
+        resources = self.root / "Sources/Kontext/Resources"
+        resources.mkdir(parents=True)
+        (resources / "Kontext-Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleShortVersionString": HOST_VERSION,
+            "CFBundleVersion": HOST_VERSION,
+            "SUFeedURL": "https://example.invalid/appcast.xml",
+            "SUPublicEDKey": TEST_PUBLIC_KEY,
+            "SUEnableAutomaticChecks": True,
+            "SUAutomaticallyUpdate": False,
+            "SUScheduledCheckInterval": 86400,
+            "CFBundleIdentifier": "dev.gotacat.Kontext",
+            "CFBundleDisplayName": "Kontext",
+            "CFBundleExecutable": "Kontext",
+            "CFBundleIconFile": "Kontext.icns",
+            "CFBundlePackageType": "APPL",
+            "LSUIElement": True,
+            "LSMinimumSystemVersion": "26.0",
+            "CFBundleURLTypes": [{
+                "CFBundleURLName": "dev.gotacat.Kontext.url",
+                "CFBundleURLSchemes": ["kontext"],
+            }],
+        }))
+        extension_resources = self.root / "Sources/KontextFinderSync/Resources"
+        extension_resources.mkdir(parents=True)
+        (extension_resources / "KontextFinderSync-Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": "dev.gotacat.Kontext.FinderSync",
+            "CFBundleDisplayName": "Kontext",
+            "CFBundleExecutable": "KontextFinderSync",
+            "CFBundlePackageType": "XPC!",
+            "CFBundleShortVersionString": EXTENSION_VERSION,
+            "CFBundleVersion": EXTENSION_VERSION,
+            "LSMinimumSystemVersion": "26.0",
+            "NSExtension": {
+                "NSExtensionPointIdentifier": "com.apple.FinderSync",
+                "NSExtensionPrincipalClass": "KontextFinderSync",
+            },
+        }))
+        (extension_resources / "KontextFinderSync.entitlements").write_bytes(
+            plistlib.dumps(ENTITLEMENTS)
+        )
+        self.info_plist = resources / "Kontext-Info.plist"
+        self.extension_info_plist = extension_resources / "KontextFinderSync-Info.plist"
+        self.entitlements_path = extension_resources / "KontextFinderSync.entitlements"
+        self.tools = self.root / ".build/artifacts/sparkle/Sparkle/bin"
+        self.tools.mkdir(parents=True)
+        # The guard owns invoking Sparkle and propagating its result, not crypto.
+        self.write_executable(self.tools / "sign_update", f'''#!/bin/zsh
+[[ "$1" == --verify && "$3" == '{TEST_SIGNATURE}' && "$(<"$2")" == '{TEST_MESSAGE}' ]]
+''')
+
+    def write_executable(self, path, text):
+        path.write_text(text)
+        path.chmod(0o755)
+
+    def run_script(self, name, *arguments, env=None):
+        return subprocess.run(
+            ["/bin/zsh", str(self.scripts / name), *map(str, arguments)],
+            cwd=self.root, env=env, text=True, capture_output=True, timeout=20,
+        )
+
+    def run_codesign(self, *arguments):
+        result = subprocess.run(
+            ["codesign", *map(str, arguments)],
+            text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def sign_appex(self, app, entitlements_path=None):
+        appex = app / "Contents/PlugIns/KontextFinderSync.appex"
+        self.run_codesign(
+            "--force", "--sign", "-", "--timestamp=none",
+            "--entitlements", entitlements_path or self.entitlements_path,
+            appex,
+        )
+
+    def sign_framework(self, framework):
+        autoupdate = framework / "Versions/B/Autoupdate"
+        if autoupdate.exists():
+            self.run_codesign("--force", "--sign", "-", "--timestamp=none", autoupdate)
+        self.run_codesign("--force", "--sign", "-", "--timestamp=none", framework)
+
+    def sign(self, app):
+        framework = app / "Contents/Frameworks/Sparkle.framework"
+        if framework.exists():
+            self.sign_framework(framework)
+        appex = app / "Contents/PlugIns/KontextFinderSync.appex"
+        if appex.exists():
+            self.sign_appex(app)
+        self.run_codesign("--force", "--sign", "-", "--timestamp=none", app)
+
+    def new_bundle(self, name="Kontext"):
+        app = self.root / "bundles" / f"{name}.app"
+        app.parent.mkdir(parents=True, exist_ok=True)
+        contents = app / "Contents"
+        framework = contents / "Frameworks/Sparkle.framework"
+        (contents / "MacOS").mkdir(parents=True)
+        (contents / "Resources").mkdir()
+        (framework / "Versions/B/Resources").mkdir(parents=True)
+        values = plistlib.loads(self.info_plist.read_bytes())
+        shutil.copyfile(self.stub_binaries["arm64"], contents / "MacOS/Kontext")
+        (contents / "MacOS/Kontext").chmod(0o755)
+        nested = framework / "Versions/B/Sparkle"
+        shutil.copyfile(self.stub_binaries["arm64"], nested)
+        nested.chmod(0o755)
+        autoupdate = framework / "Versions/B/Autoupdate"
+        shutil.copyfile(self.stub_binaries["arm64"], autoupdate)
+        autoupdate.chmod(0o755)
+        (contents / "Info.plist").write_bytes(plistlib.dumps(values))
+        (contents / "Resources/Kontext.icns").write_bytes(b"fixture icon\n")
+        for language in ("ru", "en"):
+            language_dir = contents / f"Resources/{language}.lproj"
+            language_dir.mkdir()
+            (language_dir / "Localizable.strings").write_text('"key" = "value";\n')
+        (framework / "Versions/Current").symlink_to("B")
+        (framework / "Sparkle").symlink_to("Versions/Current/Sparkle")
+        (framework / "Resources").symlink_to("Versions/Current/Resources")
+        (framework / "Autoupdate").symlink_to("Versions/Current/Autoupdate")
+        (framework / "Versions/B/Resources/Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": "fixture.Sparkle",
+            "CFBundleExecutable": "Sparkle",
+            "CFBundlePackageType": "FMWK",
+            "CFBundleShortVersionString": "1.0",
+            "CFBundleVersion": "1",
+        }))
+        appex = contents / "PlugIns/KontextFinderSync.appex"
+        (appex / "Contents/MacOS").mkdir(parents=True)
+        (appex / "Contents/Resources").mkdir()
+        shutil.copyfile(
+            self.stub_binaries["appex"],
+            appex / "Contents/MacOS/KontextFinderSync",
+        )
+        (appex / "Contents/MacOS/KontextFinderSync").chmod(0o755)
+        (appex / "Contents/Info.plist").write_bytes(
+            self.extension_info_plist.read_bytes()
+        )
+        for language in ("ru", "en"):
+            language_dir = appex / f"Contents/Resources/{language}.lproj"
+            language_dir.mkdir()
+            (language_dir / "Localizable.strings").write_text('"key" = "value";\n')
+        self.sign(app)
+        return app
+
+    def run_static_smoke(self, app):
+        return self.run_script(
+            "smoke-test-app.sh", app,
+            env=dict(os.environ, KONTEXT_SMOKE_STATIC_ONLY="1"),
+        )
+
+    def update_info(self, app, **changes):
+        info = app / "Contents/Info.plist"
+        values = plistlib.loads(info.read_bytes())
+        values.update(changes)
+        info.write_bytes(plistlib.dumps(values))
+        self.sign(app)
+
+    def update_extension_info(self, app, **changes):
+        info = app / "Contents/PlugIns/KontextFinderSync.appex/Contents/Info.plist"
+        values = plistlib.loads(info.read_bytes())
+        values.update(changes)
+        info.write_bytes(plistlib.dumps(values))
+        self.sign(app)
+
+    def appcast_xml(self, directory, signature=TEST_SIGNATURE):
+        length = (directory / self.dmg_name).stat().st_size
+        repository_url = "https://github.com/xonika9/kontext-macos"
+        url = (
+            f"{repository_url}/releases/download/v26.11.22.1/"
+            f"Kontext-26.11.22.1.dmg"
+        )
+        return f'''<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <title>Kontext</title>
+    <link>{repository_url}</link>
+    <sparkle:releaseNotesLink>{repository_url}/blob/main/CHANGELOG.md</sparkle:releaseNotesLink>
+    <item>
+      <title>Kontext 26.11.22.1</title>
+      <sparkle:version>26.11.22.1</sparkle:version>
+      <sparkle:shortVersionString>26.11.22.1</sparkle:shortVersionString>
+      <enclosure url="{url}" length="{length}" type="application/octet-stream" sparkle:edSignature="{signature}" />
+    </item>
+  </channel>
+</rss>
+'''
+
+    def write_checksums(self, directory, order=None):
+        names = order or (self.dmg_name, "appcast.xml")
+        paths = {
+            self.dmg_name: directory / self.dmg_name,
+            "appcast.xml": directory / "appcast.xml",
+        }
+        (directory / "SHA256SUMS").write_text("".join(
+            hashlib.sha256(paths[name].read_bytes()).hexdigest() + "  " + name + "\n"
+            for name in names
+        ))
+
+    def write_appcast(self, directory, xml):
+        (directory / "appcast.xml").write_text(xml)
+        self.write_checksums(directory)
+
+    def make_artifacts(self, directory, signature=TEST_SIGNATURE):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / self.dmg_name).write_text(TEST_MESSAGE)
+        self.write_appcast(directory, self.appcast_xml(directory, signature=signature))
+
+    def artifact_modes(self):
+        local = self.root / "dist/release"
+        downloaded = self.root / "downloaded release"
+        self.make_artifacts(local)
+        (local / "RELEASE_NOTES.md").write_text("Fixture notes\n")
+        self.make_artifacts(downloaded)
+        return (
+            ("local", local, ()),
+            ("downloaded", downloaded, (downloaded,)),
+        )
+
+    def assert_verification_fails_in_both_modes(self, mutate, reason):
+        for mode, directory, arguments in self.artifact_modes():
+            with self.subTest(mode=mode):
+                mutate(directory)
+                result = self.run_script("verify-release-artifacts.sh", *arguments)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(reason, result.stderr)
+
+    def prepare_release_check_repo(self, swift_script="#!/bin/sh\nexit 0\n",
+                                   write_changelog=True):
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        if write_changelog:
+            (self.root / "CHANGELOG.md").write_text(
+                "## 26.11.22.1 — 2026-11-22\n\nFixture notes.\n"
+            )
+        fake_bin = self.root / "bin"
+        fake_bin.mkdir(exist_ok=True)
+        self.write_executable(fake_bin / "swift", swift_script)
+        for name in (
+            "package-app.sh", "smoke-test-app.sh", "build-release-artifacts.sh",
+        ):
+            self.write_executable(self.scripts / name, "#!/bin/sh\nexit 0\n")
+        return fake_bin
+
+    def test_secret_scan_reports_files_without_disclosing_matching_text(self):
+        build_marker = self.root / "build-ran"
+        fake_bin = self.prepare_release_check_repo(
+            swift_script='#!/bin/sh\ntouch "$BUILD_MARKER"\nexit 0\n'
+        )
+        candidate = self.root / "candidate.txt"
+        candidate.write_text("")
+        subprocess.run(["git", "add", "candidate.txt"], cwd=self.root, check=True)
+        env = dict(
+            os.environ,
+            PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+            BUILD_MARKER=str(build_marker),
+        )
+        for marker in (
+            "sk-" + "A" * 24,
+            "sk-proj-" + "A" * 24,
+            "sk-ant-" + "B" * 24,
+            "ghp_" + "B" * 24,
+            "github_pat_" + "C" * 24,
+            "-----BEGIN RSA " + "PRIVATE KEY-----",
+        ):
+            with self.subTest(prefix=marker[:3]):
+                candidate.write_text(marker + "\n")
+                result = self.run_script("release-checks.sh", env=env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("candidate.txt", result.stderr)
+                self.assertNotIn(marker, result.stdout + result.stderr)
+                self.assertFalse(build_marker.exists())
+        candidate.write_text("ordinary text\n")
+        result = self.run_script("release-checks.sh", env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(build_marker.exists())
+
+        build_marker.unlink()
+        self.write_executable(
+            fake_bin / "git", "#!/bin/sh\necho 'untrusted scanner diagnostic' >&2\nexit 2\n"
+        )
+        result = self.run_script("release-checks.sh", env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("exit 2", result.stderr)
+        self.assertNotIn("untrusted scanner diagnostic", result.stdout + result.stderr)
+        self.assertFalse(build_marker.exists())
+
+    def test_untracked_source_is_scanned_but_ignored_directories_pass(self):
+        (self.root / ".gitignore").write_text(".build/\ndist/\n")
+        build_marker = self.root / "build-ran"
+        fake_bin = self.prepare_release_check_repo(
+            swift_script='#!/bin/sh\ntouch "$BUILD_MARKER"\nexit 0\n'
+        )
+        env = dict(
+            os.environ,
+            PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+            BUILD_MARKER=str(build_marker),
+        )
+        (self.root / ".build").mkdir(exist_ok=True)
+        (self.root / ".build/leak.txt").write_text("sk-" + "D" * 24 + "\n")
+        (self.root / "dist").mkdir(exist_ok=True)
+        (self.root / "dist/leak.txt").write_text("ghp_" + "E" * 24 + "\n")
+
+        result = self.run_script("release-checks.sh", env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(build_marker.exists())
+
+        for path_text in (
+            "Sources/Kontext/NewFile.swift",
+            "docs/research/2026-12-15-new/notes.md",
+        ):
+            with self.subTest(path=path_text):
+                path = self.root / path_text
+                path.parent.mkdir(parents=True, exist_ok=True)
+                marker = "sk-proj-" + "F" * 24
+                path.write_text(marker + "\n")
+                build_marker.unlink(missing_ok=True)
+                result = self.run_script("release-checks.sh", env=env)
+                path.unlink()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(path_text, result.stderr)
+                self.assertNotIn(marker, result.stdout + result.stderr)
+                self.assertFalse(build_marker.exists())
+
+    def test_release_script_test_failure_blocks_continuation(self):
+        build_marker = self.root / "build-ran"
+        fake_bin = self.prepare_release_check_repo(
+            swift_script='#!/bin/sh\ntouch "$BUILD_MARKER"\nexit 0\n'
+        )
+        self.write_executable(
+            self.scripts / "test-release-scripts.py",
+            "#!/usr/bin/env python3\nimport sys\nsys.exit(7)\n",
+        )
+        result = self.run_script("release-checks.sh", env=dict(
+            os.environ,
+            PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+            BUILD_MARKER=str(build_marker),
+        ))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(build_marker.exists())
+
+    def test_release_script_regression_stage_runs_once(self):
+        fake_bin = self.prepare_release_check_repo()
+        counter = self.root / "release-tests-runs.txt"
+        (self.scripts / "test-release-scripts.py").write_text(
+            "#!/usr/bin/env python3\n"
+            "from pathlib import Path\n"
+            f"counter = Path({str(counter)!r})\n"
+            "with counter.open('a') as stream:\n"
+            "    stream.write('run\\n')\n"
+        )
+        result = self.run_script("release-checks.sh", env=dict(
+            os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"]
+        ))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(counter.read_text().splitlines(), ["run"])
+
+    def check_version(self, short, canonical, heading,
+                      extension_short=None, extension_canonical=None):
+        extension_short = short if extension_short is None else extension_short
+        extension_canonical = (
+            canonical if extension_canonical is None else extension_canonical
+        )
+        values = plistlib.loads(self.info_plist.read_bytes())
+        values.update(CFBundleShortVersionString=short, CFBundleVersion=canonical)
+        self.info_plist.write_bytes(plistlib.dumps(values))
+        extension_values = plistlib.loads(self.extension_info_plist.read_bytes())
+        extension_values.update(
+            CFBundleShortVersionString=extension_short,
+            CFBundleVersion=extension_canonical,
+        )
+        self.extension_info_plist.write_bytes(plistlib.dumps(extension_values))
+        (self.root / "CHANGELOG.md").write_text(heading + "\n\nFixture notes.\n")
+        return self.run_release_checks()
+
+    def run_release_checks(self):
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        fake_bin = self.root / "bin"
+        fake_bin.mkdir(exist_ok=True)
+        self.write_executable(fake_bin / "swift", "#!/bin/sh\nexit 0\n")
+        for name in (
+            "package-app.sh", "smoke-test-app.sh", "build-release-artifacts.sh",
+        ):
+            self.write_executable(self.scripts / name, "#!/bin/sh\nexit 0\n")
+        return self.run_script("release-checks.sh", env=dict(
+            os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"]))
+
+    def test_calendar_version_is_accepted_only_when_fields_and_changelog_agree(self):
+        for version, date in (("26.11.22.1", "2026-11-22"), ("27.1.5.12", "2027-01-05")):
+            with self.subTest(version=version):
+                result = self.check_version(version, version, f"## {version} — {date}")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for short, canonical, date, message in (
+            ("1.6", "1.6.0", "2026-11-22", "YY.M.D.N"),
+            ("26.01.5.1", "26.01.5.1", "2026-01-05", "YY.M.D.N"),
+            ("26.11.22.0", "26.11.22.0", "2026-11-22", "YY.M.D.N"),
+            ("26.2.30.1", "26.2.30.1", "2026-02-30", "valid date"),
+            ("26.11.22", "26.11.22.1", "2026-11-22", "disagree"),
+            ("26.11.22.1", "26.11.22.1", "2026-11-21", "CHANGELOG.md"),
+        ):
+            with self.subTest(short=short, canonical=canonical, date=date):
+                result = self.check_version(short, canonical, f"## {canonical} — {date}")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+
+    def test_release_checks_rejects_extension_version_mismatch(self):
+        cases = (
+            (
+                "extension-short",
+                "26.11.22.1", "26.11.22.1",
+                "26.11.21.1", "26.11.22.1",
+                "FinderSync CFBundleShortVersionString",
+            ),
+            (
+                "extension-build",
+                "26.11.22.1", "26.11.22.1",
+                "26.11.22.1", "26.11.22.2",
+                "FinderSync CFBundleVersion",
+            ),
+            (
+                "extension-internal-disagreement",
+                "26.11.22.1", "26.11.22.1",
+                "26.11.22.2", "26.11.22.1",
+                "FinderSync CFBundleShortVersionString",
+            ),
+        )
+        for name, short, canonical, ext_short, ext_canonical, message in cases:
+            with self.subTest(case=name):
+                result = self.check_version(
+                    short, canonical,
+                    "## 26.11.22.1 — 2026-11-22",
+                    extension_short=ext_short,
+                    extension_canonical=ext_canonical,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+
+    def test_release_checks_rejects_invalid_changelog_sections(self):
+        cases = (
+            ("lookalike", "## 26x11x22x1 — 2026-11-22\n\nFixture notes.\n", "CHANGELOG.md"),
+            (
+                "duplicate",
+                "## 26.11.22.1 — 2026-11-22\n\nFirst.\n\n"
+                "## 26.11.22.1 — 2026-11-22\n\nSecond.\n",
+                "duplicate",
+            ),
+            ("missing", "## 26.11.21.1 — 2026-11-21\n\nOlder.\n", "CHANGELOG.md"),
+            (
+                "empty",
+                "## 26.11.22.1 — 2026-11-22\n\n"
+                "## 26.11.21.1 — 2026-11-21\n\nOlder.\n",
+                "empty",
+            ),
+        )
+        for name, changelog, message in cases:
+            with self.subTest(name=name):
+                (self.root / "CHANGELOG.md").write_text(changelog)
+                result = self.run_release_checks()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+
+    def test_build_release_artifacts_rejects_bad_changelog_before_touching_artifacts(self):
+        self.write_executable(self.tools / "generate_appcast", '''#!/bin/zsh
+print '<appcast/>' > "${@: -1}/appcast.xml"
+''')
+        self.write_executable(self.scripts / "make-dmg.sh", '''#!/bin/zsh
+source "${0:A:h}/release-metadata.sh"
+print -r -- fixture-disk-image > "$dmg_path"
+''')
+        self.write_executable(
+            self.scripts / "verify-release-artifacts.sh", "#!/bin/sh\nexit 0\n"
+        )
+        artifacts = self.root / "dist/release"
+
+        (self.root / "CHANGELOG.md").write_text(
+            "## Unreleased\n\nUnreleased notes.\n\n"
+            "## 26.11.22.1 — 2026-11-22\n\nFixture release notes.\n\n"
+            "## 26.11.21.1 — 2026-11-21\n\nOlder notes.\n"
+        )
+        result = self.run_script("build-release-artifacts.sh")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        notes = (artifacts / "RELEASE_NOTES.md").read_text()
+        self.assertIn("Fixture release notes.", notes)
+        self.assertNotIn("Older notes.", notes)
+        self.assertNotIn("Unreleased", notes)
+
+        cases = (
+            ("lookalike", "## 26x11x22x1 — 2026-11-22\n\nLookalike notes.\n", "CHANGELOG.md"),
+            (
+                "duplicate",
+                "## 26.11.22.1 — 2026-11-22\n\nFirst.\n\n"
+                "## 26.11.22.1 — 2026-11-22\n\nSecond.\n",
+                "duplicate",
+            ),
+            ("wrong date", "## 26.11.22.1 — 2026-11-21\n\nWrong date notes.\n", "2026-11-22"),
+            ("missing", "## 26.11.21.1 — 2026-11-21\n\nOlder notes.\n", "CHANGELOG.md"),
+            (
+                "empty",
+                "## 26.11.22.1 — 2026-11-22\n\n"
+                "## 26.11.21.1 — 2026-11-21\n\nOlder notes.\n",
+                "empty",
+            ),
+        )
+        for name, changelog, message in cases:
+            with self.subTest(name=name):
+                shutil.rmtree(artifacts, ignore_errors=True)
+                artifacts.mkdir(parents=True)
+                sentinel = artifacts / "sentinel.txt"
+                sentinel.write_text("keep me\n")
+                (self.root / "CHANGELOG.md").write_text(changelog)
+                result = self.run_script("build-release-artifacts.sh")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(sentinel.read_text(), "keep me\n")
+                self.assertEqual(
+                    sorted(path.name for path in artifacts.iterdir()), ["sentinel.txt"]
+                )
+
+    def test_build_release_artifacts_rejects_extension_version_mismatch_before_changelog(self):
+        self.write_executable(
+            self.tools / "generate_appcast", "#!/bin/sh\nexit 0\n"
+        )
+        self.write_executable(
+            self.scripts / "verify-release-artifacts.sh", "#!/bin/sh\nexit 0\n"
+        )
+        extension_values = plistlib.loads(self.extension_info_plist.read_bytes())
+        extension_values["CFBundleVersion"] = "26.11.22.2"
+        self.extension_info_plist.write_bytes(plistlib.dumps(extension_values))
+        artifacts = self.root / "dist/release"
+        artifacts.mkdir(parents=True)
+        sentinel = artifacts / "sentinel.txt"
+        sentinel.write_text("keep me\n")
+        result = self.run_script("build-release-artifacts.sh")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FinderSync CFBundleVersion", result.stderr)
+        self.assertEqual(sentinel.read_text(), "keep me\n")
+        self.assertEqual(
+            sorted(path.name for path in artifacts.iterdir()), ["sentinel.txt"]
+        )
+
+    def test_next_version_continues_todays_sequence(self):
+        shutil.copy2(REPOSITORY / "scripts/next-version.sh", self.scripts)
+        git = ["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "t"], check=True)
+        fake_bin = self.root / "bin"
+        fake_bin.mkdir()
+        # Report the zone's date only when the script asks for Moscow's.
+        self.write_executable(
+            fake_bin / "date", '#!/bin/sh\n[ "$TZ" = Europe/Moscow ] && echo 26.11.2\n')
+        env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"])
+
+        def next_version():
+            result = self.run_script("next-version.sh", env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout.strip()
+
+        for tag in ("v1.5.0", "v26.11.1.4", "v26.11.22.7"):
+            subprocess.run(git + ["tag", tag], check=True)
+        self.assertEqual(next_version(), "26.11.2.1")
+        for tag in ("v26.11.2.9", "v26.11.2.10"):
+            subprocess.run(git + ["tag", tag], check=True)
+        self.assertEqual(next_version(), "26.11.2.11")
+
+    def test_missing_signature_tool_blocks_verification(self):
+        artifacts = self.root / "dist/release"
+        self.make_artifacts(artifacts)
+        (artifacts / "RELEASE_NOTES.md").write_text("Fixture notes\n")
+        (self.tools / "sign_update").unlink()
+        result = self.run_script("verify-release-artifacts.sh")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("sign_update", result.stderr)
+
+    def test_downloaded_artifacts_are_verified_without_local_release_notes(self):
+        # This is exactly the three-file public attachment set, in a path with spaces.
+        downloaded = self.root / "downloaded release"
+        self.make_artifacts(downloaded)
+        result = self.run_script("verify-release-artifacts.sh", downloaded)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_signature_is_verified_against_the_trusted_public_key(self):
+        downloaded = self.root / "downloaded"
+        self.make_artifacts(downloaded)
+        result = self.run_script("verify-release-artifacts.sh", downloaded)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        values = plistlib.loads(self.info_plist.read_bytes())
+        values["SUPublicEDKey"] = TEST_WRONG_PUBLIC_KEY
+        self.info_plist.write_bytes(plistlib.dumps(values))
+        result = self.run_script("verify-release-artifacts.sh", downloaded)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SUPublicEDKey", result.stderr)
+
+    def test_missing_public_key_verifier_blocks_verification(self):
+        downloaded = self.root / "downloaded"
+        self.make_artifacts(downloaded)
+        fake_bin = self.root / "bin"
+        fake_bin.mkdir()
+        os.symlink(sys.executable, fake_bin / "python3")
+        result = self.run_script("verify-release-artifacts.sh", downloaded, env=dict(
+            os.environ, PATH=str(fake_bin)))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("swift", result.stderr)
+
+    def test_secret_scan_rejects_private_key_candidates_without_disclosing_them(self):
+        for label, secret in (
+            ("32-byte", base64.b64encode(bytes(range(32))).decode()),
+            ("96-byte", base64.b64encode(bytes(range(96))).decode()),
+            ("assigned-32-byte", "KEY=" + base64.b64encode(bytes(range(32))).decode()),
+            ("assigned-96-byte", "KEY=" + base64.b64encode(bytes(range(96))).decode()),
+        ):
+            for location in ("appcast", "release-notes"):
+                with self.subTest(label=label, location=location):
+                    directory = self.root / f"downloaded-{label}-{location}"
+                    self.make_artifacts(directory)
+                    if location == "appcast":
+                        appcast = directory / "appcast.xml"
+                        appcast.write_text(
+                            appcast.read_text() + f"<!-- {secret} -->\n"
+                        )
+                        self.write_checksums(directory)
+                        artifact_name = "appcast.xml"
+                    else:
+                        (directory / "RELEASE_NOTES.md").write_text(
+                            f"Fixture notes\n{secret}\n"
+                        )
+                        artifact_name = "RELEASE_NOTES.md"
+                    result = self.run_script("verify-release-artifacts.sh", directory)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(artifact_name, result.stderr)
+                    self.assertNotIn(secret.removeprefix("KEY="), result.stdout + result.stderr)
+
+    def test_secret_scan_allows_public_key_and_checksums(self):
+        downloaded = self.root / "downloaded"
+        self.make_artifacts(downloaded)
+        (downloaded / "RELEASE_NOTES.md").write_text(
+            f"Fixture notes\nSUPublicEDKey: {TEST_PUBLIC_KEY}\n"
+        )
+        result = self.run_script("verify-release-artifacts.sh", downloaded)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_invalid_downloaded_signature_is_rejected(self):
+        downloaded = self.root / "downloaded"
+        self.make_artifacts(downloaded, signature="invalid-signature")
+        result = self.run_script("verify-release-artifacts.sh", downloaded)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("signature", result.stderr)
+
+    def test_downloaded_checksums_are_checked(self):
+        downloaded = self.root / "downloaded"
+        self.make_artifacts(downloaded)
+        (downloaded / "appcast.xml").write_text(
+            (downloaded / "appcast.xml").read_text() + "<!-- changed after hashing -->\n"
+        )
+        result = self.run_script("verify-release-artifacts.sh", downloaded)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Checksums", result.stderr)
+
+    def test_default_verification_still_requires_local_notes(self):
+        artifacts = self.root / "dist/release"
+        self.make_artifacts(artifacts)
+        notes = artifacts / "RELEASE_NOTES.md"
+        notes.write_text("Fixture notes\n")
+        result = self.run_script("verify-release-artifacts.sh")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        notes.unlink()
+        result = self.run_script("verify-release-artifacts.sh")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Release notes", result.stderr)
+
+    def test_bundle_static_checks_accept_valid_fixture(self):
+        app = self.new_bundle()
+        result = self.run_static_smoke(app)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Static checks passed", result.stdout)
+
+    def test_bundle_rejects_missing_and_unexpected_resources(self):
+        cases = (
+            ("host-missing-icon", "Contents/Resources/Kontext.icns", None,
+             "Host Contents/Resources"),
+            ("host-missing-localization", "Contents/Resources/en.lproj", None,
+             "Host Contents/Resources"),
+            ("host-extra", None, "Contents/Resources/Extra.txt",
+             "Host Contents/Resources"),
+            ("host-extra-localization", None, "Contents/Resources/de.lproj",
+             "Host Contents/Resources"),
+            ("extension-missing", "Contents/PlugIns/KontextFinderSync.appex/Contents/Resources/en.lproj",
+             None, "FinderSync Contents/Resources"),
+            ("extension-extra", None,
+             "Contents/PlugIns/KontextFinderSync.appex/Contents/Resources/Extra.txt",
+             "FinderSync Contents/Resources"),
+        )
+        for index, (name, remove, add, message) in enumerate(cases):
+            with self.subTest(case=name):
+                app = self.new_bundle(f"resources-{index}")
+                if remove:
+                    target = app / remove
+                    if target.is_dir():
+                        shutil.rmtree(target)
+                    else:
+                        target.unlink()
+                if add:
+                    target = app / add
+                    if add.endswith(".lproj"):
+                        target.mkdir()
+                    else:
+                        target.write_text("extra\n")
+                self.sign(app)
+                result = self.run_static_smoke(app)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+
+    def test_bundle_rejects_empty_localization_files(self):
+        app = self.new_bundle("empty-localization")
+        for relative in (
+            "Contents/Resources/ru.lproj/Localizable.strings",
+            "Contents/PlugIns/KontextFinderSync.appex/Contents/Resources/en.lproj/Localizable.strings",
+        ):
+            with self.subTest(path=relative):
+                path = app / relative
+                path.write_text("")
+                self.sign(app)
+                result = self.run_static_smoke(app)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Localizable.strings", result.stderr)
+                path.write_text('"key" = "value";\n')
+                self.sign(app)
+
+    def test_bundle_rejects_private_files_and_sparkle_headers(self):
+        private_paths = (
+            "Contents/Frameworks/Sparkle.framework/Versions/B/Resources/.claude/skills/release/SKILL.md",
+            "Contents/Frameworks/Sparkle.framework/Versions/B/Resources/.agents/skills/release/SKILL.md",
+        )
+        for index, relative in enumerate(private_paths):
+            with self.subTest(private=relative):
+                app = self.new_bundle(f"private-{index}")
+                injected = app / relative
+                injected.parent.mkdir(parents=True)
+                injected.write_text("private\n")
+                self.sign(app)
+                result = self.run_static_smoke(app)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("private file", result.stderr)
+                self.assertIn(".claude" if ".claude" in relative else ".agents", result.stderr)
+        with self.subTest(header=True):
+            app = self.new_bundle("header")
+            header = app / "Contents/Frameworks/Sparkle.framework/Versions/B/Headers/Sparkle.h"
+            header.parent.mkdir(parents=True)
+            header.write_text("// fixture header\n")
+            self.sign(app)
+            result = self.run_static_smoke(app)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Sparkle header", result.stderr)
+            self.assertIn("Headers", result.stderr)
+        with self.subTest(modulemap=True):
+            app = self.new_bundle("modulemap")
+            modulemap = app / "Contents/Frameworks/Sparkle.framework/Versions/B/Modules/module.modulemap"
+            modulemap.parent.mkdir(parents=True)
+            modulemap.write_text("module fixture {}\n")
+            self.sign(app)
+            result = self.run_static_smoke(app)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Sparkle header", result.stderr)
+        with self.subTest(swiftpm_bundle=True):
+            app = self.new_bundle("swiftpm-bundle")
+            bundle_dir = (
+                app / "Contents/Frameworks/Sparkle.framework/Versions/B/Resources"
+                / "Kontext_Kontext.bundle"
+            )
+            bundle_dir.mkdir(parents=True)
+            (bundle_dir / "Info.plist").write_text("fixture\n")
+            self.sign(app)
+            result = self.run_static_smoke(app)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("SwiftPM resource bundle", result.stderr)
+            self.assertIn("Kontext_Kontext.bundle", result.stderr)
+
+    def test_bundle_rejects_non_arm64_binaries(self):
+        for name, relative in (
+            ("main", "Contents/MacOS/Kontext"),
+            ("nested", "Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle"),
+            ("appex", "Contents/PlugIns/KontextFinderSync.appex/Contents/MacOS/KontextFinderSync"),
+        ):
+            with self.subTest(binary=name):
+                app = self.new_bundle(f"architecture-{name}")
+                binary = app / relative
+                shutil.copyfile(self.stub_binaries["x86_64"], binary)
+                binary.chmod(0o755)
+                self.sign(app)
+                result = self.run_static_smoke(app)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("arm64", result.stderr)
+                self.assertIn("x86_64", result.stderr)
+
+    def test_bundle_rejects_broken_or_unsafe_symlinks(self):
+        outside = self.root / "outside-target"
+        outside.write_text("outside\n")
+        for name, target, message in (
+            ("broken", "Missing", "broken"),
+            ("absolute", "/tmp", "relative"),
+            ("escaping", "../../../../../outside-target", "escapes"),
+        ):
+            with self.subTest(symlink=name):
+                app = self.new_bundle(f"symlink-{name}")
+                link = app / "Contents/Frameworks/Sparkle.framework/Resources"
+                link.unlink()
+                link.symlink_to(target)
+                result = self.run_static_smoke(app)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("symlink", result.stderr)
+                self.assertIn(message, result.stderr)
+
+    def test_bundle_rejects_invalid_signature(self):
+        app = self.new_bundle("bad-signature")
+        icon = app / "Contents/Resources/Kontext.icns"
+        icon.write_bytes(icon.read_bytes() + b"tampered")
+        result = self.run_static_smoke(app)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("Static checks passed", result.stdout)
+
+    def test_bundle_rejects_mutated_sparkle_fields(self):
+        cases = (
+            ("feed-insecure", {"SUFeedURL": "http://insecure.invalid/appcast.xml"},
+             ("SUFeedURL", "HTTPS")),
+            ("feed-mismatch", {"SUFeedURL": "https://other.invalid/appcast.xml"},
+             ("SUFeedURL", "does not match")),
+            ("key-short", {"SUPublicEDKey": "fixture-public-key"},
+             ("SUPublicEDKey", "32-byte", "base64")),
+            ("key-invalid-base64", {"SUPublicEDKey": "!" * 43 + "="},
+             ("SUPublicEDKey", "32-byte")),
+            ("key-wrong-length", {"SUPublicEDKey": base64.b64encode(bytes(31)).decode()},
+             ("SUPublicEDKey", "32-byte")),
+            ("key-mismatch", {"SUPublicEDKey": base64.b64encode(b"\x01" * 32).decode()},
+             ("SUPublicEDKey", "does not match")),
+            ("automatic-checks", {"SUEnableAutomaticChecks": False},
+             ("SUEnableAutomaticChecks", "true")),
+            ("automatic-update", {"SUAutomaticallyUpdate": True},
+             ("SUAutomaticallyUpdate", "false")),
+            ("check-interval", {"SUScheduledCheckInterval": 60},
+             ("SUScheduledCheckInterval", "does not match")),
+            ("check-interval-zero", {"SUScheduledCheckInterval": 0},
+             ("SUScheduledCheckInterval", "positive integer")),
+        )
+        for name, changes, messages in cases:
+            with self.subTest(field=name):
+                app = self.new_bundle(f"sparkle-{name}")
+                self.update_info(app, **changes)
+                result = self.run_static_smoke(app)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("Static checks passed", result.stdout)
+                for message in messages:
+                    self.assertIn(message, result.stderr)
+
+    def test_bundle_rejects_missing_url_scheme_and_bad_host_fields(self):
+        cases = (
+            (
+                "url-scheme",
+                {"CFBundleURLTypes": [{
+                    "CFBundleURLName": "dev.gotacat.Kontext.url",
+                    "CFBundleURLSchemes": ["other"],
+                }]},
+                ("CFBundleURLTypes", "kontext"),
+            ),
+            ("bundle-id", {"CFBundleIdentifier": "dev.gotacat.Other"},
+             ("CFBundleIdentifier",)),
+            ("display-name", {"CFBundleDisplayName": "Other"},
+             ("CFBundleDisplayName",)),
+            ("ui-element", {"LSUIElement": False},
+             ("LSUIElement", "true")),
+            ("minimum-system", {"LSMinimumSystemVersion": "15.0"},
+             ("LSMinimumSystemVersion", "26.0")),
+            ("icon", {"CFBundleIconFile": "Other.icns"},
+             ("CFBundleIconFile", "Kontext.icns")),
+            ("host-version", {"CFBundleVersion": "26.11.22.2"},
+             ("Host CFBundleVersion", "does not match")),
+            ("host-short-version", {"CFBundleShortVersionString": "26.11.21.1"},
+             ("Host CFBundleShortVersionString", "does not match")),
+        )
+        for name, changes, messages in cases:
+            with self.subTest(field=name):
+                app = self.new_bundle(f"host-{name}")
+                self.update_info(app, **changes)
+                result = self.run_static_smoke(app)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("Static checks passed", result.stdout)
+                for message in messages:
+                    self.assertIn(message, result.stderr)
+
+    def test_bundle_rejects_extension_version_mismatch(self):
+        cases = (
+            ("short", {"CFBundleShortVersionString": "26.11.21.1"},
+             ("FinderSync CFBundleShortVersionString", "does not match host")),
+            ("build", {"CFBundleVersion": "26.11.22.2"},
+             ("FinderSync CFBundleVersion", "does not match host")),
+        )
+        for name, changes, messages in cases:
+            with self.subTest(case=name):
+                app = self.new_bundle(f"extension-version-{name}")
+                self.update_extension_info(app, **changes)
+                result = self.run_static_smoke(app)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("Static checks passed", result.stdout)
+                for message in messages:
+                    self.assertIn(message, result.stderr)
+
+    def test_bundle_rejects_mutated_extension_plist_fields(self):
+        cases = (
+            ("bundle-id", {"CFBundleIdentifier": "dev.gotacat.Kontext.Other"},
+             ("CFBundleIdentifier",)),
+            ("package-type", {"CFBundlePackageType": "APPL"},
+             ("CFBundlePackageType", "XPC!")),
+            ("extension-point", {"NSExtension": {
+                "NSExtensionPointIdentifier": "com.apple.Other",
+                "NSExtensionPrincipalClass": "KontextFinderSync",
+            }}, ("NSExtensionPointIdentifier", "com.apple.FinderSync")),
+            ("principal-class", {"NSExtension": {
+                "NSExtensionPointIdentifier": "com.apple.FinderSync",
+                "NSExtensionPrincipalClass": "OtherClass",
+            }}, ("NSExtensionPrincipalClass", "KontextFinderSync")),
+            ("minimum-system", {"LSMinimumSystemVersion": "15.0"},
+             ("LSMinimumSystemVersion", "26.0")),
+        )
+        for name, changes, messages in cases:
+            with self.subTest(field=name):
+                app = self.new_bundle(f"extension-{name}")
+                self.update_extension_info(app, **changes)
+                result = self.run_static_smoke(app)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("Static checks passed", result.stdout)
+                for message in messages:
+                    self.assertIn(message, result.stderr)
+
+    def test_bundle_rejects_missing_extension_main_symbol(self):
+        app = self.new_bundle("missing-extension-main")
+        executable = app / "Contents/PlugIns/KontextFinderSync.appex/Contents/MacOS/KontextFinderSync"
+        shutil.copyfile(self.stub_binaries["arm64"], executable)
+        executable.chmod(0o755)
+        self.sign(app)
+        result = self.run_static_smoke(app)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("Static checks passed", result.stdout)
+        self.assertIn("_NSExtensionMain", result.stderr)
+
+    def test_bundle_rejects_missing_or_incomplete_entitlements(self):
+        with self.subTest(case="missing-entitlements"):
+            app = self.new_bundle("entitlements-missing")
+            appex = app / "Contents/PlugIns/KontextFinderSync.appex"
+            self.run_codesign("--force", "--sign", "-", "--timestamp=none", appex)
+            self.run_codesign("--force", "--sign", "-", "--timestamp=none", app)
+            result = self.run_static_smoke(app)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("Static checks passed", result.stdout)
+            self.assertIn("entitlements", result.stderr)
+
+        variants = (
+            (
+                "sandbox-disabled",
+                {
+                    "com.apple.security.app-sandbox": False,
+                    "com.apple.security.temporary-exception.files.home-relative-path.read-only": [
+                        "/Library/Application Support/Kontext/",
+                    ],
+                },
+                ("com.apple.security.app-sandbox",),
+            ),
+            (
+                "sandbox-missing",
+                {
+                    "com.apple.security.temporary-exception.files.home-relative-path.read-only": [
+                        "/Library/Application Support/Kontext/",
+                    ],
+                },
+                ("com.apple.security.app-sandbox",),
+            ),
+            (
+                "exception-missing",
+                {
+                    "com.apple.security.app-sandbox": True,
+                    "com.apple.security.temporary-exception.files.home-relative-path.read-only": [
+                        "/Library/Other/",
+                    ],
+                },
+                (
+                    "temporary-exception.files.home-relative-path.read-only",
+                    "/Library/Application Support/Kontext/",
+                ),
+            ),
+            (
+                "exception-without-trailing-slash",
+                {
+                    "com.apple.security.app-sandbox": True,
+                    "com.apple.security.temporary-exception.files.home-relative-path.read-only": [
+                        "/Library/Application Support/Kontext",
+                    ],
+                },
+                ("temporary-exception", "/Library/Application Support/Kontext/"),
+            ),
+        )
+        for name, entitlements, messages in variants:
+            with self.subTest(case=name):
+                app = self.new_bundle(f"entitlements-{name}")
+                path = self.root / f"entitlements-{name}.plist"
+                path.write_bytes(plistlib.dumps(entitlements))
+                self.sign_appex(app, entitlements_path=path)
+                self.run_codesign("--force", "--sign", "-", "--timestamp=none", app)
+                result = self.run_static_smoke(app)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("Static checks passed", result.stdout)
+                for message in messages:
+                    self.assertIn(message, result.stderr)
+
+    def test_varied_xml_formatting_and_checksum_order_pass_in_both_modes(self):
+        for mode, directory, arguments in self.artifact_modes():
+            length = (directory / self.dmg_name).stat().st_size
+            formatted = f"""<?xml version='1.0' encoding='UTF-8'?>
+<rss version='2.0'
+     xmlns:sparkle='http://www.andymatuschak.org/xml-namespaces/sparkle'>
+  <channel>
+    <link>
+      https://github.com/xonika9/kontext-macos
+    </link>
+    <item>
+      <sparkle:shortVersionString>
+        26.11.22.1
+      </sparkle:shortVersionString>
+      <sparkle:version>26.11.22.1</sparkle:version>
+      <enclosure
+        type='application/octet-stream'
+        sparkle:edSignature='{TEST_SIGNATURE}'
+        length='{length}'
+        url='https://github.com/xonika9/kontext-macos/releases/download/v26.11.22.1/Kontext-26.11.22.1.dmg' />
+    </item>
+  </channel>
+</rss>
+"""
+            self.write_appcast(directory, formatted)
+            for order in (
+                (self.dmg_name, "appcast.xml"),
+                ("appcast.xml", self.dmg_name),
+            ):
+                with self.subTest(mode=mode, order=order):
+                    self.write_checksums(directory, order=order)
+                    result = self.run_script("verify-release-artifacts.sh", *arguments)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_fields_split_across_two_items_are_rejected(self):
+        def mutate(directory):
+            xml = self.appcast_xml(directory).replace(
+                "<enclosure ",
+                "</item>\n    <item>\n      <enclosure ",
+                1,
+            )
+            self.write_appcast(directory, xml)
+
+        self.assert_verification_fails_in_both_modes(mutate, "exactly one update <item>")
+
+    def test_false_match_inside_xml_comment_is_rejected(self):
+        def mutate(directory):
+            xml = self.appcast_xml(directory).replace(
+                "<sparkle:version>26.11.22.1</sparkle:version>",
+                "<!-- <sparkle:version>26.11.22.1</sparkle:version> -->\n"
+                "      <sparkle:version>26.11.1.1</sparkle:version>",
+                1,
+            )
+            self.write_appcast(directory, xml)
+
+        self.assert_verification_fails_in_both_modes(
+            mutate, "does not describe version 26.11.22.1"
+        )
+
+    def test_malformed_appcast_xml_is_rejected(self):
+        def mutate(directory):
+            xml = self.appcast_xml(directory).replace("</channel>", "", 1)
+            self.write_appcast(directory, xml)
+
+        self.assert_verification_fails_in_both_modes(mutate, "not valid XML")
+
+    def test_plain_http_links_are_rejected(self):
+        def mutate_download(directory):
+            xml = self.appcast_xml(directory).replace(
+                'url="https://', 'url="http://', 1
+            )
+            self.write_appcast(directory, xml)
+
+        def mutate_release_notes(directory):
+            xml = self.appcast_xml(directory).replace(
+                "<sparkle:releaseNotesLink>https://",
+                "<sparkle:releaseNotesLink>http://",
+                1,
+            )
+            self.write_appcast(directory, xml)
+
+        for label, mutate in (
+            ("download", mutate_download),
+            ("release notes", mutate_release_notes),
+        ):
+            with self.subTest(link=label):
+                self.assert_verification_fails_in_both_modes(
+                    mutate, "plain HTTP address"
+                )
+
+    def test_enclosure_url_and_byte_length_must_match_exactly(self):
+        def mutate_url(directory):
+            xml = self.appcast_xml(directory).replace(
+                "/v26.11.22.1/Kontext-26.11.22.1.dmg",
+                "/v26.11.22.2/Kontext-26.11.22.2.dmg",
+                1,
+            )
+            self.write_appcast(directory, xml)
+
+        def mutate_length(directory):
+            length = (directory / self.dmg_name).stat().st_size
+            xml = self.appcast_xml(directory).replace(
+                f'length="{length}"', f'length="{length + 1}"', 1
+            )
+            self.write_appcast(directory, xml)
+
+        for label, mutate, reason in (
+            ("url", mutate_url, "does not point at"),
+            ("length", mutate_length, "does not match disk image size"),
+        ):
+            with self.subTest(field=label):
+                self.assert_verification_fails_in_both_modes(mutate, reason)
+
+    def test_two_matching_enclosures_are_rejected(self):
+        def mutate(directory):
+            xml = self.appcast_xml(directory)
+            start = xml.index("<enclosure ")
+            end = xml.index("/>", start) + 2
+            enclosure = xml[start:end]
+            self.write_appcast(directory, xml.replace(enclosure, enclosure + "\n      " + enclosure, 1))
+
+        self.assert_verification_fails_in_both_modes(
+            mutate, "exactly one enclosure; found 2"
+        )
+
+    def test_checksum_set_must_contain_exactly_the_expected_entries_in_both_modes(self):
+        def without(name):
+            def mutate(directory):
+                checksums = directory / "SHA256SUMS"
+                lines = checksums.read_text().splitlines()
+                checksums.write_text("".join(
+                    line + "\n" for line in lines if not line.endswith("  " + name)
+                ))
+            return mutate
+
+        def extra(directory):
+            checksums = directory / "SHA256SUMS"
+            checksums.write_text(checksums.read_text() + "0" * 64 + "  extra.txt\n")
+
+        def duplicate(directory):
+            checksums = directory / "SHA256SUMS"
+            lines = checksums.read_text().splitlines()
+            checksums.write_text("\n".join(lines + [lines[0]]) + "\n")
+
+        def malformed(directory):
+            checksums = directory / "SHA256SUMS"
+            lines = checksums.read_text().splitlines()
+            lines[0] = "not-a-checksum  " + self.dmg_name
+            checksums.write_text("\n".join(lines) + "\n")
+
+        def wrong_digest(directory):
+            checksums = directory / "SHA256SUMS"
+            lines = checksums.read_text().splitlines()
+            _, name = lines[0].split("  ", 1)
+            lines[0] = "0" * 64 + "  " + name
+            checksums.write_text("\n".join(lines) + "\n")
+
+        for label, mutate, reason in (
+            ("missing appcast", without("appcast.xml"), "missing an entry for: appcast.xml"),
+            ("missing dmg", without(self.dmg_name), "missing an entry for: " + self.dmg_name),
+            ("extra", extra, "unexpected extra entry: extra.txt"),
+            ("duplicate", duplicate, "duplicate entry for: " + self.dmg_name),
+            ("malformed", malformed, "malformed entry on line 1"),
+            ("wrong digest", wrong_digest, "Checksums do not match the artifacts"),
+        ):
+            with self.subTest(case=label):
+                self.assert_verification_fails_in_both_modes(mutate, reason)
+
+    def test_checksum_entries_are_validated_before_shasum_runs(self):
+        fake_bin = self.root / "fake-bin"
+        fake_bin.mkdir()
+        marker = self.root / "shasum-ran"
+        self.write_executable(
+            fake_bin / "shasum", f"#!/bin/sh\ntouch '{marker}'\nexit 0\n"
+        )
+        env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"])
+        for mode, directory, arguments in self.artifact_modes():
+            with self.subTest(mode=mode):
+                (directory / "SHA256SUMS").write_text("not a checksum line\n")
+                result = self.run_script(
+                    "verify-release-artifacts.sh", *arguments, env=env
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("malformed entry on line 1", result.stderr)
+                self.assertFalse(marker.exists())
+
+
+FAKE_APP_SCRIPT = r'''#!/usr/bin/env python3
+import fcntl
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+home = Path(os.environ["HOME"])
+support_dir = home / "Library/Application Support/Kontext"
+lock_path = support_dir / "dev.gotacat.Kontext.instance.lock"
+token_path = support_dir / "ipc.token"
+state = Path(os.environ["FAKE_APP_STATE"])
+scenario = os.environ.get("FAKE_APP_SCENARIO", "normal")
+role = os.environ.get("FAKE_APP_ROLE", "launch")
+
+
+def log(message):
+    with open(state / "events.log", "a") as handle:
+        handle.write("{} {}\n".format(os.getpid(), message))
+
+
+def install_handlers():
+    def handler(signum, frame):
+        log("signal {}".format(signum))
+        with open(state / "signal.marker", "a") as handle:
+            handle.write("{} {}\n".format(os.getpid(), signum))
+        sys.exit(128 + signum)
+    signal.signal(signal.SIGTERM, handler)
+    signal.signal(signal.SIGINT, handler)
+
+
+if role == "foreign_holder":
+    os.makedirs(support_dir, exist_ok=True)
+    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    install_handlers()
+    (state / "foreign.pid").write_text("{}\n".format(os.getpid()))
+    log("foreign_claimed")
+    (state / "foreign.locked").write_text("locked\n")
+    while True:
+        time.sleep(1)
+
+launches = state / "launches"
+count = int(launches.read_text()) if launches.exists() else 0
+count += 1
+launches.write_text(str(count))
+log("launch {} {} skip_registration={}".format(
+    count, scenario, os.environ.get("KONTEXT_SMOKE_SKIP_REGISTRATION", "")))
+if count == 1:
+    (state / "primary.pid").write_text("{}\n".format(os.getpid()))
+elif count == 2:
+    (state / "second.pid").write_text("{}\n".format(os.getpid()))
+
+if scenario == "concurrent_foreign":
+    child_env = dict(os.environ, FAKE_APP_ROLE="foreign_holder")
+    subprocess.Popen(
+        [sys.executable, __file__],
+        env=child_env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + 5
+    while not (state / "foreign.locked").exists():
+        if time.monotonic() > deadline:
+            log("foreign_start_timeout")
+            sys.exit(2)
+        time.sleep(0.02)
+    log("foreign_ready")
+
+if scenario == "hung_second" and count >= 2:
+    install_handlers()
+    log("second_hung")
+    while True:
+        time.sleep(1)
+
+os.makedirs(support_dir, exist_ok=True)
+descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    os.close(descriptor)
+    log("secondary_exit")
+    sys.exit(0)
+
+token_path.write_text("a" * 64)
+os.chmod(token_path, 0o600)
+install_handlers()
+log("primary_claimed")
+while True:
+    time.sleep(1)
+'''
+
+FAKE_OPEN_SCRIPT = r'''#!/usr/bin/env python3
+import os
+from pathlib import Path
+import sys
+import urllib.parse
+
+args = sys.argv[1:]
+if not args:
+    sys.exit(0)
+url = args[-1]
+home = Path(os.environ["HOME"])
+state = Path(os.environ["FAKE_APP_STATE"])
+
+
+def log(message):
+    with open(state / "events.log", "a") as handle:
+        handle.write("{} {}\n".format(os.getpid(), message))
+
+
+parsed = urllib.parse.urlparse(url)
+query = urllib.parse.parse_qs(parsed.query)
+log("open {}".format(parsed.scheme + "://" + parsed.netloc))
+if parsed.scheme != "kontext" or parsed.netloc != "run":
+    sys.exit(0)
+token_path = home / "Library/Application Support/Kontext/ipc.token"
+token = token_path.read_text().strip() if token_path.exists() else ""
+supplied = query.get("token", [""])[0]
+if not token or supplied != token:
+    log("open_rejected")
+    sys.exit(0)
+if query.get("action", [""])[0] != "createFile":
+    log("open_ignored")
+    sys.exit(0)
+target = query.get("target", [""])[0]
+if not target or not os.path.isdir(target):
+    log("open_missing_target")
+    sys.exit(0)
+extension = "md" if query.get("template", [""])[0] == "md" else "txt"
+index = 1
+while True:
+    name = "Untitled.{}".format(extension) if index == 1 else "Untitled {}.{}".format(index, extension)
+    candidate = Path(target) / name
+    if not candidate.exists():
+        candidate.write_text("")
+        log("open_created {}".format(name))
+        break
+    index += 1
+sys.exit(0)
+'''
+
+FAKE_PLUGINKIT_SCRIPT = r'''#!/bin/sh
+state="$FAKE_APP_STATE"
+echo "pluginkit $*" >> "$state/events.log"
+case "$1" in
+  -a)
+    printf '%s\n' "$2" > "$state/pluginkit.added"
+    ;;
+  -r)
+    rm -f "$state/pluginkit.added"
+    ;;
+  -m)
+    id=""
+    shift
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-i" ]; then
+        id="$2"
+        shift
+      fi
+      shift
+    done
+    if [ -f "$state/pluginkit.added" ]; then
+      printf '+   %s(26.11.22.1) %s\n' "$id" "$(cat "$state/pluginkit.added")"
+    fi
+    ;;
+esac
+exit 0
+'''
+
+
+class SmokeTestScriptTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="kontext-smoke-tests-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.tmpdir = self.root / "tmp"
+        self.tmpdir.mkdir()
+        self.scripts = self.root / "scripts"
+        self.scripts.mkdir()
+        for name in ("release-metadata.sh", "smoke-test-app.sh"):
+            shutil.copy2(REPOSITORY / "scripts" / name, self.scripts / name)
+        resources = self.root / "Sources/Kontext/Resources"
+        resources.mkdir(parents=True)
+        extension_resources = self.root / "Sources/KontextFinderSync/Resources"
+        extension_resources.mkdir(parents=True)
+        self.host_values = {
+            "CFBundleIdentifier": "dev.gotacat.Kontext",
+            "CFBundleDisplayName": "Kontext",
+            "CFBundleExecutable": "Kontext",
+            "CFBundleIconFile": "Kontext.icns",
+            "CFBundlePackageType": "APPL",
+            "LSUIElement": True,
+            "LSMinimumSystemVersion": "26.0",
+            "CFBundleURLTypes": [{
+                "CFBundleURLName": "dev.gotacat.Kontext.url",
+                "CFBundleURLSchemes": ["kontext"],
+            }],
+            "SUFeedURL": "https://example.invalid/appcast.xml",
+            "SUPublicEDKey": TEST_PUBLIC_KEY,
+            "SUEnableAutomaticChecks": True,
+            "SUAutomaticallyUpdate": False,
+            "SUScheduledCheckInterval": 86400,
+            "CFBundleShortVersionString": HOST_VERSION,
+            "CFBundleVersion": HOST_VERSION,
+        }
+        self.extension_values = {
+            "CFBundleIdentifier": "dev.gotacat.Kontext.FinderSync",
+            "CFBundleDisplayName": "Kontext",
+            "CFBundleExecutable": "KontextFinderSync",
+            "CFBundlePackageType": "XPC!",
+            "LSMinimumSystemVersion": "26.0",
+            "CFBundleShortVersionString": EXTENSION_VERSION,
+            "CFBundleVersion": EXTENSION_VERSION,
+            "NSExtension": {
+                "NSExtensionPointIdentifier": "com.apple.FinderSync",
+                "NSExtensionPrincipalClass": "KontextFinderSync",
+            },
+        }
+        (resources / "Kontext-Info.plist").write_bytes(plistlib.dumps(self.host_values))
+        (extension_resources / "KontextFinderSync-Info.plist").write_bytes(
+            plistlib.dumps(self.extension_values)
+        )
+        self.entitlements_file = self.root / "entitlements.plist"
+        self.entitlements_file.write_bytes(plistlib.dumps(ENTITLEMENTS))
+
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.write_executable(self.bin / "codesign", '''#!/bin/sh
+case " $* " in
+  *" --entitlements "*) cat "$FAKE_ENTITLEMENTS_FILE" ;;
+esac
+exit 0
+''')
+        # Launch tests run a Python fixture. Real Mach-O validation is covered separately.
+        self.write_executable(self.bin / "lipo", "#!/bin/sh\necho arm64\n")
+        self.write_executable(self.bin / "nm", "#!/bin/sh\necho _NSExtensionMain\n")
+        self.write_executable(self.bin / "open", FAKE_OPEN_SCRIPT)
+        self.write_executable(self.bin / "pluginkit", FAKE_PLUGINKIT_SCRIPT)
+        self.write_executable(self.bin / "lsregister", '''#!/bin/sh
+echo "lsregister $*" >> "$FAKE_APP_STATE/events.log"
+exit 0
+''')
+        self.state = self.root / "state"
+        self.state.mkdir()
+        self.addCleanup(self.cleanup_fixture_processes)
+
+        self.app = self.root / "Path With Spaces/Kontext.app"
+        contents = self.app / "Contents"
+        (contents / "MacOS").mkdir(parents=True)
+        (contents / "Resources").mkdir()
+        (contents / "Frameworks/Sparkle.framework").mkdir(parents=True)
+        (contents / "Resources/Kontext.icns").write_bytes(b"fixture icon")
+        for language in ("ru", "en"):
+            language_dir = contents / f"Resources/{language}.lproj"
+            language_dir.mkdir()
+            (language_dir / "Localizable.strings").write_text('"key" = "value";\n')
+        (contents / "Info.plist").write_bytes(plistlib.dumps(self.host_values))
+        self.write_executable(contents / "MacOS/Kontext", FAKE_APP_SCRIPT)
+
+        appex = contents / "PlugIns/KontextFinderSync.appex"
+        (appex / "Contents/MacOS").mkdir(parents=True)
+        (appex / "Contents/Resources").mkdir()
+        (appex / "Contents/Info.plist").write_bytes(
+            plistlib.dumps(self.extension_values)
+        )
+        for language in ("ru", "en"):
+            language_dir = appex / f"Contents/Resources/{language}.lproj"
+            language_dir.mkdir()
+            (language_dir / "Localizable.strings").write_text('"key" = "value";\n')
+        self.write_executable(
+            appex / "Contents/MacOS/KontextFinderSync", "#!/bin/sh\nexit 0\n"
+        )
+        self.lock_path = (
+            self.home / "Library/Application Support/Kontext"
+            / "dev.gotacat.Kontext.instance.lock"
+        )
+
+    def write_executable(self, path, text):
+        path.write_text(text)
+        path.chmod(0o755)
+
+    def run_smoke(self, scenario, extra_env=None):
+        env = dict(
+            os.environ,
+            HOME=str(self.home),
+            TMPDIR=str(self.tmpdir),
+            KONTEXT_SMOKE_STATIC_ONLY="0",
+            PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
+            FAKE_APP_SCENARIO=scenario,
+            FAKE_APP_STATE=str(self.state),
+            FAKE_ENTITLEMENTS_FILE=str(self.entitlements_file),
+        )
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            ["/bin/zsh", str(self.scripts / "smoke-test-app.sh"), str(self.app)],
+            cwd=self.root, env=env, text=True, capture_output=True, timeout=30,
+        )
+
+    def read_pid(self, name):
+        path = self.state / name
+        return int(path.read_text().strip())
+
+    def process_running(self, pid):
+        result = subprocess.run(
+            ["/bin/ps", "-p", str(pid), "-o", "stat="],
+            text=True, capture_output=True,
+        )
+        state = result.stdout.strip()
+        return result.returncode == 0 and bool(state) and not state.startswith("Z")
+
+    def wait_not_running(self, pid, timeout=2):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not self.process_running(pid):
+                return True
+            time.sleep(0.05)
+        return not self.process_running(pid)
+
+    def cleanup_fixture_processes(self):
+        for marker in self.state.glob("*.pid"):
+            try:
+                pid = int(marker.read_text().strip())
+            except (OSError, ValueError):
+                continue
+            result = subprocess.run(
+                ["/bin/ps", "-p", str(pid), "-o", "command="],
+                text=True, capture_output=True,
+            )
+            if str(self.app) not in result.stdout and str(self.app.resolve()) not in result.stdout:
+                continue
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            self.wait_not_running(pid)
+
+    def test_smoke_test_passes_for_bundle_path_with_spaces(self):
+        result = self.run_smoke("normal")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"Smoke test passed: {self.app.resolve()}", result.stdout)
+        events = (self.state / "events.log").read_text()
+        self.assertIn("launch 1 normal skip_registration=1", events)
+        self.assertIn("primary_claimed", events)
+        self.assertIn("launch 2 normal skip_registration=1", events)
+        self.assertIn("secondary_exit", events)
+        self.assertIn("open_created Untitled.md", events)
+        self.assertIn("open_created Untitled 2.md", events)
+        self.assertIn("open_rejected", events)
+        self.assertIn("lsregister -f", events)
+        self.assertIn("lsregister -u", events)
+        self.assertIn("pluginkit -a", events)
+        self.assertIn("pluginkit -r", events)
+        self.assertFalse((self.state / "pluginkit.added").exists())
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+        primary_pid = self.read_pid("primary.pid")
+        second_pid = self.read_pid("second.pid")
+        self.assertTrue(self.wait_not_running(primary_pid))
+        self.assertTrue(self.wait_not_running(second_pid))
+        # Cleanup stops only the still-running owned primary; the secondary
+        # already exited on its own.
+        signals = (self.state / "signal.marker").read_text()
+        self.assertIn(f"{primary_pid} 15", signals)
+        self.assertNotIn(f"{second_pid} ", signals)
+
+    def test_static_only_skips_launching_and_registration(self):
+        result = self.run_smoke(
+            "normal", extra_env={"KONTEXT_SMOKE_STATIC_ONLY": "1"}
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"Static checks passed: {self.app.resolve()}", result.stdout)
+        self.assertFalse((self.state / "events.log").exists())
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
+
+    def test_smoke_test_detects_already_busy_session_without_launching(self):
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        self.addCleanup(os.close, descriptor)
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        result = self.run_smoke("normal")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("dev.gotacat.Kontext", result.stderr)
+        self.assertIn(str(self.lock_path), result.stderr)
+        self.assertIn("owns this user session", result.stderr)
+        self.assertFalse((self.state / "events.log").exists())
+        # The busy check is read-only for the running owner; the lock is still held.
+        probe = os.open(self.lock_path, os.O_RDWR)
+        self.addCleanup(os.close, probe)
+        with self.assertRaises(BlockingIOError):
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_concurrent_foreign_launch_is_never_signaled(self):
+        result = self.run_smoke("concurrent_foreign")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Application exited during smoke test", result.stderr)
+        foreign_pid = self.read_pid("foreign.pid")
+        self.assertTrue(self.process_running(foreign_pid))
+        self.assertFalse((self.state / "signal.marker").exists())
+        events = (self.state / "events.log").read_text()
+        self.assertIn("foreign_claimed", events)
+        self.assertIn("secondary_exit", events)
+        self.assertTrue(self.wait_not_running(self.read_pid("primary.pid")))
+
+    def test_hung_second_instance_times_out_and_cleans_up_owned_processes(self):
+        started = time.monotonic()
+        result = self.run_smoke("hung_second")
+        elapsed = time.monotonic() - started
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Second instance did not exit within 5 seconds", result.stderr)
+        self.assertGreaterEqual(elapsed, 4.0)
+        self.assertLess(elapsed, 15.0)
+        events = (self.state / "events.log").read_text()
+        self.assertIn("second_hung", events)
+        primary_pid = self.read_pid("primary.pid")
+        second_pid = self.read_pid("second.pid")
+        self.assertTrue(self.wait_not_running(primary_pid))
+        self.assertTrue(self.wait_not_running(second_pid))
+        self.assertIn(f"{primary_pid} signal 15", events)
+        self.assertIn(f"{second_pid} signal 15", events)
+
+    def test_unclear_ownership_aborts_without_signaling(self):
+        ps_wrapper = self.bin / "ps"
+        self.write_executable(ps_wrapper, '''#!/usr/bin/env python3
+import os
+import subprocess
+import sys
+
+args = sys.argv[1:]
+marker = os.environ.get("FAKE_PS_STATE")
+if marker and "-o" in args and any(arg.startswith("lstart") for arg in args):
+    count = int(open(marker).read()) if os.path.exists(marker) else 0
+    if count >= 1:
+        print("Thu Jan  1 00:00:00 1970")
+        sys.exit(0)
+    with open(marker, "w") as handle:
+        handle.write(str(count + 1))
+result = subprocess.run(["/bin/ps", *args], text=True, capture_output=True)
+sys.stdout.write(result.stdout)
+sys.stderr.write(result.stderr)
+sys.exit(result.returncode)
+''')
+        result = self.run_smoke(
+            "unclear_ownership",
+            extra_env={"FAKE_PS_STATE": str(self.state / "ps-lstart-count")},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cannot verify ownership", result.stderr)
+        self.assertIn("Refusing to signal process", result.stderr)
+        primary_pid = self.read_pid("primary.pid")
+        self.assertTrue(self.process_running(primary_pid))
+        self.assertFalse((self.state / "signal.marker").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
