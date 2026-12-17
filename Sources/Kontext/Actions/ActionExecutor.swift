@@ -39,6 +39,11 @@ struct SystemExternalAppLauncher: ExternalAppLaunching {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         process.arguments = ["-b", bundleIdentifier] + targetURLs.map(\.path)
+        var environment = ProcessInfo.processInfo.environment
+        // Electron apps (including VS Code) exit immediately as plain Node if
+        // launched with ELECTRON_RUN_AS_NODE inherited from a developer host.
+        environment.removeValue(forKey: "ELECTRON_RUN_AS_NODE")
+        process.environment = environment
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         do {
@@ -53,6 +58,9 @@ struct SystemExternalAppLauncher: ExternalAppLaunching {
     private func openViaWorkspace(applicationURL: URL, targetURLs: [URL]) async throws {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
+        var environment = ProcessInfo.processInfo.environment
+        environment.removeValue(forKey: "ELECTRON_RUN_AS_NODE")
+        configuration.environment = environment
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             NSWorkspace.shared.open(
                 targetURLs,

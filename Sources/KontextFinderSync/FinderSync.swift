@@ -240,7 +240,14 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
                 [url],
                 withApplicationAt: hostAppURL,
                 configuration: configuration
-            ) { _, _ in }
+            ) { _, error in
+                guard error != nil else {
+                    return
+                }
+                let fallbackConfiguration = NSWorkspace.OpenConfiguration()
+                fallbackConfiguration.activates = true
+                NSWorkspace.shared.open(url, configuration: fallbackConfiguration) { _, _ in }
+            }
         } else {
             NSWorkspace.shared.open(url, configuration: configuration) { _, _ in }
         }
