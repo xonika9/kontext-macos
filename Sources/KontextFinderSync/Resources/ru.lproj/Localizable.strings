@@ -1,0 +1,7 @@
+"action.copyPath" = "Скопировать путь";
+"action.openInVSCode" = "Открыть в VS Code";
+"action.createFile" = "Создать файл";
+"template.txt" = "Текстовый файл (.txt)";
+"template.md" = "Файл Markdown (.md)";
+"toolbar.name" = "Kontext";
+"toolbar.tooltip" = "Действия Kontext";

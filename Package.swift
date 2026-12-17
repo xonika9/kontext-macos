@@ -44,6 +44,28 @@ let package = Package(
                 ])
             ]
         ),
+        .executableTarget(
+            name: "KontextFinderSync",
+            dependencies: [
+                "KontextCore"
+            ],
+            path: "Sources/KontextFinderSync",
+            exclude: ["Resources"],
+            swiftSettings: [
+                .swiftLanguageMode(.v6),
+                // The Finder Sync appex is an application extension.
+                .unsafeFlags(["-application-extension"])
+            ],
+            linkerSettings: [
+                .linkedFramework("FinderSync"),
+                .linkedFramework("AppKit"),
+                // SwiftPM executable target entry point for an NSExtensionPrincipalClass bundle.
+                .unsafeFlags([
+                    "-Xlinker", "-e",
+                    "-Xlinker", "_NSExtensionMain"
+                ])
+            ]
+        ),
         .testTarget(
             name: "KontextTests",
             dependencies: ["KontextCore", "Kontext"],
