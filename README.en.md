@@ -1,0 +1,131 @@
+<p align="center">
+  Language: <a href="README.md">Русский</a> · <strong>English</strong>
+</p>
+
+# Kontext
+
+[![Latest release](https://img.shields.io/github/v/release/xonika9/kontext-macos?label=release)](https://github.com/xonika9/kontext-macos/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/xonika9/kontext-macos/total?label=downloads)](https://github.com/xonika9/kontext-macos/releases)
+[![macOS 26+](https://img.shields.io/badge/macOS-26%2B-black?logo=apple&logoColor=white)](#installation)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+A Finder utility that adds useful actions on files and folders to the right-click context menu: it copies the full path, opens the selection in Visual Studio Code and optionally creates files from templates.
+
+- Copy Path copies the full path of a file or folder, including the item's own name. With several selected items each path goes on its own line, and right-clicking empty space inside an open folder copies that folder's path.
+- Open in VS Code opens the selected files and folders (or the current folder) in Visual Studio Code straight from the top level of the menu. If VS Code is not installed, the item is hidden.
+- New File is off by default and can be enabled in Settings. Its submenu holds the built-in text file and Markdown templates plus your own templates. Existing files are never overwritten: the next name becomes `Untitled 2`, `Untitled 3` and so on, and Finder selects the new file right away.
+- Lives in the menu bar and stays out of the Dock. Actions can be turned on or off and reordered in the Settings window; changes apply in Finder immediately, without a restart.
+- The interface, the menu-bar menu and the Finder menu are localized into Russian and English and follow the system language.
+- Updates arrive through [Sparkle](https://sparkle-project.org) over HTTPS with EdDSA signature verification.
+
+## Installation
+
+Requires macOS 26 or newer on Apple Silicon.
+
+1. Download `Kontext-<version>.dmg` from the [latest release](https://github.com/xonika9/kontext-macos/releases/latest).
+2. Open the disk image and drag Kontext into Applications.
+3. Launch Kontext from Applications. macOS will refuse the first launch — that is expected, see below.
+
+The application carries a local ad-hoc signature and no Apple Developer ID certificate, so the first launch is unblocked by hand, once:
+
+1. try to open Kontext from Applications;
+2. open System Settings → Privacy & Security;
+3. under Security, click "Open Anyway" and confirm with your password.
+
+After that it opens on a double click like anything else. The limits of this arrangement are described under [Signing and Gatekeeper](#signing-and-gatekeeper).
+
+After the first launch Kontext registers the Finder extension itself. If Kontext items do not appear in the right-click menu, enable the extension by hand: System Settings → Login Items & Extensions → File Providers / Finder Extensions → Kontext. The "Open System Settings" button in Kontext Settings opens that section, and "Enable / Reload Extension" registers the extension again.
+
+Keep Kontext in Applications: updates cannot be installed from a mounted disk image or a quarantined copy, and "Launch at Login" only works for a copy in Applications.
+
+## Usage
+
+The Kontext icon appears in the menu bar. Clicking it opens a menu with the version, "Settings…", the Finder extension status, "Enable / Reload Finder Extension", "Check for Updates…" and "Quit Kontext".
+
+In Finder, right-click a file, a folder, several selected items or empty space inside a folder:
+
+- **Copy Path** puts the full path of every selected item on the clipboard. For empty space it copies the open folder's path.
+- **Open in VS Code** opens the selection in Visual Studio Code and brings its window to the front. It works when VS Code is installed in `/Applications` or registered with the system.
+- **New File** → template creates a file in the target folder: right-clicking a file creates the new file next to it in its folder, right-clicking a folder creates it inside that folder, and right-clicking empty space creates it in the open folder. With several items selected, the target folder comes from the first one. Existing files are never overwritten: a number `2`, `3` and so on is appended until the first free name is found. The created file is selected in Finder immediately.
+
+By default Copy Path and Open in VS Code are enabled, while New File is off.
+
+### Settings
+
+The Settings window opens from the menu-bar menu.
+
+- **Finder Menu Actions** — turn actions on or off and arrange them in the order you prefer with the arrow buttons. Next to "Open in VS Code" you can see whether VS Code was found. The "Open Templates Folder" button lives here too.
+- **Finder Extension** — the extension status and the buttons "Enable / Reload Extension", "Open System Settings" and "Refresh Status".
+- **General** — "Launch at Login" and the application version. If the system needs you to approve the login item, Settings says so and offers to open System Settings.
+- **Updates** — the "Check for Updates" button and the state of the last check.
+
+### Custom templates
+
+Put regular files into `~/Library/Application Support/Kontext/Templates/` — for example `Note.md` or `Letter.txt`. The file name defines the name and extension of the created file, and the contents are copied in full. The template appears in the New File submenu under its own name after the built-in templates, in alphabetical order. Hidden files, symbolic links and nested folders are ignored. The "Open Templates Folder" button in Settings opens this folder.
+
+If the folder already contains `Untitled.md`, the first file created from the built-in Markdown template becomes `Untitled 2.md`, the next one `Untitled 3.md`. The same works for a custom template `Note.md`: `Note.md`, then `Note 2.md` and so on.
+
+Two habits worth knowing in advance:
+
+- **One instance per session.** A second launch opens the running copy's Settings and exits immediately — no second menu bar icon appears.
+- **Changes apply in Finder immediately.** A toggle in Settings notifies the Finder extension on its own; there is no need to restart Finder or the Mac. If Finder still shows the old set of items, press "Enable / Reload Extension" in Settings.
+
+## Updates
+
+The "Check for Updates" button is available in Settings and in the menu-bar menu; in Settings the state next to it shows whether a check is running, the latest version is installed, a new version is available or the check failed. Just after launch, the panel may briefly show that updates are being prepared; checking is unavailable until preparation finishes. Automatic updates do not require opening the window. Once a day the application consults the channel quietly and never interrupts your work — the update window only opens on an explicit click.
+
+Updates run on [Sparkle](https://sparkle-project.org), the standard update mechanism for macOS applications distributed outside the App Store:
+
+- metadata and the disk image are fetched over HTTPS only;
+- the image is verified by an EdDSA signature before it is unpacked, and a modified file is not installed;
+- the owner confirms the installation, after which the application relaunches and the Finder extension is registered again for the new version;
+- quarantine is cleared from a verified update, so the unblocking step from Installation is not repeated.
+
+Updating is refused while the application runs from a mounted disk image or a quarantined copy: move it to Applications first. The application says so explicitly in that case.
+
+## Privacy
+
+- Everything runs locally: there is no telemetry, analytics, account or advertising. Files, paths and template contents are never sent anywhere.
+- The network is used only for optional Sparkle update checks over HTTPS. The request carries no paths, file names, settings, templates or local token.
+- Settings, the local token and templates live in `~/Library/Application Support/Kontext/`: `config.json`, `ipc.token` with permissions `0600`, and the `Templates/` folder.
+- The Finder extension is sandboxed and reads only settings, the token and templates from that folder. Copy Path runs inside the extension and writes to the system pasteboard only on an explicit click; after that the path is available to clipboard managers, Universal Clipboard and other applications.
+- Open in VS Code and New File are carried out by the main application after it checks the local token and the paths.
+- The update check talks only to the update channel and sends no paths, no settings and no token.
+
+## Signing and Gatekeeper
+
+The project has no Apple Developer ID certificate and no notarization. What follows from that:
+
+| | Current state |
+| --- | --- |
+| First launch | Gatekeeper blocks the ad-hoc signature; unblocked by hand, once |
+| Updates | Verified by EdDSA; quarantine is cleared, so no repeat unblocking |
+| What replaces Developer ID | The application trusts only images signed with the owner's private key |
+| macOS protections | Nothing is disabled: Gatekeeper, quarantine and signature checks work normally |
+| Architecture | Built for Apple Silicon and marked `arm64`; Intel Macs will not receive updates |
+| Signing key | Without Developer ID, `SUPublicEDKey` cannot be rotated through an update |
+
+Obtaining a certificate later breaks nothing for installed copies; what changes then is described in [docs/RELEASING.md](docs/RELEASING.md).
+
+## Building from source
+
+The project deliberately stays a compact Swift Package.
+
+```sh
+swift build
+swift test
+scripts/package-app.sh
+scripts/smoke-test-app.sh dist/Kontext.app
+```
+
+The bundle lands in `dist/Kontext.app`. The full smoke test launches the packaged copy, so quit the installed Kontext first: only one instance may run in a user session. Environment details, working in Xcode and the rules for changes are in [CONTRIBUTING.md](CONTRIBUTING.md); the release process is in [docs/RELEASING.md](docs/RELEASING.md).
+
+## Contributing and security
+
+Bug reports, reproducible compatibility findings and focused improvements are welcome — start with [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities through [SECURITY.md](SECURITY.md) rather than a public issue. Conduct is covered by the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+Version history lives in [CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+[MIT](LICENSE).

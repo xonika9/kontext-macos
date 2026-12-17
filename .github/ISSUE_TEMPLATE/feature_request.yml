@@ -1,0 +1,34 @@
+name: Idea or improvement
+description: Suggest a change to existing behavior
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Kontext stays focused: a Finder context menu for copying paths, opening
+        items in VS Code and creating files from templates. Ideas that sharpen
+        those actions land far more easily than ideas that turn it into a
+        different utility.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What goes wrong today, in terms of what you were trying to do.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you propose
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you already tried or considered
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope
+      options:
+        - label: This keeps Kontext focused on Finder context-menu actions and does not add a second unrelated product to it.
