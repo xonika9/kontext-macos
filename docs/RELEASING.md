@@ -1,0 +1,213 @@
+# Releasing
+
+This document is for the maintainer. It covers how a version is cut, how the
+update channel is kept working, where the signing key lives, how to recover
+from a release that went wrong, and what changes when a Developer ID appears.
+
+## Version numbers
+
+Releases use calendar versions `YY.M.D.N`, for example `26.12.17.1`: the release
+date in `Europe/Moscow` without leading zeros in month and day, then the number
+of the release that day, starting at 1. The number says nothing about
+compatibility; incompatible changes are described in the changelog.
+
+The host application and the Finder extension ship in one release and must
+present the same version to LaunchServices, PlugInKit and Sparkle. All four
+fields hold the same value:
+
+- `CFBundleShortVersionString` and `CFBundleVersion` in
+  `Sources/Kontext/Resources/Kontext-Info.plist`;
+- `CFBundleShortVersionString` and `CFBundleVersion` in
+  `Sources/KontextFinderSync/Resources/KontextFinderSync-Info.plist`.
+
+The version must strictly increase from release to release: a version that does
+not increase is invisible to installed copies. After fetching the public tags,
+`scripts/next-version.sh` prints the next one. `scripts/release-metadata.sh`
+rejects a non-calendar version, any disagreement between the host and extension
+plists, and a missing, empty or misdated `CHANGELOG.md` section.
+
+## Scripts
+
+These scripts build and check local artifacts; none publishes or uploads them.
+SwiftPM may need the network to fetch dependencies and binary artifacts,
+especially on the first build.
+
+```sh
+scripts/release-checks.sh            # the whole mandatory gate
+scripts/build-release-artifacts.sh   # dmg, appcast.xml, checksums, notes
+scripts/verify-release-artifacts.sh  # verify what was built
+scripts/next-version.sh              # the next calendar version
+```
+
+`scripts/release-checks.sh` scans tracked and untracked non-ignored text files
+for key and token patterns, runs the release-script regression tests, builds,
+runs the test suite, checks the calendar version and parity across both plists
+and the dated `CHANGELOG.md` section, packages the application and extension,
+smoke-tests the bundle including the single-instance guard, authenticated
+`kontext://run` handling and extension registration, and finally builds and
+verifies the release artifacts.
+
+`scripts/package-app.sh` builds release binaries, assembles `dist/Kontext.app`
+with `Contents/PlugIns/KontextFinderSync.appex`, thins `Sparkle.framework` to
+`arm64`, removes Sparkle headers and modules, strips local symbols, copies the
+plists and localization bundles explicitly, and signs the bundle inner-to-outer
+without `--deep`: Sparkle helpers and framework first, then the extension with
+its sandbox entitlements, then the host app. Deep-signing the host would re-sign
+the extension and overwrite its entitlements. The script finishes with
+`codesign --verify --deep --strict` and the static bundle checks.
+
+`scripts/smoke-test-app.sh` runs the static checks by default and then launches
+the packaged copy. It verifies that a second copy exits, sends authenticated
+`kontext://run` commands that create `Untitled.md` and `Untitled 2.md` and
+rejects a bad token, and registers the extension with `pluginkit` before
+unregistering it again on exit. `KONTEXT_SMOKE_STATIC_ONLY=1` stops after the
+static checks without launching anything:
+
+```sh
+KONTEXT_SMOKE_STATIC_ONLY=1 scripts/smoke-test-app.sh dist/Kontext.app
+```
+
+The smoke test launches the app with `KONTEXT_SMOKE_SKIP_REGISTRATION=1` so a
+development bundle does not re-register its extension over the installed copy.
+The same variable can be used when launching a development copy by hand.
+
+Regression tests for the release guards run without building the application,
+accessing the Keychain or publishing anything:
+
+```sh
+python3 scripts/test-release-scripts.py
+```
+
+Two things routinely surprise a first run:
+
+- The smoke test launches the packaged copy, and only one instance may own a
+  user session. Quit the installed Kontext first; the script reports the bundle
+  identity and the session lock file (`~/Library/Application Support/Kontext/dev.gotacat.Kontext.instance.lock`)
+  that is in the way.
+- Building the update metadata reads the private EdDSA key from the Keychain,
+  and macOS may put an authorization dialog on screen and wait. The gate then
+  looks like it hangs with no output. Answer it once with «Всегда разрешать».
+
+## Development copies and stale registrations
+
+LaunchServices and PlugInKit remember every copy of `Kontext.app` they have
+seen. A development copy in `dist/Kontext.app` and the installed
+`/Applications/Kontext.app` share the bundle identifiers `dev.gotacat.Kontext`
+and `dev.gotacat.Kontext.FinderSync`, so Finder can show the extension of a
+stale or deleted copy, or duplicate items after a rebuild. Remove the old
+registration with `lsregister -u` and `pluginkit -r`, then register the copy you
+actually want to use:
+
+```sh
+lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+pluginkit -r "dist/Kontext.app/Contents/PlugIns/KontextFinderSync.appex"
+"$lsregister" -u "dist/Kontext.app"
+"$lsregister" -f "/Applications/Kontext.app"
+pluginkit -a "/Applications/Kontext.app/Contents/PlugIns/KontextFinderSync.appex"
+pluginkit -e use -i dev.gotacat.Kontext.FinderSync
+```
+
+`lsregister -u <path>` removes that copy from the LaunchServices database and
+`pluginkit -r <path>` removes its extension registration. Run both against the
+copy you want Finder to forget. LaunchServices and PlugInKit ignore bundles
+inside dot-prefixed directories, so keep a development copy in a normal
+directory such as `dist/`, not under a hidden folder. The Settings window can
+also re-register the running copy («Включить / переустановить») and reports the
+extension status.
+
+## Cutting a version
+
+1. Record the changes in the `Unreleased` section of `CHANGELOG.md`.
+2. Fetch the public tags and take the version from `scripts/next-version.sh`.
+3. Set it in both fields of both `Kontext-Info.plist` and
+   `KontextFinderSync-Info.plist`: all four values must hold the same version.
+4. Move the `Unreleased` content into a dated section
+   `## <version> — <YYYY-MM-DD>` with the same date as the version, and leave
+   an empty `Unreleased` template with `Главное`, `Установка и обновление`,
+   `Совместимость` and `Несовместимые изменения`.
+5. Run `scripts/release-checks.sh`.
+6. Create a draft release tagged `v<version>` at the release commit.
+   Attach `Kontext-<version>.dmg`, `appcast.xml` and `SHA256SUMS`. Verify that
+   all three uploads completed before publishing the draft. A failed upload
+   leaves the release in draft state and the previous feed in service.
+7. Download those three published attachments into a separate temporary
+   directory, then run `scripts/verify-release-artifacts.sh <download-directory>`.
+   The default invocation checks local `dist/release`, which cannot prove that
+   the published files are correct. A downloaded set does not need
+   `RELEASE_NOTES.md`; local preparation still requires it. Missing
+   `sign_update` blocks verification instead of skipping the signature check.
+
+`appcast.xml` must be attached to **every** release. The feed address resolves
+to the newest release, so a release published without it breaks updating for
+every installed copy.
+
+The repository-local `release` skill (`.claude/skills/release`, mirrored for
+Codex through `.agents/skills/release`) drives this whole cycle. It is private
+tooling and never ships inside the application.
+
+## The update signing key
+
+The private EdDSA key lives in the current user's login Keychain, in an entry
+named `ed25519` created by Sparkle's `generate_keys`. The host application and
+the Finder extension keep using the same key pair. It must never appear in the
+repository, the artifacts, the logs or the shipped application. Only the public
+half ships, as `SUPublicEDKey` in
+`Sources/Kontext/Resources/Kontext-Info.plist`.
+
+Back it up by copying the `ed25519` Keychain item to a backup Keychain kept
+outside the repository; never export it to a file. The public half can be
+printed at any time:
+
+```sh
+.build/artifacts/sparkle/Sparkle/bin/generate_keys -p
+```
+
+Losing the private key cannot be repaired through an update: it would take a
+new version carrying a new `SUPublicEDKey`, installed by hand by everyone.
+
+## Checking metadata on its own
+
+The version and changelog helpers can be exercised without building anything.
+The script uses zsh features, so source it from zsh:
+
+```sh
+zsh -c 'source scripts/release-metadata.sh; require_calendar_version; require_matching_extension_version; extract_release_notes >/dev/null'
+```
+
+A pass means the calendar version is valid, all four version fields in both
+plists agree, and `CHANGELOG.md` contains exactly one non-empty section for
+that version dated the same day.
+
+## When a release fails
+
+A published version is immutable. Tags, releases and artifacts are never reused,
+moved or overwritten; a mistake is corrected by the next version.
+
+- **Artifacts broke, nothing is published yet.** Delete `dist/release`, fix the
+  cause, run `scripts/release-checks.sh` again.
+- **Published, and the application is unusable.** Ship the next patch version
+  the normal way. Its `appcast.xml` becomes current immediately, because the
+  feed always points at the newest release.
+- **Published without `appcast.xml`.** Updating is broken for every installed
+  copy. Ship the next version the normal way with `appcast.xml` attached; never
+  amend the already-published release.
+- **The signing key is lost.** See above: a new version with a new public key,
+  installed manually.
+- **Finder shows stale menu items or no Kontext items after moving a copy.**
+  Remove the stale LaunchServices and PlugInKit registrations as described under
+  [Development copies and stale registrations](#development-copies-and-stale-registrations),
+  then enable the extension in System Settings if needed.
+
+## If a Developer ID appears
+
+Three changes, none of which breaks installed copies:
+
+1. in `scripts/package-app.sh`, replace `--sign -` with a "Developer ID
+   Application" certificate and `--options runtime`; keep signing inner-to-outer
+   without `--deep` so the extension keeps its sandbox entitlements;
+2. add notarization (`notarytool`) and `stapler` for the finished `.dmg` to the
+   release process;
+3. leave the EdDSA signature alone — Sparkle checks both, and the key and the
+   certificate must not change at the same time.
+
+After that the manual unblocking steps can be dropped from the README.

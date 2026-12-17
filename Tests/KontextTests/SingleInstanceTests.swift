@@ -1,0 +1,610 @@
+import Darwin
+import Foundation
+import XCTest
+@testable import Kontext
+@testable import KontextCore
+
+final class InstanceLockTests: XCTestCase {
+    private var directory: URL!
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kontext-lock-\(UUID().uuidString)")
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: directory)
+        try super.tearDownWithError()
+    }
+
+    private var lockURL: URL {
+        directory.appendingPathComponent("instance.lock")
+    }
+
+    func testSecondClaimIsRefusedWhileTheFirstIsHeld() throws {
+        let first = InstanceLock(url: lockURL)
+        let second = InstanceLock(url: lockURL)
+
+        XCTAssertTrue(try first.acquire())
+        XCTAssertFalse(try second.acquire())
+        XCTAssertTrue(first.isHeld)
+        XCTAssertFalse(second.isHeld)
+
+        first.release()
+        XCTAssertTrue(try second.acquire())
+        second.release()
+    }
+
+    func testFlockFailureIsReportedAsAnErrorRatherThanContention() throws {
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true
+        )
+        let lock = InstanceLock(url: lockURL) { _, _ in
+            errno = EIO
+            return -1
+        }
+
+        XCTAssertThrowsError(try lock.acquire()) { error in
+            XCTAssertEqual(
+                error as? InstanceLock.Failure,
+                .unavailableLockFile
+            )
+        }
+        XCTAssertFalse(lock.isHeld)
+    }
+
+    func testSymlinkLockPathIsRejectedWithoutTouchingTarget() throws {
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true
+        )
+        let target = directory.appendingPathComponent("target")
+        try FileManager.default.createSymbolicLink(
+            at: lockURL,
+            withDestinationURL: target
+        )
+        let lock = InstanceLock(url: lockURL)
+
+        XCTAssertThrowsError(try lock.acquire()) { error in
+            XCTAssertEqual(
+                error as? InstanceLock.Failure,
+                .unavailableLockFile
+            )
+        }
+        XCTAssertFalse(lock.isHeld)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+    }
+
+    func testAbnormalTerminationLeavesNoStaleClaim() throws {
+        var crashed: InstanceLock? = InstanceLock(url: lockURL)
+        XCTAssertTrue(try XCTUnwrap(crashed).acquire())
+
+        let follower = InstanceLock(url: lockURL)
+        XCTAssertFalse(try follower.acquire())
+
+        // Dropping the owner without releasing models a process that died
+        // without cleaning up: the kernel drops the lock with the descriptor.
+        crashed = nil
+
+        XCTAssertTrue(try follower.acquire())
+        XCTAssertTrue(FileManager.default.fileExists(atPath: lockURL.path))
+        follower.release()
+    }
+}
+
+final class InstanceIdentityTests: XCTestCase {
+    func testLockLocationFollowsTheBundleAndLivesUnderKontextSupport() {
+        let first = InstanceIdentity.lockURL(
+            bundleIdentifier: "dev.gotacat.Kontext"
+        )
+        let second = InstanceIdentity.lockURL(
+            bundleIdentifier: "dev.gotacat.Kontext"
+        )
+        let other = InstanceIdentity.lockURL(
+            bundleIdentifier: "dev.gotacat.SomethingElse"
+        )
+
+        XCTAssertEqual(first, second)
+        XCTAssertNotEqual(first, other)
+        XCTAssertEqual(first.lastPathComponent, "dev.gotacat.Kontext.instance.lock")
+        XCTAssertEqual(first.deletingLastPathComponent().lastPathComponent, "Kontext")
+        XCTAssertTrue(first.path.contains("Application Support/Kontext/"))
+        XCTAssertEqual(InstanceIdentity.fallbackBundleIdentifier, "dev.gotacat.Kontext")
+    }
+
+    func testActivationChannelIsScopedToTheBundleIdentifier() {
+        XCTAssertEqual(
+            InstanceIdentity.activationNotificationName(
+                bundleIdentifier: "dev.gotacat.Kontext"
+            ),
+            Notification.Name("dev.gotacat.Kontext.activateRunningInstance")
+        )
+        XCTAssertEqual(
+            KontextConstants.forwardedURLNotification,
+            Notification.Name("dev.gotacat.Kontext.forwardedURL")
+        )
+    }
+}
+
+@MainActor
+final class SingleInstanceGateTests: XCTestCase {
+    func testFirstCopyBecomesPrimaryAndReceivesActivationAndForwardedURLs() {
+        let channel = ActivationChannelSpy()
+        let gate = makeGate(channel: channel)
+
+        XCTAssertEqual(gate.claimSession(), .primary)
+        XCTAssertEqual(channel.postedRequests, 0)
+        XCTAssertEqual(channel.postedURLs, [])
+        XCTAssertTrue(channel.isObserving)
+
+        var activations = 0
+        var receivedURLs: [URL] = []
+        gate.onActivationRequest = { activations += 1 }
+        gate.onForwardedURL = { receivedURLs.append($0) }
+
+        channel.deliverActivationRequest()
+        let url = URL(string: "kontext://run?action=createFile&token=abc&target=%2Ftmp")!
+        channel.deliverForwardedURL(url)
+
+        XCTAssertEqual(activations, 1)
+        XCTAssertEqual(receivedURLs, [url])
+    }
+
+    func testEarlyForwardedURLsAreBufferedUntilHandlerAttaches() {
+        let channel = ActivationChannelSpy()
+        let gate = makeGate(channel: channel)
+        XCTAssertEqual(gate.claimSession(), .primary)
+
+        let first = URL(string: "kontext://run?action=copyPath&token=abc&target=%2Ftmp%2Fa")!
+        let second = URL(string: "kontext://run?action=openInVSCode&token=abc&target=%2Ftmp%2Fb")!
+        channel.deliverForwardedURL(first)
+        channel.deliverForwardedURL(second)
+
+        var receivedURLs: [URL] = []
+        gate.onForwardedURL = { receivedURLs.append($0) }
+        XCTAssertEqual(receivedURLs, [first, second])
+
+        gate.onForwardedURL = { receivedURLs.append($0) }
+        XCTAssertEqual(receivedURLs, [first, second], "Re-attaching must not replay buffered URLs")
+
+        let third = URL(string: "kontext://run?action=copyPath&token=abc&target=%2Ftmp%2Fc")!
+        channel.deliverForwardedURL(third)
+        XCTAssertEqual(receivedURLs, [first, second, third])
+    }
+
+    func testSecondCopyAsksTheRunningOneToComeForwardAndGivesUp() {
+        let lockURL = makeTempDirectory().appendingPathComponent("instance.lock")
+        let primaryChannel = ActivationChannelSpy()
+        let primary = makeGate(channel: primaryChannel, lockURL: lockURL)
+        XCTAssertEqual(primary.claimSession(), .primary)
+
+        let secondaryChannel = ActivationChannelSpy()
+        let sleeps = SleepRecorder()
+        let secondary = makeGate(channel: secondaryChannel, lockURL: lockURL) { sleeps.record($0) }
+
+        XCTAssertEqual(secondary.claimSession(), .secondary)
+        XCTAssertEqual(
+            secondaryChannel.postedRequests,
+            SingleInstanceGate.activationAttempts
+        )
+        XCTAssertEqual(
+            sleeps.durations,
+            Array(
+                repeating: SingleInstanceGate.activationRetryDelay,
+                count: SingleInstanceGate.activationAttempts - 1
+            )
+        )
+        XCTAssertFalse(
+            secondaryChannel.isObserving,
+            "A copy that is about to exit must not register observers"
+        )
+    }
+
+    func testSecondaryForwardsPendingURLToThePrimary() {
+        let lockURL = makeTempDirectory().appendingPathComponent("instance.lock")
+        let channel = ActivationChannelSpy()
+        let primary = makeGate(channel: channel, lockURL: lockURL)
+        XCTAssertEqual(primary.claimSession(), .primary)
+
+        let secondary = makeGate(channel: channel, lockURL: lockURL)
+        XCTAssertEqual(secondary.claimSession(), .secondary)
+
+        var receivedURLs: [URL] = []
+        primary.onForwardedURL = { receivedURLs.append($0) }
+
+        let url = URL(string: "kontext://run?action=createFile&token=abc&target=%2Ftmp&template=md")!
+        secondary.forwardURLToPrimary(url)
+
+        XCTAssertEqual(channel.postedURLs, [url])
+        XCTAssertTrue(receivedURLs.isEmpty)
+
+        // Simulate the distributed notification bus delivering the forwarded URL.
+        channel.deliverForwardedURL(url)
+        XCTAssertEqual(receivedURLs, [url])
+    }
+
+    func testLockFailureDoesNotNotifyOrFallBack() throws {
+        let directory = makeTempDirectory()
+        let blocker = directory.appendingPathComponent("blocker")
+        try Data("not a directory".utf8).write(to: blocker)
+        let channel = ActivationChannelSpy()
+        let gate = SingleInstanceGate(
+            lock: InstanceLock(
+                url: blocker.appendingPathComponent("instance.lock")
+            ),
+            channel: channel,
+            sleep: { _ in }
+        )
+
+        XCTAssertEqual(gate.claimSession(), .failed)
+        XCTAssertEqual(channel.postedRequests, 0)
+        XCTAssertEqual(channel.postedURLs, [])
+        XCTAssertFalse(channel.isObserving)
+        XCTAssertEqual(gate.claimSession(), .failed)
+        XCTAssertEqual(channel.postedRequests, 0)
+    }
+
+    func testEarlyActivationRequestsCoalesceIntoOneDelivery() {
+        let channel = ActivationChannelSpy()
+        let gate = makeGate(channel: channel)
+        XCTAssertEqual(gate.claimSession(), .primary)
+
+        for _ in 0..<4 {
+            channel.deliverActivationRequest()
+        }
+
+        var activations = 0
+        gate.onActivationRequest = { activations += 1 }
+        XCTAssertEqual(activations, 1)
+
+        gate.onActivationRequest = { activations += 1 }
+        XCTAssertEqual(activations, 1, "Re-attaching must not replay a delivery")
+
+        channel.deliverActivationRequest()
+        XCTAssertEqual(activations, 2)
+    }
+
+    func testClaimIsStableWhenAskedAgain() {
+        let channel = ActivationChannelSpy()
+        let gate = makeGate(channel: channel)
+
+        XCTAssertEqual(gate.claimSession(), .primary)
+        XCTAssertEqual(gate.claimSession(), .primary)
+        XCTAssertEqual(channel.activationObserverCount, 1)
+        XCTAssertEqual(channel.forwardedURLObserverCount, 1)
+    }
+
+    private func makeGate(
+        channel: ActivationChannelSpy,
+        lockURL: URL? = nil,
+        sleep: @escaping @Sendable (Duration) -> Void = { _ in }
+    ) -> SingleInstanceGate {
+        let url = lockURL ?? makeTempDirectory().appendingPathComponent("instance.lock")
+        return SingleInstanceGate(
+            lock: InstanceLock(url: url),
+            channel: channel,
+            sleep: sleep
+        )
+    }
+
+    private func makeTempDirectory() -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kontext-gate-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: directory)
+        }
+        return directory
+    }
+}
+
+final class DistributedActivationChannelTests: XCTestCase {
+    func testForwardedURLUsesPrivateQueueFileAndPayloadFreeNotification() throws {
+        let pendingDirectory = makePendingDirectory()
+        let spy = NotificationCenterSpy()
+        let primaryChannel = DistributedActivationChannel(
+            name: Notification.Name("test.activate"),
+            forwardedURLName: KontextConstants.forwardedURLNotification,
+            center: spy,
+            pendingURLsDirectory: pendingDirectory
+        )
+        let recorder = URLRecorder()
+        primaryChannel.observeForwardedURLs { url in
+            recorder.append(url)
+        }
+        XCTAssertTrue(spy.postedNotifications.isEmpty)
+        XCTAssertTrue(recorder.urls.isEmpty)
+
+        let secondaryChannel = DistributedActivationChannel(
+            name: Notification.Name("test.activate"),
+            forwardedURLName: KontextConstants.forwardedURLNotification,
+            center: spy,
+            pendingURLsDirectory: pendingDirectory
+        )
+        let url = URL(
+            string: "kontext://run?action=createFile&token=secret-token&target=%2Ftmp&template=md"
+        )!
+        secondaryChannel.postForwardedURL(url)
+
+        XCTAssertEqual(spy.postedNotifications.count, 1)
+        let posted = try XCTUnwrap(spy.postedNotifications.first)
+        XCTAssertEqual(posted.name, KontextConstants.forwardedURLNotification)
+        XCTAssertNil(posted.object)
+        XCTAssertNil(posted.userInfo, "Forwarded URL notifications must not carry the URL or IPC token")
+        XCTAssertTrue(posted.deliverImmediately)
+        XCTAssertTrue(recorder.urls.isEmpty, "Delivery happens only after the notification arrives")
+
+        let entries = try FileManager.default.contentsOfDirectory(
+            at: pendingDirectory,
+            includingPropertiesForKeys: nil
+        )
+        XCTAssertEqual(entries.count, 1)
+        let pendingFile = try XCTUnwrap(entries.first)
+        XCTAssertEqual(pendingFile.pathExtension, "url")
+        XCTAssertNotNil(UUID(uuidString: pendingFile.deletingPathExtension().lastPathComponent))
+        let fileAttributes = try FileManager.default.attributesOfItem(atPath: pendingFile.path)
+        XCTAssertEqual((fileAttributes[.posixPermissions] as? NSNumber)?.uint16Value, 0o600)
+        XCTAssertEqual(try String(contentsOf: pendingFile, encoding: .utf8), url.absoluteString)
+
+        let directoryAttributes = try FileManager.default.attributesOfItem(atPath: pendingDirectory.path)
+        XCTAssertEqual((directoryAttributes[.posixPermissions] as? NSNumber)?.uint16Value, 0o700)
+
+        spy.deliver(KontextConstants.forwardedURLNotification)
+        XCTAssertEqual(recorder.urls, [url])
+        XCTAssertTrue(
+            try FileManager.default.contentsOfDirectory(atPath: pendingDirectory.path).isEmpty,
+            "Pending URL files must be removed after delivery"
+        )
+    }
+
+    func testPreExistingPendingURLsAreDrainedOnStartupWithoutNotification() throws {
+        let pendingDirectory = makePendingDirectory()
+        let queue = ForwardedURLQueue(directoryURL: pendingDirectory)
+        let url = URL(string: "kontext://run?action=copyPath&token=abc&target=%2Ftmp")!
+        try queue.enqueue(url)
+
+        let spy = NotificationCenterSpy()
+        let channel = DistributedActivationChannel(
+            name: Notification.Name("test.activate"),
+            forwardedURLName: KontextConstants.forwardedURLNotification,
+            center: spy,
+            pendingURLsDirectory: pendingDirectory
+        )
+        let recorder = URLRecorder()
+        channel.observeForwardedURLs { url in
+            recorder.append(url)
+        }
+
+        XCTAssertEqual(recorder.urls, [url])
+        XCTAssertTrue(spy.postedNotifications.isEmpty)
+        XCTAssertTrue(
+            try FileManager.default.contentsOfDirectory(atPath: pendingDirectory.path).isEmpty
+        )
+    }
+
+    func testStalePendingURLsAreDiscardedAndRemovedWithoutExecution() throws {
+        let pendingDirectory = makePendingDirectory()
+        let queue = ForwardedURLQueue(directoryURL: pendingDirectory)
+        let staleURL = URL(string: "kontext://run?action=createFile&token=abc&target=%2Ftmp")!
+        try queue.enqueue(staleURL)
+
+        let entries = try FileManager.default.contentsOfDirectory(
+            at: pendingDirectory,
+            includingPropertiesForKeys: nil
+        )
+        let staleFile = try XCTUnwrap(entries.first)
+        let expiredDate = Date().addingTimeInterval(-(ForwardedURLQueue.defaultMaxAge + 30))
+        try FileManager.default.setAttributes(
+            [.modificationDate: expiredDate, .creationDate: expiredDate],
+            ofItemAtPath: staleFile.path
+        )
+
+        let drained = queue.drain()
+        XCTAssertTrue(drained.isEmpty, "Stale queued URLs must not execute after expiration")
+        XCTAssertTrue(
+            try FileManager.default.contentsOfDirectory(atPath: pendingDirectory.path).isEmpty,
+            "Stale queued URL files must still be removed"
+        )
+    }
+
+    private func makePendingDirectory() -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kontext-pending-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("pending-urls", isDirectory: true)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: directory.deletingLastPathComponent())
+        }
+        return directory
+    }
+}
+
+private final class URLRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [URL] = []
+
+    func append(_ url: URL) {
+        lock.lock()
+        recorded.append(url)
+        lock.unlock()
+    }
+
+    var urls: [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recorded
+    }
+}
+
+private final class NotificationCenterSpy: InstanceNotificationCenter, @unchecked Sendable {
+    struct PostedNotification {
+        let name: Notification.Name
+        let object: String?
+        let userInfo: [AnyHashable: Any]?
+        let deliverImmediately: Bool
+    }
+
+    private final class ObservationToken: NSObject {}
+
+    private struct ObserverEntry {
+        let name: Notification.Name?
+        let handler: @Sendable (Notification) -> Void
+    }
+
+    private let lock = NSLock()
+    private var observers: [ObjectIdentifier: ObserverEntry] = [:]
+    private var posted: [PostedNotification] = []
+
+    var postedNotifications: [PostedNotification] {
+        lock.lock()
+        defer { lock.unlock() }
+        return posted
+    }
+
+    func addObserver(
+        forName name: Notification.Name?,
+        object: Any?,
+        queue: OperationQueue?,
+        using block: @escaping @Sendable (Notification) -> Void
+    ) -> any NSObjectProtocol {
+        let token = ObservationToken()
+        lock.lock()
+        observers[ObjectIdentifier(token)] = ObserverEntry(name: name, handler: block)
+        lock.unlock()
+        return token
+    }
+
+    func removeObserver(_ observer: Any) {
+        guard let token = observer as? ObservationToken else {
+            return
+        }
+        lock.lock()
+        observers.removeValue(forKey: ObjectIdentifier(token))
+        lock.unlock()
+    }
+
+    func postNotificationName(
+        _ name: Notification.Name,
+        object: String?,
+        userInfo: [AnyHashable: Any]?,
+        deliverImmediately: Bool
+    ) {
+        lock.lock()
+        posted.append(
+            PostedNotification(
+                name: name,
+                object: object,
+                userInfo: userInfo,
+                deliverImmediately: deliverImmediately
+            )
+        )
+        lock.unlock()
+    }
+
+    func deliver(_ name: Notification.Name) {
+        lock.lock()
+        let handlers = observers.values
+            .filter { $0.name == nil || $0.name == name }
+            .map(\.handler)
+        lock.unlock()
+
+        let notification = Notification(name: name, object: nil, userInfo: nil)
+        for handler in handlers {
+            handler(notification)
+        }
+    }
+}
+
+private final class SleepRecorder: @unchecked Sendable {
+    private let mutex = NSLock()
+    private var recorded: [Duration] = []
+
+    func record(_ duration: Duration) {
+        mutex.lock()
+        recorded.append(duration)
+        mutex.unlock()
+    }
+
+    var durations: [Duration] {
+        mutex.lock()
+        defer { mutex.unlock() }
+        return recorded
+    }
+}
+
+private final class ActivationChannelSpy: InstanceActivationChannel,
+    @unchecked Sendable
+{
+    private let mutex = NSLock()
+    private var activationHandlers: [() -> Void] = []
+    private var urlHandlers: [(URL) -> Void] = []
+    private var posted = 0
+    private var postedURLValues: [URL] = []
+
+    var isObserving: Bool {
+        activationObserverCount > 0 && forwardedURLObserverCount > 0
+    }
+
+    var activationObserverCount: Int {
+        mutex.lock()
+        defer { mutex.unlock() }
+        return activationHandlers.count
+    }
+
+    var forwardedURLObserverCount: Int {
+        mutex.lock()
+        defer { mutex.unlock() }
+        return urlHandlers.count
+    }
+
+    var postedRequests: Int {
+        mutex.lock()
+        defer { mutex.unlock() }
+        return posted
+    }
+
+    var postedURLs: [URL] {
+        mutex.lock()
+        defer { mutex.unlock() }
+        return postedURLValues
+    }
+
+    func observeActivationRequests(_ handler: @escaping @Sendable () -> Void) {
+        mutex.lock()
+        activationHandlers.append(handler)
+        mutex.unlock()
+    }
+
+    func postActivationRequest() {
+        mutex.lock()
+        posted += 1
+        mutex.unlock()
+    }
+
+    func observeForwardedURLs(_ handler: @escaping @Sendable (URL) -> Void) {
+        mutex.lock()
+        urlHandlers.append(handler)
+        mutex.unlock()
+    }
+
+    func postForwardedURL(_ url: URL) {
+        mutex.lock()
+        postedURLValues.append(url)
+        mutex.unlock()
+    }
+
+    func deliverActivationRequest() {
+        mutex.lock()
+        let current = activationHandlers
+        mutex.unlock()
+        current.forEach { $0() }
+    }
+
+    func deliverForwardedURL(_ url: URL) {
+        mutex.lock()
+        let current = urlHandlers
+        mutex.unlock()
+        current.forEach { $0(url) }
+    }
+}

@@ -1,0 +1,552 @@
+import Foundation
+import XCTest
+@testable import Kontext
+
+final class ActionExecutorTests: XCTestCase {
+    // MARK: - openInVSCode
+
+    func testOpenInVSCodeLaunchesFrontmostWithBundleIdentifierAndAllExistingTargets() async throws {
+        let root = try makeTempDirectory()
+        let folder = root.appendingPathComponent("Project", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("README.md")
+        try Data("# Kontext".utf8).write(to: file)
+
+        let applicationURL = URL(fileURLWithPath: "/Applications/Visual Studio Code.app", isDirectory: true)
+        let locator = FakeVSCodeLocator(url: applicationURL)
+        let launcher = FakeAppLauncher()
+        let executor = makeExecutor(locator: locator, launcher: launcher, root: root)
+
+        try await executor.openInVSCode(targets: [folder, file])
+
+        let calls = launcher.calls
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls.first?.bundleIdentifier, "com.microsoft.VSCode")
+        XCTAssertEqual(calls.first?.applicationURL, applicationURL)
+        XCTAssertEqual(calls.first?.targetURLs, [folder.standardizedFileURL, file.standardizedFileURL])
+    }
+
+    func testOpenInVSCodeStandardizesTargetPathsBeforeValidationAndLaunch() async throws {
+        let root = try makeTempDirectory()
+        let file = root.appendingPathComponent("note.txt")
+        try Data().write(to: file)
+        let nonStandardTarget = root
+            .appendingPathComponent(".", isDirectory: true)
+            .appendingPathComponent("note.txt")
+
+        let launcher = FakeAppLauncher()
+        let executor = makeExecutor(launcher: launcher, root: root)
+
+        try await executor.openInVSCode(targets: [nonStandardTarget])
+
+        XCTAssertEqual(launcher.calls.first?.targetURLs, [file.standardizedFileURL])
+    }
+
+    func testOpenInVSCodeThrowsWhenVSCodeIsNotInstalled() async throws {
+        let root = try makeTempDirectory()
+        let target = root.appendingPathComponent("file.txt")
+        try Data().write(to: target)
+
+        let launcher = FakeAppLauncher()
+        let executor = makeExecutor(locator: FakeVSCodeLocator(url: nil), launcher: launcher, root: root)
+
+        do {
+            try await executor.openInVSCode(targets: [target])
+            XCTFail("Expected vsCodeNotInstalled")
+        } catch {
+            XCTAssertEqual(error as? ActionExecutorError, .vsCodeNotInstalled)
+        }
+        XCTAssertTrue(launcher.calls.isEmpty)
+    }
+
+    func testOpenInVSCodeThrowsWhenAnyTargetIsMissing() async throws {
+        let root = try makeTempDirectory()
+        let existing = root.appendingPathComponent("existing.txt")
+        try Data().write(to: existing)
+        let missing = root.appendingPathComponent("missing.txt")
+
+        let launcher = FakeAppLauncher()
+        let executor = makeExecutor(launcher: launcher, root: root)
+
+        do {
+            try await executor.openInVSCode(targets: [existing, missing])
+            XCTFail("Expected targetNotFound")
+        } catch {
+            XCTAssertEqual(error as? ActionExecutorError, .targetNotFound(missing.standardizedFileURL.path))
+        }
+        XCTAssertTrue(launcher.calls.isEmpty)
+    }
+
+    func testOpenInVSCodeRejectsEmptyTargets() async throws {
+        let root = try makeTempDirectory()
+        let launcher = FakeAppLauncher()
+        let executor = makeExecutor(launcher: launcher, root: root)
+
+        do {
+            try await executor.openInVSCode(targets: [])
+            XCTFail("Expected noTargets")
+        } catch {
+            XCTAssertEqual(error as? ActionExecutorError, .noTargets)
+        }
+        XCTAssertTrue(launcher.calls.isEmpty)
+    }
+
+    // MARK: - createFile
+
+    func testCreateFileCreatesUntitledMarkdownThenSecondFileOnCollision() throws {
+        let root = try makeTempDirectory()
+        let destination = root.appendingPathComponent("Destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let existing = destination.appendingPathComponent("Untitled.md")
+        try Data("existing".utf8).write(to: existing)
+
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(revealer: revealer, root: root)
+
+        let second = try executor.createFile(destination: destination, templateID: "md")
+        XCTAssertEqual(second.lastPathComponent, "Untitled 2.md")
+        XCTAssertEqual(try Data(contentsOf: second), Data())
+        XCTAssertEqual(try Data(contentsOf: existing), Data("existing".utf8))
+        XCTAssertEqual(revealer.revealedBatches, [[second]])
+
+        let third = try executor.createFile(destination: destination, templateID: "md")
+        XCTAssertEqual(third.lastPathComponent, "Untitled 3.md")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: third.path))
+        XCTAssertEqual(revealer.revealedBatches, [[second], [third]])
+
+        let originalCreator = makeExecutor(revealer: FakeFileRevealer(), root: root)
+        let freshDirectory = root.appendingPathComponent("Fresh", isDirectory: true)
+        try FileManager.default.createDirectory(at: freshDirectory, withIntermediateDirectories: true)
+        let first = try originalCreator.createFile(destination: freshDirectory, templateID: "md")
+        XCTAssertEqual(first.lastPathComponent, "Untitled.md")
+        XCTAssertEqual(try Data(contentsOf: first), Data())
+    }
+
+    func testCreateFileCreatesBuiltInTextTemplateAndAcceptsDotPrefixedID() throws {
+        let root = try makeTempDirectory()
+        let destination = root.appendingPathComponent("Destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(revealer: revealer, root: root)
+
+        let created = try executor.createFile(destination: destination, templateID: ".txt")
+        XCTAssertEqual(created.lastPathComponent, "Untitled.txt")
+        XCTAssertEqual(try Data(contentsOf: created), Data())
+        XCTAssertEqual(revealer.revealedBatches, [[created]])
+    }
+
+    func testCreateFileCopiesCustomTemplateContentAndAvoidsCollision() throws {
+        let root = try makeTempDirectory()
+        let destination = root.appendingPathComponent("Destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let templatesDirectory = root.appendingPathComponent("Templates", isDirectory: true)
+        try FileManager.default.createDirectory(at: templatesDirectory, withIntermediateDirectories: true)
+        let templateURL = templatesDirectory.appendingPathComponent("Meeting.md")
+        let templateContent = Data("# Agenda\n- Item 1\n".utf8)
+        try templateContent.write(to: templateURL)
+
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(revealer: revealer, root: root, templatesDirectory: templatesDirectory)
+
+        let first = try executor.createFile(destination: destination, templateID: "Meeting.md")
+        XCTAssertEqual(first.lastPathComponent, "Meeting.md")
+        XCTAssertEqual(try Data(contentsOf: first), templateContent)
+
+        let second = try executor.createFile(destination: destination, templateID: "Meeting.md")
+        XCTAssertEqual(second.lastPathComponent, "Meeting 2.md")
+        XCTAssertEqual(try Data(contentsOf: second), templateContent)
+        XCTAssertEqual(revealer.revealedBatches, [[first], [second]])
+    }
+
+    func testCreateFileUsesExclusiveCreationWhenCopyCollidesAndPreservesExistingFile() throws {
+        let root = try makeTempDirectory()
+        let destination = root.appendingPathComponent("Destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let templatesDirectory = root.appendingPathComponent("Templates", isDirectory: true)
+        try FileManager.default.createDirectory(at: templatesDirectory, withIntermediateDirectories: true)
+        let templateURL = templatesDirectory.appendingPathComponent("Meeting.md")
+        let templateContent = Data("# Agenda\n".utf8)
+        try templateContent.write(to: templateURL)
+
+        let collidingFileManager = CollidingFileManager()
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(
+            revealer: revealer,
+            root: root,
+            templatesDirectory: templatesDirectory,
+            fileManager: collidingFileManager
+        )
+
+        let created = try executor.createFile(
+            destination: destination,
+            templateID: "custom:Meeting.md"
+        )
+
+        XCTAssertEqual(collidingFileManager.collisionCount, 1)
+        XCTAssertEqual(
+            collidingFileManager.simulatedCollisionURL?.lastPathComponent,
+            "Meeting.md"
+        )
+        XCTAssertEqual(created.lastPathComponent, "Meeting 2.md")
+        XCTAssertEqual(try Data(contentsOf: created), templateContent)
+        XCTAssertEqual(
+            try Data(contentsOf: destination.appendingPathComponent("Meeting.md")),
+            Data("concurrent creator".utf8)
+        )
+        XCTAssertEqual(revealer.revealedBatches, [[created]])
+    }
+
+    func testCreateFileNeverOverwritesExistingOrConcurrentlyCreatedFiles() throws {
+        let root = try makeTempDirectory()
+        let destination = root.appendingPathComponent("Destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let existing = destination.appendingPathComponent("Untitled.txt")
+        try Data("existing".utf8).write(to: existing)
+
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(revealer: revealer, root: root)
+        let results = ConcurrentCreationResults()
+
+        DispatchQueue.concurrentPerform(iterations: 8) { _ in
+            do {
+                let created = try executor.createFile(destination: destination, templateID: "txt")
+                results.recordSuccess(created)
+            } catch {
+                results.recordFailure(error)
+            }
+        }
+
+        XCTAssertTrue(results.failures.isEmpty)
+        let createdURLs = results.createdURLs
+        XCTAssertEqual(createdURLs.count, 8)
+        XCTAssertEqual(
+            Set(createdURLs.map(\.lastPathComponent)),
+            Set((2...9).map { "Untitled \($0).txt" }),
+            "Concurrent creations must advance to distinct candidates without overwriting"
+        )
+        XCTAssertEqual(try Data(contentsOf: existing), Data("existing".utf8))
+        let namesOnDisk = try FileManager.default.contentsOfDirectory(atPath: destination.path)
+        XCTAssertEqual(namesOnDisk.count, 9)
+        for url in createdURLs {
+            XCTAssertEqual(try Data(contentsOf: url), Data())
+        }
+        XCTAssertEqual(revealer.revealedBatches.count, 8)
+    }
+
+    func testCreateFileKeepsBuiltInIDsSeparateFromCustomFilesNamedMDAndTXT() throws {
+        let root = try makeTempDirectory()
+        let destination = root.appendingPathComponent("Destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let templatesDirectory = root.appendingPathComponent("Templates", isDirectory: true)
+        try FileManager.default.createDirectory(at: templatesDirectory, withIntermediateDirectories: true)
+        try Data("custom markdown".utf8).write(
+            to: templatesDirectory.appendingPathComponent("md")
+        )
+        try Data("custom text".utf8).write(
+            to: templatesDirectory.appendingPathComponent("txt")
+        )
+
+        let executor = makeExecutor(root: root, templatesDirectory: templatesDirectory)
+
+        let builtInMD = try executor.createFile(destination: destination, templateID: "md")
+        XCTAssertEqual(builtInMD.lastPathComponent, "Untitled.md")
+        XCTAssertEqual(try Data(contentsOf: builtInMD), Data())
+
+        let builtInTXT = try executor.createFile(destination: destination, templateID: "txt")
+        XCTAssertEqual(builtInTXT.lastPathComponent, "Untitled.txt")
+        XCTAssertEqual(try Data(contentsOf: builtInTXT), Data())
+
+        let customMD = try executor.createFile(destination: destination, templateID: "custom:md")
+        XCTAssertEqual(customMD.lastPathComponent, "md")
+        XCTAssertEqual(try Data(contentsOf: customMD), Data("custom markdown".utf8))
+
+        let customTXT = try executor.createFile(destination: destination, templateID: "custom:txt")
+        XCTAssertEqual(customTXT.lastPathComponent, "txt")
+        XCTAssertEqual(try Data(contentsOf: customTXT), Data("custom text".utf8))
+    }
+
+    func testCreateFileRejectsNonDirectoryAndMissingDestinations() throws {
+        let root = try makeTempDirectory()
+        let file = root.appendingPathComponent("plain.txt")
+        try Data().write(to: file)
+        let missingDirectory = root.appendingPathComponent("Missing", isDirectory: true)
+
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(revealer: revealer, root: root)
+
+        do {
+            _ = try executor.createFile(destination: file, templateID: "md")
+            XCTFail("Expected destinationNotDirectory")
+        } catch {
+            XCTAssertEqual(error as? ActionExecutorError, .destinationNotDirectory(file.standardizedFileURL.path))
+        }
+
+        do {
+            _ = try executor.createFile(destination: missingDirectory, templateID: "md")
+            XCTFail("Expected destinationNotFound")
+        } catch {
+            XCTAssertEqual(
+                error as? ActionExecutorError,
+                .destinationNotFound(missingDirectory.standardizedFileURL.path)
+            )
+        }
+
+        XCTAssertTrue(revealer.revealedBatches.isEmpty)
+    }
+
+    func testCreateFileThrowsForUnknownTemplateWithoutCreatingFile() throws {
+        let root = try makeTempDirectory()
+        let destination = root.appendingPathComponent("Destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(revealer: revealer, root: root)
+
+        do {
+            _ = try executor.createFile(destination: destination, templateID: "missing-template")
+            XCTFail("Expected templateNotFound")
+        } catch {
+            XCTAssertEqual(error as? ActionExecutorError, .templateNotFound("missing-template"))
+        }
+
+        let contents = try FileManager.default.contentsOfDirectory(atPath: destination.path)
+        XCTAssertTrue(contents.isEmpty)
+        XCTAssertTrue(revealer.revealedBatches.isEmpty)
+    }
+
+    // MARK: - copyPath
+
+    func testCopyPathFormatsTargetsJoinedByNewlinesAndWritesToPasteboard() throws {
+        let pasteboard = FakePasteboard()
+        let executor = makeExecutor(pasteboard: pasteboard)
+
+        let folder = URL(fileURLWithPath: "/Users/example/Documents/project", isDirectory: true)
+        let file = URL(fileURLWithPath: "/Users/example/Documents/project/README.md")
+        try executor.copyPath(targets: [folder, file])
+
+        XCTAssertEqual(
+            pasteboard.writtenStrings,
+            ["/Users/example/Documents/project\n/Users/example/Documents/project/README.md"]
+        )
+    }
+
+    func testCopyPathThrowsOnEmptyTargetsAndPasteboardFailure() {
+        let pasteboard = FakePasteboard()
+        pasteboard.writeSucceeds = false
+        let executor = makeExecutor(pasteboard: pasteboard)
+        let target = URL(fileURLWithPath: "/tmp/example")
+
+        do {
+            try executor.copyPath(targets: [])
+            XCTFail("Expected noTargets")
+        } catch {
+            XCTAssertEqual(error as? ActionExecutorError, .noTargets)
+        }
+
+        do {
+            try executor.copyPath(targets: [target])
+            XCTFail("Expected pasteboardWriteFailed")
+        } catch {
+            XCTAssertEqual(error as? ActionExecutorError, .pasteboardWriteFailed)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func makeExecutor(
+        locator: any VSCodeLocating = FakeVSCodeLocator(
+            url: URL(fileURLWithPath: "/Applications/Visual Studio Code.app", isDirectory: true)
+        ),
+        launcher: FakeAppLauncher = FakeAppLauncher(),
+        pasteboard: FakePasteboard = FakePasteboard(),
+        revealer: FakeFileRevealer = FakeFileRevealer(),
+        root: URL? = nil,
+        templatesDirectory: URL? = nil,
+        fileManager: FileManager = .default
+    ) -> ActionExecutor {
+        let base = root ?? FileManager.default.temporaryDirectory
+        let templatesURL = templatesDirectory ?? base.appendingPathComponent("Templates", isDirectory: true)
+        return ActionExecutor(
+            vsCodeLocator: locator,
+            launcher: launcher,
+            pasteboard: pasteboard,
+            fileRevealer: revealer,
+            fileManager: fileManager,
+            templateCatalog: SystemTemplateCatalog(fileManager: fileManager),
+            templatesDirectoryURL: templatesURL
+        )
+    }
+
+    private func makeTempDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("KontextActionExecutorTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: directory)
+        }
+        return directory
+    }
+}
+
+private struct FakeVSCodeLocator: VSCodeLocating {
+    let url: URL?
+
+    func locateVSCode() -> URL? {
+        url
+    }
+}
+
+private struct LaunchCall: Equatable, Sendable {
+    let bundleIdentifier: String
+    let applicationURL: URL
+    let targetURLs: [URL]
+}
+
+private final class FakeAppLauncher: ExternalAppLaunching, @unchecked Sendable {
+    private let mutex = NSLock()
+    private var recordedCalls: [LaunchCall] = []
+
+    var calls: [LaunchCall] {
+        mutex.lock()
+        defer { mutex.unlock() }
+        return recordedCalls
+    }
+
+    func launchVSCode(
+        bundleIdentifier: String,
+        applicationURL: URL,
+        targetURLs: [URL]
+    ) async throws {
+        record(
+            LaunchCall(
+                bundleIdentifier: bundleIdentifier,
+                applicationURL: applicationURL,
+                targetURLs: targetURLs
+            )
+        )
+    }
+
+    private func record(_ call: LaunchCall) {
+        mutex.lock()
+        recordedCalls.append(call)
+        mutex.unlock()
+    }
+}
+
+private final class FakePasteboard: PasteboardWriting, @unchecked Sendable {
+    private let mutex = NSLock()
+    private var recordedStrings: [String] = []
+    private var _writeSucceeds = true
+
+    var writeSucceeds: Bool {
+        get {
+            mutex.lock()
+            defer { mutex.unlock() }
+            return _writeSucceeds
+        }
+        set {
+            mutex.lock()
+            _writeSucceeds = newValue
+            mutex.unlock()
+        }
+    }
+
+    var writtenStrings: [String] {
+        mutex.lock()
+        defer { mutex.unlock() }
+        return recordedStrings
+    }
+
+    func writeString(_ string: String) -> Bool {
+        mutex.lock()
+        defer { mutex.unlock() }
+        guard _writeSucceeds else {
+            return false
+        }
+        recordedStrings.append(string)
+        return true
+    }
+}
+
+private final class FakeFileRevealer: FileRevealing, @unchecked Sendable {
+    private let mutex = NSLock()
+    private var recordedBatches: [[URL]] = []
+
+    var revealedBatches: [[URL]] {
+        mutex.lock()
+        defer { mutex.unlock() }
+        return recordedBatches
+    }
+
+    func reveal(_ urls: [URL]) {
+        mutex.lock()
+        recordedBatches.append(urls)
+        mutex.unlock()
+    }
+}
+
+private final class CollidingFileManager: FileManager, @unchecked Sendable {
+    private let collisionLock = NSLock()
+    private var didSimulateCollision = false
+    private var recordedCollisionURL: URL?
+    private var recordedCollisionCount = 0
+
+    var simulatedCollisionURL: URL? {
+        collisionLock.lock()
+        defer { collisionLock.unlock() }
+        return recordedCollisionURL
+    }
+
+    var collisionCount: Int {
+        collisionLock.lock()
+        defer { collisionLock.unlock() }
+        return recordedCollisionCount
+    }
+
+    override func copyItem(at srcURL: URL, to dstURL: URL) throws {
+        collisionLock.lock()
+        let shouldCollide = !didSimulateCollision
+        if shouldCollide {
+            didSimulateCollision = true
+            recordedCollisionURL = dstURL
+            recordedCollisionCount += 1
+        }
+        collisionLock.unlock()
+
+        if shouldCollide {
+            try Data("concurrent creator".utf8).write(to: dstURL, options: .withoutOverwriting)
+        }
+        try super.copyItem(at: srcURL, to: dstURL)
+    }
+}
+
+private final class ConcurrentCreationResults: @unchecked Sendable {
+    private let lock = NSLock()
+    private var successes: [URL] = []
+    private var recordedFailures: [Error] = []
+
+    func recordSuccess(_ url: URL) {
+        lock.lock()
+        successes.append(url)
+        lock.unlock()
+    }
+
+    func recordFailure(_ error: Error) {
+        lock.lock()
+        recordedFailures.append(error)
+        lock.unlock()
+    }
+
+    var createdURLs: [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return successes
+    }
+
+    var failures: [Error] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedFailures
+    }
+}

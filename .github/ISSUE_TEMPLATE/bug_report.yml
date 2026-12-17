@@ -1,0 +1,79 @@
+name: Bug report
+description: Something behaves differently from what the README describes
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not paste personal file paths, file names, templates or the local
+        IPC token. If the report is about a vulnerability or leaked
+        credentials, close this and follow
+        [SECURITY.md](https://github.com/xonika9/kontext-macos/blob/main/SECURITY.md)
+        instead.
+  - type: input
+    id: version
+    attributes:
+      label: Application version
+      description: Click the Kontext icon in the menu bar; the version is at the top of the menu.
+      placeholder: "26.12.17.1"
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      placeholder: "26.1, Apple Silicon"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where it happened
+      options:
+        - Copy Path
+        - Open in VS Code
+        - New File
+        - Kontext Settings
+        - Finder extension status or registration
+        - Updates
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened instead
+      description: Exact wording of any error message, which item was right-clicked, and a screenshot if the Finder menu or Settings window is involved.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How it was installed
+      options:
+        - Disk image from a release
+        - Built from source
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: VS Code location if the report is about Open in VS Code, or template details if it is about New File. Remove personal paths and data.

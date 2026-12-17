@@ -1,0 +1,307 @@
+import AppKit
+import Foundation
+import KontextCore
+import Observation
+
+protocol FinderExtensionManaging: AnyObject, Sendable {
+    func currentStatus() -> FinderExtensionManager.Status
+    func registerAndEnable(appBundleURL: URL) throws
+    func openExtensionSettings()
+}
+
+extension FinderExtensionManager: FinderExtensionManaging {}
+
+protocol WorkspaceOpening: AnyObject {
+    @discardableResult
+    func open(_ url: URL) -> Bool
+}
+
+final class SystemWorkspaceOpener: WorkspaceOpening {
+    @discardableResult
+    func open(_ url: URL) -> Bool {
+        NSWorkspace.shared.open(url)
+    }
+}
+
+protocol NotificationPosting: Sendable {
+    func postConfigChanged()
+}
+
+struct DistributedNotificationPoster: NotificationPosting {
+    func postConfigChanged() {
+        DistributedNotificationCenter.default().postNotificationName(
+            KontextConstants.configChangedNotification,
+            object: nil,
+            userInfo: nil,
+            deliverImmediately: true
+        )
+    }
+}
+
+@Observable
+@MainActor
+final class SettingsViewModel {
+    private(set) var actions: [ActionEntry]
+    private(set) var isVSCodeInstalled: Bool
+    private(set) var extensionStatus: FinderExtensionManager.Status
+    private(set) var extensionErrorMessage: String?
+    private(set) var loginItemStatus: LoginItemController.Status
+    private(set) var loginItemErrorMessage: String?
+    private(set) var configErrorMessage: String?
+
+    let updates: UpdateViewModel
+    let templatesDirectoryURL: URL
+
+    @ObservationIgnored private let configStore: KontextConfigStore
+    @ObservationIgnored private let vsCodeLocator: any VSCodeLocating
+    @ObservationIgnored private let extensionManager: any FinderExtensionManaging
+    @ObservationIgnored private let loginItem: LoginItemController
+    @ObservationIgnored private let notifications: any NotificationPosting
+    @ObservationIgnored private let workspaceOpener: any WorkspaceOpening
+    @ObservationIgnored private let appBundleURL: URL
+    @ObservationIgnored private let bundle: Bundle
+    @ObservationIgnored private let fileManager: FileManager
+    @ObservationIgnored private var extensionStatusRefreshTask: Task<Void, Never>?
+
+    init(
+        configStore: KontextConfigStore = KontextConfigStore(),
+        vsCodeLocator: any VSCodeLocating = VSCodeLocator(),
+        extensionManager: any FinderExtensionManaging = FinderExtensionManager(),
+        loginItem: LoginItemController = LoginItemController(),
+        updates: UpdateViewModel = UpdateViewModel(),
+        notifications: any NotificationPosting = DistributedNotificationPoster(),
+        workspaceOpener: any WorkspaceOpening = SystemWorkspaceOpener(),
+        appBundleURL: URL = Bundle.main.bundleURL,
+        templatesDirectoryURL: URL = KontextConstants.templatesDirectoryURL(),
+        bundle: Bundle = .main,
+        fileManager: FileManager = .default
+    ) {
+        self.configStore = configStore
+        self.vsCodeLocator = vsCodeLocator
+        self.extensionManager = extensionManager
+        self.loginItem = loginItem
+        self.updates = updates
+        self.notifications = notifications
+        self.workspaceOpener = workspaceOpener
+        self.appBundleURL = appBundleURL
+        self.templatesDirectoryURL = templatesDirectoryURL
+        self.bundle = bundle
+        self.fileManager = fileManager
+
+        self.actions = configStore.loadCached().actions
+        self.isVSCodeInstalled = vsCodeLocator.isInstalled
+        self.extensionStatus = .unknown
+        self.loginItemStatus = loginItem.status
+        refreshExtensionStatus()
+    }
+
+    // MARK: - Display state
+
+    var installedVersion: String {
+        updates.installedVersion
+    }
+
+    var launchAtLogin: Bool {
+        loginItemStatus == .enabled
+    }
+
+    var loginItemRequiresApproval: Bool {
+        loginItemStatus == .requiresApproval
+    }
+
+    var canCheckForUpdates: Bool {
+        updates.canCheck
+    }
+
+    var updateStatusMessage: String? {
+        switch updates.state {
+        case .preparing, .idle:
+            return nil
+        case .checking:
+            return localized("settings.updates.checking", fallback: "Checking for updates…")
+        case .upToDate:
+            return localized("settings.updates.upToDate", fallback: "Kontext is up to date.")
+        case let .available(version):
+            return String(
+                format: localized("settings.updates.available", fallback: "Version %@ is available."),
+                version
+            )
+        case let .failed(message):
+            return message
+        }
+    }
+
+    var updateStatusIsError: Bool {
+        if case .failed = updates.state {
+            return true
+        }
+        return false
+    }
+
+    var extensionStatusText: String {
+        switch extensionStatus {
+        case .enabled:
+            return localized("settings.extension.status.enabled", fallback: "Enabled")
+        case .disabled:
+            return localized("settings.extension.status.disabled", fallback: "Disabled")
+        case .notRegistered:
+            return localized("settings.extension.status.notRegistered", fallback: "Not Registered")
+        case .unknown:
+            return localized("settings.extension.status.unknown", fallback: "Unknown")
+        }
+    }
+
+    // MARK: - Actions
+
+    func isEnabled(_ id: ActionID) -> Bool {
+        actions.first { $0.id == id }?.isEnabled ?? false
+    }
+
+    func canMoveUp(_ id: ActionID) -> Bool {
+        guard let index = actions.firstIndex(where: { $0.id == id }) else {
+            return false
+        }
+        return index > actions.startIndex
+    }
+
+    func canMoveDown(_ id: ActionID) -> Bool {
+        guard let index = actions.firstIndex(where: { $0.id == id }) else {
+            return false
+        }
+        return index < actions.index(before: actions.endIndex)
+    }
+
+    func setEnabled(_ enabled: Bool, for id: ActionID) {
+        guard let index = actions.firstIndex(where: { $0.id == id }),
+              actions[index].isEnabled != enabled else {
+            return
+        }
+        var updated = actions
+        updated[index].isEnabled = enabled
+        persist(updated)
+    }
+
+    func moveActionUp(_ id: ActionID) {
+        moveAction(id, by: -1)
+    }
+
+    func moveActionDown(_ id: ActionID) {
+        moveAction(id, by: 1)
+    }
+
+    private func moveAction(_ id: ActionID, by offset: Int) {
+        guard let index = actions.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        let destination = index + offset
+        guard actions.indices.contains(destination) else {
+            return
+        }
+        var updated = actions
+        updated.swapAt(index, destination)
+        persist(updated)
+    }
+
+    private func persist(_ updated: [ActionEntry]) {
+        let config = KontextConfig(actions: updated)
+        do {
+            try configStore.save(config)
+            actions = updated
+            configErrorMessage = nil
+            notifications.postConfigChanged()
+        } catch {
+            configErrorMessage = localized("settings.actions.saveError", fallback: "Couldn't save settings.")
+        }
+    }
+
+    // MARK: - Refresh
+
+    func refresh() {
+        refreshVSCodeStatus()
+        refreshExtensionStatus()
+        refreshLoginItemStatus()
+    }
+
+    func refreshVSCodeStatus() {
+        isVSCodeInstalled = vsCodeLocator.isInstalled
+    }
+
+    @discardableResult
+    func refreshExtensionStatus() -> Task<Void, Never> {
+        extensionStatusRefreshTask?.cancel()
+        let manager = extensionManager
+        let task = Task { [weak self] in
+            let status = await Task.detached(priority: .utility) {
+                manager.currentStatus()
+            }.value
+            guard !Task.isCancelled else {
+                return
+            }
+            self?.extensionStatus = status
+        }
+        extensionStatusRefreshTask = task
+        return task
+    }
+
+    func waitForExtensionStatusRefresh() async {
+        await extensionStatusRefreshTask?.value
+    }
+
+    func refreshLoginItemStatus() {
+        loginItemStatus = loginItem.status
+    }
+
+    // MARK: - Finder extension
+
+    func reloadExtension() {
+        extensionErrorMessage = nil
+        do {
+            try extensionManager.registerAndEnable(appBundleURL: appBundleURL)
+        } catch {
+            extensionErrorMessage = error.localizedDescription
+        }
+        refreshExtensionStatus()
+    }
+
+    func openExtensionSettings() {
+        extensionManager.openExtensionSettings()
+    }
+
+    // MARK: - General
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        loginItemErrorMessage = nil
+        do {
+            try loginItem.setEnabled(enabled)
+        } catch {
+            loginItemErrorMessage = error.localizedDescription
+        }
+        refreshLoginItemStatus()
+    }
+
+    func openLoginItemSettings() {
+        loginItem.openSystemSettings()
+    }
+
+    func openTemplatesFolder() {
+        do {
+            try fileManager.createDirectory(
+                at: templatesDirectoryURL,
+                withIntermediateDirectories: true
+            )
+        } catch {
+            // Opening the folder still lets the owner see what went wrong.
+        }
+        workspaceOpener.open(templatesDirectoryURL)
+    }
+
+    // MARK: - Updates
+
+    func checkForUpdates() {
+        updates.checkForUpdates()
+    }
+
+    private func localized(_ key: String, fallback: String) -> String {
+        KontextLocalization.localized(key, bundle: bundle, value: fallback)
+    }
+}
