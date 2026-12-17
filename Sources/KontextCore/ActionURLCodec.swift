@@ -62,10 +62,7 @@ public enum ActionURLCodec {
             throw ActionURLCodecError.encodingFailed
         }
 
-        let byteCount = url.absoluteString.utf8.count
-        guard byteCount <= maxEncodedURLBytes else {
-            throw ActionURLCodecError.urlTooLarge(byteCount)
-        }
+        try validateURLSize(url)
         return url
     }
 
@@ -80,10 +77,7 @@ public enum ActionURLCodec {
             throw ActionURLCodecError.invalidHost(components.host)
         }
 
-        let byteCount = url.absoluteString.utf8.count
-        guard byteCount <= maxEncodedURLBytes else {
-            throw ActionURLCodecError.urlTooLarge(byteCount)
-        }
+        try validateURLSize(url)
 
         let queryItems = components.queryItems ?? []
         let actionRaw = queryItems.first { $0.name == QueryKey.action }?.value
@@ -117,6 +111,13 @@ public enum ActionURLCodec {
         let templateID = (templateValue?.isEmpty == false) ? templateValue : nil
 
         return KontextCommand(action: action, targets: targets, templateID: templateID, token: token)
+    }
+
+    private static func validateURLSize(_ url: URL) throws {
+        let byteCount = url.absoluteString.utf8.count
+        guard byteCount <= maxEncodedURLBytes else {
+            throw ActionURLCodecError.urlTooLarge(byteCount)
+        }
     }
 
     private static func validateTargets(_ targets: [URL]) throws {

@@ -48,19 +48,11 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
     // MARK: - Toolbar item
 
     override nonisolated var toolbarItemName: String {
-        nonisolated(unsafe) var result = ""
-        MainActor.assumeIsolated {
-            result = localized("toolbar.name")
-        }
-        return result
+        MainActor.assumeIsolated { localized("toolbar.name") }
     }
 
     override nonisolated var toolbarItemToolTip: String {
-        nonisolated(unsafe) var result = ""
-        MainActor.assumeIsolated {
-            result = localized("toolbar.tooltip")
-        }
-        return result
+        MainActor.assumeIsolated { localized("toolbar.tooltip") }
     }
 
     override nonisolated var toolbarItemImage: NSImage {
@@ -112,7 +104,6 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
         }
         lastTemplatesSnapshot = templates
 
-        var insertIndex = 0
         for entry in config.actions where entry.isEnabled {
             guard let descriptor = KontextAction.descriptor(for: entry.id),
                   descriptor.supportedContexts.contains(mappedKind) else {
@@ -127,8 +118,7 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
                     image: symbolImage(named: Self.copyPathSymbolName),
                     action: #selector(copyPathAction(_:))
                 )
-                menu.insertItem(item, at: insertIndex)
-                insertIndex += 1
+                menu.addItem(item)
 
             case .openInVSCode:
                 guard Self.isVSCodeInstalled() else {
@@ -140,8 +130,7 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
                     image: vsCodeMenuImage(),
                     action: #selector(openInVSCodeAction(_:))
                 )
-                menu.insertItem(item, at: insertIndex)
-                insertIndex += 1
+                menu.addItem(item)
 
             case .createFile:
                 guard !templates.isEmpty else {
@@ -165,8 +154,7 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
                     submenu.addItem(subItem)
                 }
                 parentItem.submenu = submenu
-                menu.insertItem(parentItem, at: insertIndex)
-                insertIndex += 1
+                menu.addItem(parentItem)
             }
         }
 
@@ -178,14 +166,8 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
 
     // MARK: - Actions
 
-    @objc func copyPathAction(_ sender: AnyObject?) {
-        _ = sender
-        let controller = FIFinderSyncController.default()
-        let targets = SelectionResolver.resolveTargets(
-            menuKind: lastMenuKind,
-            selectedItemURLs: controller.selectedItemURLs() ?? [],
-            targetedURL: controller.targetedURL()
-        )
+    @objc func copyPathAction(_: AnyObject?) {
+        let targets = currentTargets()
         guard !targets.isEmpty else {
             return
         }
@@ -195,14 +177,8 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
         pasteboard.setString(text, forType: .string)
     }
 
-    @objc func openInVSCodeAction(_ sender: AnyObject?) {
-        _ = sender
-        let controller = FIFinderSyncController.default()
-        let targets = SelectionResolver.resolveTargets(
-            menuKind: lastMenuKind,
-            selectedItemURLs: controller.selectedItemURLs() ?? [],
-            targetedURL: controller.targetedURL()
-        )
+    @objc func openInVSCodeAction(_: AnyObject?) {
+        let targets = currentTargets()
         guard !targets.isEmpty, let token = IPCTokenStore().readToken() else {
             return
         }
@@ -239,6 +215,15 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
     }
 
     // MARK: - Helpers
+
+    private func currentTargets() -> [URL] {
+        let controller = FIFinderSyncController.default()
+        return SelectionResolver.resolveTargets(
+            menuKind: lastMenuKind,
+            selectedItemURLs: controller.selectedItemURLs() ?? [],
+            targetedURL: controller.targetedURL()
+        )
+    }
 
     private func dispatch(_ command: KontextCommand) {
         guard let url = try? ActionURLCodec.encode(command) else {
