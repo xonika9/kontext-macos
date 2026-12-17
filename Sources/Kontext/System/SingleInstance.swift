@@ -152,16 +152,24 @@ final class ForwardedURLQueue: @unchecked Sendable {
         case writeFailed
     }
 
+    static let defaultMaxAge: TimeInterval = 15
+
     private let directoryURL: URL
     private let fileManager: FileManager
+    private let maxAge: TimeInterval
+    private let now: @Sendable () -> Date
     private let lock = NSLock()
 
     init(
         directoryURL: URL = KontextConstants.pendingURLsDirectoryURL(),
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        maxAge: TimeInterval = ForwardedURLQueue.defaultMaxAge,
+        now: @escaping @Sendable () -> Date = Date.init
     ) {
         self.directoryURL = directoryURL
         self.fileManager = fileManager
+        self.maxAge = maxAge
+        self.now = now
     }
 
     func enqueue(_ url: URL) throws {
@@ -208,7 +216,8 @@ final class ForwardedURLQueue: @unchecked Sendable {
         let resourceKeys: Set<URLResourceKey> = [
             .isRegularFileKey,
             .isSymbolicLinkKey,
-            .creationDateKey
+            .creationDateKey,
+            .contentModificationDateKey
         ]
         guard let entries = try? fileManager.contentsOfDirectory(
             at: directoryURL,
@@ -231,10 +240,14 @@ final class ForwardedURLQueue: @unchecked Sendable {
                 return lhs.lastPathComponent < rhs.lastPathComponent
             }
 
+        let currentDate = now()
         var urls: [URL] = []
         for entry in sortedEntries {
             let values = try? entry.resourceValues(forKeys: resourceKeys)
-            if values?.isRegularFile == true, values?.isSymbolicLink != true,
+            let timestamp = values?.contentModificationDate ?? values?.creationDate
+            let isFresh = timestamp.map { abs(currentDate.timeIntervalSince($0)) <= maxAge } ?? false
+            if isFresh,
+               values?.isRegularFile == true, values?.isSymbolicLink != true,
                let data = try? Data(contentsOf: entry),
                let string = String(data: data, encoding: .utf8),
                let url = URL(string: string),

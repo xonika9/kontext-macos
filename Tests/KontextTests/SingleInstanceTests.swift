@@ -384,6 +384,31 @@ final class DistributedActivationChannelTests: XCTestCase {
         )
     }
 
+    func testStalePendingURLsAreDiscardedAndRemovedWithoutExecution() throws {
+        let pendingDirectory = makePendingDirectory()
+        let queue = ForwardedURLQueue(directoryURL: pendingDirectory)
+        let staleURL = URL(string: "kontext://run?action=createFile&token=abc&target=%2Ftmp")!
+        try queue.enqueue(staleURL)
+
+        let entries = try FileManager.default.contentsOfDirectory(
+            at: pendingDirectory,
+            includingPropertiesForKeys: nil
+        )
+        let staleFile = try XCTUnwrap(entries.first)
+        let expiredDate = Date().addingTimeInterval(-(ForwardedURLQueue.defaultMaxAge + 30))
+        try FileManager.default.setAttributes(
+            [.modificationDate: expiredDate, .creationDate: expiredDate],
+            ofItemAtPath: staleFile.path
+        )
+
+        let drained = queue.drain()
+        XCTAssertTrue(drained.isEmpty, "Stale queued URLs must not execute after expiration")
+        XCTAssertTrue(
+            try FileManager.default.contentsOfDirectory(atPath: pendingDirectory.path).isEmpty,
+            "Stale queued URL files must still be removed"
+        )
+    }
+
     private func makePendingDirectory() -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("kontext-pending-\(UUID().uuidString)", isDirectory: true)

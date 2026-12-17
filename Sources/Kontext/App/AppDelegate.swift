@@ -240,7 +240,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         quitItem.target = self
         menu.addItem(quitItem)
 
-        settings.refreshExtensionStatus()
+        let refreshTask = settings.refreshExtensionStatus()
+        Task { @MainActor [weak self, weak statusItem] in
+            await refreshTask.value
+            guard let self, let statusItem else {
+                return
+            }
+            statusItem.title = self.extensionStatusMenuTitle()
+        }
     }
 
     private func extensionStatusMenuTitle() -> String {
