@@ -205,31 +205,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsItem.target = self
         menu.addItem(settingsItem)
 
-        let statusItem = NSMenuItem(
-            title: extensionStatusMenuTitle(),
-            action: nil,
-            keyEquivalent: ""
-        )
-        statusItem.isEnabled = false
-        menu.addItem(statusItem)
-
-        let reloadItem = NSMenuItem(
-            title: Self.localized("menu.extension.enable", fallback: "Enable / Reload Finder Extension"),
-            action: #selector(enableExtensionFromMenu),
-            keyEquivalent: ""
-        )
-        reloadItem.target = self
-        menu.addItem(reloadItem)
-
-        let updatesItem = NSMenuItem(
-            title: Self.localized("menu.checkForUpdates", fallback: "Check for Updates…"),
-            action: #selector(checkForUpdatesFromMenu),
-            keyEquivalent: ""
-        )
-        updatesItem.target = self
-        updatesItem.isEnabled = updates.canCheck
-        menu.addItem(updatesItem)
-
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(
@@ -239,41 +214,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
         quitItem.target = self
         menu.addItem(quitItem)
-
-        let refreshTask = settings.refreshExtensionStatus()
-        Task { @MainActor [weak self, weak statusItem] in
-            await refreshTask.value
-            guard let self, let statusItem else {
-                return
-            }
-            statusItem.title = self.extensionStatusMenuTitle()
-        }
-    }
-
-    private func extensionStatusMenuTitle() -> String {
-        switch settings.extensionStatus {
-        case .enabled:
-            return Self.localized("menu.extension.status.enabled", fallback: "Finder Extension: Enabled")
-        case .disabled:
-            return Self.localized("menu.extension.status.disabled", fallback: "Finder Extension: Disabled")
-        case .notRegistered:
-            return Self.localized("menu.extension.status.notRegistered", fallback: "Finder Extension: Not Registered")
-        case .unknown:
-            return Self.localized("menu.extension.status.unknown", fallback: "Finder Extension: Unknown")
-        }
     }
 
     @objc private func openSettingsFromMenu() {
         showSettings()
-    }
-
-    @objc private func enableExtensionFromMenu() {
-        settings.reloadExtension()
-    }
-
-    @objc private func checkForUpdatesFromMenu() {
-        settings.checkForUpdates()
-        NSApplication.shared.activate()
     }
 
     @objc private func quitFromMenu() {

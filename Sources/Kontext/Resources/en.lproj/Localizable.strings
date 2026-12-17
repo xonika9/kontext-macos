@@ -4,13 +4,7 @@
 
 "menuBar.tooltip" = "Kontext — Finder actions";
 "menu.settings" = "Settings…";
-"menu.checkForUpdates" = "Check for Updates…";
 "menu.quit" = "Quit Kontext";
-"menu.extension.enable" = "Enable / Reload Finder Extension";
-"menu.extension.status.enabled" = "Finder Extension: Enabled";
-"menu.extension.status.disabled" = "Finder Extension: Disabled";
-"menu.extension.status.notRegistered" = "Finder Extension: Not Registered";
-"menu.extension.status.unknown" = "Finder Extension: Unknown";
 
 "settings.window.title" = "Kontext Settings";
 "settings.actions.section" = "Finder Menu Actions";

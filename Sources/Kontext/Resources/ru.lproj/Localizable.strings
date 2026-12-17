@@ -4,13 +4,7 @@
 
 "menuBar.tooltip" = "Kontext — действия в Finder";
 "menu.settings" = "Настройки…";
-"menu.checkForUpdates" = "Проверить обновления…";
 "menu.quit" = "Завершить Kontext";
-"menu.extension.enable" = "Включить / переустановить расширение Finder";
-"menu.extension.status.enabled" = "Расширение Finder: включено";
-"menu.extension.status.disabled" = "Расширение Finder: отключено";
-"menu.extension.status.notRegistered" = "Расширение Finder: не зарегистрировано";
-"menu.extension.status.unknown" = "Расширение Finder: состояние неизвестно";
 
 "settings.window.title" = "Настройки Kontext";
 "settings.actions.section" = "Действия в меню Finder";
