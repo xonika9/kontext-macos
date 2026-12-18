@@ -8,6 +8,10 @@
 
 "popover.subtitle" = "Finder context menu";
 
+"settings.startup.ipcTokenErrorTitle" = "Some Finder actions are unavailable";
+"settings.startup.ipcTokenError" = "Couldn't prepare the connection between Finder and Kontext. Copy Path still works, but Open in VS Code and New File are unavailable. Retry or restart Kontext.";
+"settings.startup.retry" = "Retry";
+
 "settings.actions.section" = "Finder Menu Actions";
 "settings.actions.footer" = "Turn actions on or off and arrange their order. Changes apply in Finder immediately.";
 "settings.actions.moveUp" = "Move Up";
@@ -28,6 +32,7 @@
 "settings.extension.openSystemSettings" = "Open System Settings";
 "settings.extension.refresh" = "Refresh Status";
 "settings.extension.footer" = "If Kontext items don't appear in Finder, enable the extension in System Settings under Login Items & Extensions.";
+"settings.extension.autoRegistrationFailed" = "Couldn't automatically register the Finder extension at launch. Click Reload or enable Kontext in System Settings.";
 
 "settings.general.launchAtLogin" = "Launch at Login";
 "settings.general.loginItem.disabled" = "Launch at login is off";

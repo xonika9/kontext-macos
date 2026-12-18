@@ -10,10 +10,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         case showContextMenu
     }
 
-    private let tokenStore: IPCTokenStore
+    private let tokenStore: any IPCTokenManaging
     private let extensionManager: FinderExtensionManager
     private let executor: ActionExecutor
     private let earlyURLInterceptor: EarlyURLInterceptor
+    private let appBundleURL: URL
+    private let templatesDirectoryURL: URL
+    private let currentVersion: String
+    private let fileManager: FileManager
 
     let updates: UpdateViewModel
     let settings: SettingsViewModel
@@ -38,25 +42,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     init(
-        tokenStore: IPCTokenStore,
+        tokenStore: any IPCTokenManaging,
         configStore: KontextConfigStore,
         extensionManager: FinderExtensionManager,
         loginItem: LoginItemController,
         updates: UpdateViewModel,
         executor: ActionExecutor,
-        earlyURLInterceptor: EarlyURLInterceptor = .shared
+        earlyURLInterceptor: EarlyURLInterceptor = .shared,
+        appBundleURL: URL = Bundle.main.bundleURL,
+        templatesDirectoryURL: URL = KontextConstants.templatesDirectoryURL(),
+        currentVersion: String = AppMetadata.canonicalVersion,
+        fileManager: FileManager = .default
     ) {
         self.tokenStore = tokenStore
         self.extensionManager = extensionManager
         self.executor = executor
         self.earlyURLInterceptor = earlyURLInterceptor
+        self.appBundleURL = appBundleURL
+        self.templatesDirectoryURL = templatesDirectoryURL
+        self.currentVersion = currentVersion
+        self.fileManager = fileManager
         self.updates = updates
         self.settings = SettingsViewModel(
             configStore: configStore,
+            tokenStore: tokenStore,
             vsCodeLocator: VSCodeLocator(),
             extensionManager: extensionManager,
             loginItem: loginItem,
             updates: updates,
+            appBundleURL: appBundleURL,
+            templatesDirectoryURL: templatesDirectoryURL,
+            fileManager: fileManager,
             refreshExtensionOnInit: false
         )
         super.init()
@@ -123,10 +139,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     // MARK: - Setup
 
-    private func prepareSupportDirectory() {
-        _ = try? tokenStore.ensureToken()
-        try? FileManager.default.createDirectory(
-            at: KontextConstants.templatesDirectoryURL(),
+    func prepareSupportDirectory() {
+        _ = settings.prepareIPCToken()
+        try? fileManager.createDirectory(
+            at: templatesDirectoryURL,
             withIntermediateDirectories: true
         )
     }
@@ -186,32 +202,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return true
     }
 
-    private func registerExtensionIfNeeded() {
-        let bundleURL = Bundle.main.bundleURL
+    @discardableResult
+    func registerExtensionIfNeeded() -> Task<Void, Never>? {
+        let bundleURL = appBundleURL
         let appexURL = bundleURL.appendingPathComponent(
             FinderExtensionManager.appExtensionRelativePath,
             isDirectory: true
         )
-        guard FileManager.default.fileExists(atPath: appexURL.path) else {
+        guard fileManager.fileExists(atPath: appexURL.path) else {
             settings.refreshExtensionStatus()
-            return
+            return nil
         }
         let manager = extensionManager
-        let version = AppMetadata.canonicalVersion
+        let version = currentVersion
         extensionRegistrationTask?.cancel()
-        extensionRegistrationTask = Task { @MainActor [weak self] in
-            await Task.detached(priority: .utility) {
-                _ = try? manager.ensureRegisteredIfNeeded(
-                    currentVersion: version,
-                    appBundleURL: bundleURL
-                )
+        let task = Task { @MainActor [weak self] in
+            let registrationSucceeded = await Task.detached(priority: .utility) { () -> Bool in
+                do {
+                    _ = try manager.ensureRegisteredIfNeeded(
+                        currentVersion: version,
+                        appBundleURL: bundleURL
+                    )
+                    return true
+                } catch {
+                    return false
+                }
             }.value
             guard let self, !Task.isCancelled, !self.isTerminating else {
                 return
             }
             self.extensionRegistrationTask = nil
+            if registrationSucceeded {
+                self.settings.clearAutomaticExtensionRegistrationFailure()
+            } else {
+                self.settings.reportAutomaticExtensionRegistrationFailure()
+            }
             self.settings.refreshExtensionStatus()
         }
+        extensionRegistrationTask = task
+        return task
     }
 
     // MARK: - Popover
