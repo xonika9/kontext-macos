@@ -11,6 +11,9 @@ struct SettingsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
+                    if let message = model.ipcTokenErrorMessage {
+                        ipcTokenWarningBanner(message: message)
+                    }
                     actionsSection
                     loginItemRow
                     extensionPanel
@@ -51,6 +54,37 @@ struct SettingsView: View {
                 .accessibilityLabel(Text(text("settings.extension.refresh", "Refresh Status")))
             }
         )
+    }
+
+    // MARK: - Startup Warnings
+
+    private func ipcTokenWarningBanner(message: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(text(
+                    "settings.startup.ipcTokenErrorTitle",
+                    "Some Finder actions are unavailable"
+                ))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(AppTheme.danger)
+
+                Text(message)
+                    .font(.system(size: 10))
+                    .foregroundStyle(AppTheme.text)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 4)
+
+            Button(text("settings.startup.retry", "Retry")) {
+                model.retryIPCTokenPreparation()
+            }
+            .buttonStyle(PopoverSecondaryButtonStyle())
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .background(AppTheme.dangerSoft, in: RoundedRectangle(cornerRadius: 10))
+        .padding(.bottom, 12)
     }
 
     // MARK: - Finder Menu Actions

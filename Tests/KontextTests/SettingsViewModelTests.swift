@@ -656,6 +656,36 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertEqual(model.extensionStatus, .disabled)
     }
 
+    func testForcedStatusProbeSupersedesInFlightProbe() async throws {
+        let fixture = try makeFixture()
+        let model = fixture.makeModel(refreshExtensionOnInit: false)
+
+        let staleProbeStarted = expectation(description: "Stale status probe starts")
+        let staleProbeGate = DispatchSemaphore(value: 0)
+        fixture.extensionManager.queryHandler = { callIndex in
+            switch callIndex {
+            case 1:
+                staleProbeStarted.fulfill()
+                staleProbeGate.wait()
+                return .notRegistered
+            case 2:
+                return .enabled
+            default:
+                return .disabled
+            }
+        }
+
+        let staleRefreshTask = model.refreshExtensionStatus()
+        await fulfillment(of: [staleProbeStarted], timeout: 2)
+
+        await model.refreshExtensionStatus(forceNewProbe: true).value
+        XCTAssertEqual(model.extensionStatus, .enabled)
+        staleProbeGate.signal()
+        await staleRefreshTask.value
+        XCTAssertEqual(model.extensionStatus, .enabled)
+        XCTAssertEqual(fixture.extensionManager.queryCallCount, 2)
+    }
+
     func testStaleStatusResponseFinishingAfterReloadDoesNotOverwriteNewerStatus() async throws {
         let fixture = try makeFixture()
         let model = fixture.makeModel(refreshExtensionOnInit: false)
@@ -938,6 +968,220 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertEqual(model.installedVersion, "26.12.17.1")
     }
 
+    // MARK: - Startup preparation failures
+
+    func testIPCTokenPreparationFailureSurfacesSafeMessageSurvivesRefreshAndClearsOnRetry() async throws {
+        let fixture = try makeFixture()
+        let secretPath = "/Users/private-user/Library/Application Support/Kontext/.ipc.token.secret.tmp"
+        let secretToken = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
+        fixture.tokenStore.ensureError = IPCTokenStoreError.writeFailed("\(secretPath) token=\(secretToken)")
+
+        let model = fixture.makeModel()
+        XCTAssertNil(model.ipcTokenErrorMessage)
+
+        XCTAssertFalse(model.prepareIPCToken())
+        let message = try XCTUnwrap(model.ipcTokenErrorMessage)
+        XCTAssertFalse(message.isEmpty)
+        XCTAssertFalse(message.contains(secretPath))
+        XCTAssertFalse(message.contains(secretToken))
+        XCTAssertFalse(message.contains("writeFailed"))
+        XCTAssertNil(model.extensionErrorMessage)
+
+        // Routine refresh (e.g. reopening the Settings popover) must not erase the unresolved failure.
+        model.refresh()
+        await model.waitForExtensionStatusRefresh()
+        XCTAssertEqual(model.ipcTokenErrorMessage, message)
+
+        // Failed retry keeps the error active.
+        model.retryIPCTokenPreparation()
+        XCTAssertEqual(model.ipcTokenErrorMessage, message)
+
+        // Successful retry clears the error cleanly.
+        fixture.tokenStore.ensureError = nil
+        model.retryIPCTokenPreparation()
+        XCTAssertNil(model.ipcTokenErrorMessage)
+    }
+
+    func testAppDelegateStartupTokenFailureWithRealUnwritablePathNeverLeaksPathAndClearsOnRecovery() async throws {
+        let fixture = try makeFixture()
+        let blockingFileURL = fixture.directory.appendingPathComponent("not-a-directory")
+        try Data("blocker".utf8).write(to: blockingFileURL)
+        let unwritableTokenURL = blockingFileURL.appendingPathComponent("ipc.token")
+        let realTokenStore = IPCTokenStore(fileURL: unwritableTokenURL)
+
+        let suiteName = "KontextTests.StartupToken.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        addTeardownBlock {
+            UserDefaults().removePersistentDomain(forName: suiteName)
+        }
+        let extensionManager = FinderExtensionManager(
+            runner: StartupProcessRunnerSpy(),
+            userDefaults: defaults,
+            environment: [:]
+        )
+
+        let delegate = AppDelegate(
+            tokenStore: realTokenStore,
+            configStore: fixture.configStore,
+            extensionManager: extensionManager,
+            loginItem: LoginItemController(service: fixture.loginItemService),
+            updates: UpdateViewModel(),
+            executor: ActionExecutor(),
+            appBundleURL: fixture.directory,
+            templatesDirectoryURL: fixture.templatesURL,
+            currentVersion: "26.12.18.1"
+        )
+
+        delegate.prepareSupportDirectory()
+
+        let message = try XCTUnwrap(delegate.settings.ipcTokenErrorMessage)
+        XCTAssertFalse(message.contains(fixture.directory.path))
+        XCTAssertFalse(message.contains("not-a-directory"))
+        XCTAssertFalse(message.contains("ipc.token"))
+
+        delegate.settings.refresh()
+        await delegate.settings.waitForExtensionStatusRefresh()
+        XCTAssertEqual(delegate.settings.ipcTokenErrorMessage, message)
+
+        // Remove the blocking file so the parent directory can be created on retry.
+        try FileManager.default.removeItem(at: blockingFileURL)
+        delegate.settings.retryIPCTokenPreparation()
+        XCTAssertNil(delegate.settings.ipcTokenErrorMessage)
+        XCTAssertNotNil(realTokenStore.readToken())
+    }
+
+    func testAutomaticExtensionRegistrationFailureSurfacesSafeMessageSurvivesRefreshAndClearsOnRecovery() async throws {
+        let fixture = try makeFixture()
+        let appBundleURL = try makeFakeAppBundle(in: fixture.directory)
+
+        let suiteName = "KontextTests.AutoRegFail.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        addTeardownBlock {
+            UserDefaults().removePersistentDomain(forName: suiteName)
+        }
+
+        let runner = StartupProcessRunnerSpy()
+        // lsregister fails during automatic registration; pluginkit status query succeeds.
+        runner.enqueue(ProcessResult(exitCode: 2, standardOutput: "", standardError: "/secret/lsregister/failure"))
+        runner.enqueue(ProcessResult(exitCode: 0, standardOutput: ""))
+
+        let extensionManager = FinderExtensionManager(
+            runner: runner,
+            userDefaults: defaults,
+            environment: [:]
+        )
+
+        let delegate = AppDelegate(
+            tokenStore: fixture.tokenStore,
+            configStore: fixture.configStore,
+            extensionManager: extensionManager,
+            loginItem: LoginItemController(service: fixture.loginItemService),
+            updates: UpdateViewModel(),
+            executor: ActionExecutor(),
+            appBundleURL: appBundleURL,
+            templatesDirectoryURL: fixture.templatesURL,
+            currentVersion: "26.12.18.1"
+        )
+
+        await delegate.registerExtensionIfNeeded()?.value
+        await delegate.settings.waitForExtensionStatusRefresh()
+
+        let regMessage = try XCTUnwrap(delegate.settings.extensionErrorMessage)
+        XCTAssertFalse(regMessage.isEmpty)
+        XCTAssertFalse(regMessage.contains(appBundleURL.path))
+        XCTAssertFalse(regMessage.contains("lsregister"))
+        XCTAssertFalse(regMessage.contains("pluginkit"))
+        XCTAssertFalse(regMessage.contains("/secret/"))
+        XCTAssertNil(delegate.settings.ipcTokenErrorMessage)
+
+        // Distinct from IPC token failure message.
+        fixture.tokenStore.ensureError = IPCTokenStoreError.atomicReplaceFailed(EACCES)
+        delegate.prepareSupportDirectory()
+        let tokenMessage = try XCTUnwrap(delegate.settings.ipcTokenErrorMessage)
+        XCTAssertNotEqual(regMessage, tokenMessage)
+
+        // Routine refresh must not erase either unresolved startup failure.
+        delegate.settings.refresh()
+        await delegate.settings.waitForExtensionStatusRefresh()
+        XCTAssertEqual(delegate.settings.extensionErrorMessage, regMessage)
+        XCTAssertEqual(delegate.settings.ipcTokenErrorMessage, tokenMessage)
+
+        // Successful Reload clears the automatic registration failure while keeping unrelated token failure intact.
+        delegate.settings.reloadExtension()
+        await delegate.settings.waitForExtensionStatusRefresh()
+        XCTAssertNil(delegate.settings.extensionErrorMessage)
+        XCTAssertEqual(delegate.settings.ipcTokenErrorMessage, tokenMessage)
+    }
+
+    func testNormalStartupAndSmokeSkipProduceNoFalseRegistrationError() async throws {
+        let fixture = try makeFixture()
+        let appBundleURL = try makeFakeAppBundle(in: fixture.directory)
+
+        // 1. Normal startup (first registration succeeds) -> no error.
+        let normalSuite = "KontextTests.AutoRegNormal.\(UUID().uuidString)"
+        let normalDefaults = try XCTUnwrap(UserDefaults(suiteName: normalSuite))
+        addTeardownBlock {
+            UserDefaults().removePersistentDomain(forName: normalSuite)
+        }
+        let normalRunner = StartupProcessRunnerSpy()
+        let normalManager = FinderExtensionManager(
+            runner: normalRunner,
+            userDefaults: normalDefaults,
+            environment: [:]
+        )
+        let normalDelegate = AppDelegate(
+            tokenStore: fixture.tokenStore,
+            configStore: fixture.configStore,
+            extensionManager: normalManager,
+            loginItem: LoginItemController(service: fixture.loginItemService),
+            updates: UpdateViewModel(),
+            executor: ActionExecutor(),
+            appBundleURL: appBundleURL,
+            templatesDirectoryURL: fixture.templatesURL,
+            currentVersion: "26.12.18.1"
+        )
+
+        normalDelegate.prepareSupportDirectory()
+        await normalDelegate.registerExtensionIfNeeded()?.value
+        await normalDelegate.settings.waitForExtensionStatusRefresh()
+        XCTAssertNil(normalDelegate.settings.ipcTokenErrorMessage)
+        XCTAssertNil(normalDelegate.settings.extensionErrorMessage)
+
+        // 2. Subsequent startup with matching registered version (deliberate skip) -> no error.
+        await normalDelegate.registerExtensionIfNeeded()?.value
+        await normalDelegate.settings.waitForExtensionStatusRefresh()
+        XCTAssertNil(normalDelegate.settings.extensionErrorMessage)
+
+        // 3. KONTEXT_SMOKE_SKIP_REGISTRATION=1 (deliberate skip) -> no error even if runner would fail.
+        let skipSuite = "KontextTests.AutoRegSkip.\(UUID().uuidString)"
+        let skipDefaults = try XCTUnwrap(UserDefaults(suiteName: skipSuite))
+        addTeardownBlock {
+            UserDefaults().removePersistentDomain(forName: skipSuite)
+        }
+        let failingIfCalledRunner = StartupProcessRunnerSpy()
+        failingIfCalledRunner.enqueue(ProcessResult(exitCode: 1, standardOutput: ""))
+        let skipManager = FinderExtensionManager(
+            runner: failingIfCalledRunner,
+            userDefaults: skipDefaults,
+            environment: [FinderExtensionManager.smokeSkipRegistrationEnvironmentKey: "1"]
+        )
+        let skipDelegate = AppDelegate(
+            tokenStore: fixture.tokenStore,
+            configStore: fixture.configStore,
+            extensionManager: skipManager,
+            loginItem: LoginItemController(service: fixture.loginItemService),
+            updates: UpdateViewModel(),
+            executor: ActionExecutor(),
+            appBundleURL: appBundleURL,
+            templatesDirectoryURL: fixture.templatesURL,
+            currentVersion: "26.12.18.1"
+        )
+
+        await skipDelegate.registerExtensionIfNeeded()?.value
+        await skipDelegate.settings.waitForExtensionStatusRefresh()
+        XCTAssertNil(skipDelegate.settings.extensionErrorMessage)
+    }
+
     // MARK: - Helpers
 
     private func makeFixture() throws -> Fixture {
@@ -954,6 +1198,16 @@ final class SettingsViewModelTests: XCTestCase {
             .appendingPathComponent("\(language).lproj", isDirectory: true)
         return try XCTUnwrap(Bundle(url: lprojURL), "Unable to load \(language).lproj bundle at \(lprojURL.path)")
     }
+
+    private func makeFakeAppBundle(in directory: URL) throws -> URL {
+        let appBundleURL = directory.appendingPathComponent("Kontext.app", isDirectory: true)
+        let appexURL = appBundleURL.appendingPathComponent(
+            FinderExtensionManager.appExtensionRelativePath,
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: appexURL, withIntermediateDirectories: true)
+        return appBundleURL
+    }
 }
 
 @MainActor
@@ -962,6 +1216,7 @@ private struct Fixture {
     let configURL: URL
     let templatesURL: URL
     let configStore: KontextConfigStore
+    let tokenStore = IPCTokenStoreSpy()
     let notifications = NotificationPosterSpy()
     let extensionManager = FinderExtensionManagerSpy()
     let loginItemService = LoginItemServiceSpy()
@@ -983,6 +1238,7 @@ private struct Fixture {
     ) -> SettingsViewModel {
         SettingsViewModel(
             configStore: configStore ?? self.configStore,
+            tokenStore: tokenStore,
             vsCodeLocator: vsCodeLocator,
             extensionManager: extensionManager,
             loginItem: LoginItemController(service: loginItemService),
@@ -994,6 +1250,47 @@ private struct Fixture {
             bundle: bundle,
             refreshExtensionOnInit: refreshExtensionOnInit
         )
+    }
+}
+
+private final class IPCTokenStoreSpy: IPCTokenManaging {
+    var ensureError: Error?
+    var token: String? = String(repeating: "a", count: IPCTokenStore.tokenHexLength)
+    private(set) var ensureCallCount = 0
+
+    @discardableResult
+    func ensureToken() throws -> String {
+        ensureCallCount += 1
+        if let ensureError {
+            throw ensureError
+        }
+        let resolved = token ?? IPCTokenStore.generateToken()
+        token = resolved
+        return resolved
+    }
+
+    func readToken() -> String? {
+        token
+    }
+}
+
+private final class StartupProcessRunnerSpy: ProcessRunning, @unchecked Sendable {
+    private let lock = NSLock()
+    private var queuedResults: [ProcessResult] = []
+
+    func enqueue(_ result: ProcessResult) {
+        lock.lock()
+        queuedResults.append(result)
+        lock.unlock()
+    }
+
+    func run(executablePath: String, arguments: [String]) throws -> ProcessResult {
+        _ = executablePath
+        _ = arguments
+        lock.lock()
+        let result = queuedResults.isEmpty ? ProcessResult(exitCode: 0) : queuedResults.removeFirst()
+        lock.unlock()
+        return result
     }
 }
 

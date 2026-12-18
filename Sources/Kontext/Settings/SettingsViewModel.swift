@@ -3,6 +3,14 @@ import Foundation
 import KontextCore
 import Observation
 
+protocol IPCTokenManaging {
+    @discardableResult
+    func ensureToken() throws -> String
+    func readToken() -> String?
+}
+
+extension IPCTokenStore: IPCTokenManaging {}
+
 protocol FinderExtensionManaging: AnyObject, Sendable {
     func currentStatus() -> FinderExtensionManager.Status
     func registerAndEnable(appBundleURL: URL) throws
@@ -49,11 +57,13 @@ final class SettingsViewModel {
     private(set) var configErrorMessage: String?
     private(set) var actionErrorMessage: String?
     private(set) var templatesErrorMessage: String?
+    private(set) var ipcTokenErrorMessage: String?
 
     let updates: UpdateViewModel
     let templatesDirectoryURL: URL
 
     @ObservationIgnored private let configStore: KontextConfigStore
+    @ObservationIgnored private let tokenStore: any IPCTokenManaging
     @ObservationIgnored private let vsCodeLocator: any VSCodeLocating
     @ObservationIgnored private let extensionManager: any FinderExtensionManaging
     @ObservationIgnored private let loginItem: LoginItemController
@@ -65,9 +75,11 @@ final class SettingsViewModel {
     @ObservationIgnored private var extensionStatusRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var extensionReloadTask: Task<Void, Never>?
     @ObservationIgnored private var extensionStatusGeneration: UInt64 = 0
+    @ObservationIgnored private var hasAutomaticExtensionRegistrationFailure = false
 
     init(
         configStore: KontextConfigStore = KontextConfigStore(),
+        tokenStore: any IPCTokenManaging = IPCTokenStore(),
         vsCodeLocator: any VSCodeLocating = VSCodeLocator(),
         extensionManager: any FinderExtensionManaging = FinderExtensionManager(),
         loginItem: LoginItemController = LoginItemController(),
@@ -81,6 +93,7 @@ final class SettingsViewModel {
         refreshExtensionOnInit: Bool = true
     ) {
         self.configStore = configStore
+        self.tokenStore = tokenStore
         self.vsCodeLocator = vsCodeLocator
         self.extensionManager = extensionManager
         self.loginItem = loginItem
@@ -347,12 +360,14 @@ final class SettingsViewModel {
     }
 
     @discardableResult
-    func refreshExtensionStatus() -> Task<Void, Never> {
+    func refreshExtensionStatus(forceNewProbe: Bool = false) -> Task<Void, Never> {
         if let reloadTask = extensionReloadTask {
             return reloadTask
         }
         if let refreshTask = extensionStatusRefreshTask {
-            return refreshTask
+            guard forceNewProbe else { return refreshTask }
+            refreshTask.cancel()
+            extensionStatusRefreshTask = nil
         }
         extensionStatusGeneration &+= 1
         let generation = extensionStatusGeneration
@@ -387,12 +402,50 @@ final class SettingsViewModel {
         }
     }
 
+    // MARK: - Startup preparation
+
+    @discardableResult
+    func prepareIPCToken() -> Bool {
+        do {
+            _ = try tokenStore.ensureToken()
+            ipcTokenErrorMessage = nil
+            return true
+        } catch {
+            ipcTokenErrorMessage = localized(
+                "settings.startup.ipcTokenError",
+                fallback: "Couldn't prepare the connection between Finder and Kontext. Copy Path still works, but Open in VS Code and New File are unavailable. Retry or restart Kontext."
+            )
+            return false
+        }
+    }
+
+    func retryIPCTokenPreparation() {
+        _ = prepareIPCToken()
+    }
+
+    func reportAutomaticExtensionRegistrationFailure() {
+        hasAutomaticExtensionRegistrationFailure = true
+        extensionErrorMessage = localized(
+            "settings.extension.autoRegistrationFailed",
+            fallback: "Couldn't automatically register the Finder extension at launch. Click Reload or enable Kontext in System Settings."
+        )
+    }
+
+    func clearAutomaticExtensionRegistrationFailure() {
+        guard hasAutomaticExtensionRegistrationFailure else {
+            return
+        }
+        hasAutomaticExtensionRegistrationFailure = false
+        extensionErrorMessage = nil
+    }
+
     // MARK: - Finder extension
 
     func reloadExtension() {
         if extensionReloadTask != nil {
             return
         }
+        hasAutomaticExtensionRegistrationFailure = false
         extensionErrorMessage = nil
         extensionStatusRefreshTask?.cancel()
         extensionStatusRefreshTask = nil

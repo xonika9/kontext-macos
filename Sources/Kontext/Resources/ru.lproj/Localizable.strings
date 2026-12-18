@@ -8,6 +8,10 @@
 
 "popover.subtitle" = "Меню в Finder";
 
+"settings.startup.ipcTokenErrorTitle" = "Часть действий в Finder недоступна";
+"settings.startup.ipcTokenError" = "Не удалось подготовить связь между Finder и Kontext. «Скопировать путь» работает, но «Открыть в VS Code» и «Создать файл» недоступны. Повторите попытку или перезапустите Kontext.";
+"settings.startup.retry" = "Повторить";
+
 "settings.actions.section" = "Действия в меню Finder";
 "settings.actions.footer" = "Включайте нужные действия и меняйте их порядок. Изменения сразу применяются в Finder.";
 "settings.actions.moveUp" = "Переместить выше";
@@ -40,6 +44,7 @@
 "settings.extension.openSystemSettings" = "Открыть системные настройки";
 "settings.extension.refresh" = "Обновить статус";
 "settings.extension.footer" = "Если пункты Kontext не видны в Finder, включите расширение в разделе «Объекты входа и расширения» системных настроек.";
+"settings.extension.autoRegistrationFailed" = "Не удалось автоматически зарегистрировать расширение Finder при запуске. Нажмите «Переустановить» или включите Kontext в системных настройках.";
 
 "settings.general.launchAtLogin" = "Запускать при входе";
 "settings.general.loginItem.disabled" = "Автозапуск выключен";
