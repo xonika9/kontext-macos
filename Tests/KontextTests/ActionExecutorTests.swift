@@ -316,6 +316,84 @@ final class ActionExecutorTests: XCTestCase {
         XCTAssertTrue(revealer.revealedBatches.isEmpty)
     }
 
+    func testCreateFileRequiresExactIDMatchForCustomPrefixedTemplateID() throws {
+        let root = try makeTempDirectory()
+        let destination = root.appendingPathComponent("Destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let templatesDirectory = root.appendingPathComponent("Templates", isDirectory: true)
+        try FileManager.default.createDirectory(at: templatesDirectory, withIntermediateDirectories: true)
+
+        let literalPrefixContent = Data("literal custom:Note bytes\n".utf8)
+        try literalPrefixContent.write(
+            to: templatesDirectory.appendingPathComponent("custom:Note")
+        )
+
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(
+            revealer: revealer,
+            root: root,
+            templatesDirectory: templatesDirectory
+        )
+
+        do {
+            _ = try executor.createFile(destination: destination, templateID: "custom:Note")
+            XCTFail("Expected templateNotFound for missing custom:Note")
+        } catch {
+            XCTAssertEqual(error as? ActionExecutorError, .templateNotFound("custom:Note"))
+        }
+
+        let contentsAfterFailure = try FileManager.default.contentsOfDirectory(atPath: destination.path)
+        XCTAssertTrue(contentsAfterFailure.isEmpty)
+        XCTAssertTrue(revealer.revealedBatches.isEmpty)
+
+        let created = try executor.createFile(
+            destination: destination,
+            templateID: "custom:custom:Note"
+        )
+        XCTAssertEqual(created.lastPathComponent, "custom:Note")
+        XCTAssertEqual(try Data(contentsOf: created), literalPrefixContent)
+        XCTAssertEqual(revealer.revealedBatches, [[created]])
+    }
+
+    func testCreateFilePreservesBuiltInAndLegacyShortNameLookupAlongsideExactCustomMatching() throws {
+        let root = try makeTempDirectory()
+        let destination = root.appendingPathComponent("Destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let templatesDirectory = root.appendingPathComponent("Templates", isDirectory: true)
+        try FileManager.default.createDirectory(at: templatesDirectory, withIntermediateDirectories: true)
+
+        let legacyContent = Data("legacy short name content\n".utf8)
+        try legacyContent.write(to: templatesDirectory.appendingPathComponent("Brief.md"))
+
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(
+            revealer: revealer,
+            root: root,
+            templatesDirectory: templatesDirectory
+        )
+
+        let builtInTxt = try executor.createFile(destination: destination, templateID: ".txt")
+        XCTAssertEqual(builtInTxt.lastPathComponent, "Untitled.txt")
+        XCTAssertEqual(try Data(contentsOf: builtInTxt), Data())
+
+        let builtInMd = try executor.createFile(destination: destination, templateID: "md")
+        XCTAssertEqual(builtInMd.lastPathComponent, "Untitled.md")
+        XCTAssertEqual(try Data(contentsOf: builtInMd), Data())
+
+        let legacyCustom = try executor.createFile(destination: destination, templateID: "Brief.md")
+        XCTAssertEqual(legacyCustom.lastPathComponent, "Brief.md")
+        XCTAssertEqual(try Data(contentsOf: legacyCustom), legacyContent)
+
+        do {
+            _ = try executor.createFile(destination: destination, templateID: "custom:Untitled.txt")
+            XCTFail("Expected templateNotFound for missing custom:Untitled.txt")
+        } catch {
+            XCTAssertEqual(error as? ActionExecutorError, .templateNotFound("custom:Untitled.txt"))
+        }
+
+        XCTAssertEqual(revealer.revealedBatches, [[builtInTxt], [builtInMd], [legacyCustom]])
+    }
+
     // MARK: - execute IPC boundaries
 
     func testExecuteIgnoresCopyPathCommand() async throws {

@@ -255,6 +255,11 @@ final class ActionExecutor: @unchecked Sendable {
         if let match = FileTemplateCatalog.template(withID: templateID, in: templates) {
             return match
         }
+        // Canonical custom template IDs must match by exact ID so a deleted
+        // custom template cannot fall back to a file literally named "custom:…".
+        if templateID.hasPrefix(FileTemplateCatalog.customIDPrefix) {
+            return nil
+        }
         let normalized = templateID.hasPrefix(".") ? String(templateID.dropFirst()) : templateID
         if normalized != templateID,
            let match = FileTemplateCatalog.template(withID: normalized, in: templates) {
