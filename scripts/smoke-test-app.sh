@@ -206,6 +206,37 @@ compare_resources() {
     || fail "${label} Contents/Resources must contain exactly [${expected_list}]; found [${actual_list}]"
 }
 
+verify_localization_bundle() {
+  local lproj_dir=$1 source_strings=$2 label=$3
+  local strings_file="$lproj_dir/Localizable.strings"
+  local -a actual=()
+  local entry
+
+  [[ -d "$lproj_dir" && ! -L "$lproj_dir" ]] \
+    || fail "${label} localization directory is missing or not a directory: $lproj_dir"
+
+  while IFS= read -r -d '' entry; do
+    actual+=("${entry:t}")
+  done < <(find "$lproj_dir" -mindepth 1 -maxdepth 1 -print0)
+  actual=(${(o)actual})
+  if (( ${#actual[@]} != 1 )) || [[ "${actual[1]}" != "Localizable.strings" ]]; then
+    local actual_list=${(j:, :)actual}
+    fail "${label} must contain exactly [Localizable.strings]; found [${actual_list}]"
+  fi
+
+  [[ -f "$strings_file" && ! -L "$strings_file" ]] \
+    || fail "${label}/Localizable.strings must be a regular file, not a symlink"
+  [[ -s "$strings_file" ]] \
+    || fail "${label}/Localizable.strings is missing or empty"
+  plutil -lint "$strings_file" >/dev/null 2>&1 \
+    || fail "${label}/Localizable.strings failed syntax check"
+
+  [[ -f "$source_strings" && ! -L "$source_strings" ]] \
+    || fail "Source ${label}/Localizable.strings is missing: $source_strings"
+  cmp -s "$strings_file" "$source_strings" \
+    || fail "${label}/Localizable.strings does not match source table"
+}
+
 encode_url_component() {
   python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"
 }
@@ -346,10 +377,14 @@ require_plist_string "$appex_info_plist" "CFBundleVersion" "$canonical_version" 
 compare_resources "$resources_dir" "Host" Kontext.icns ru.lproj en.lproj
 compare_resources "$appex_resources_dir" "FinderSync" ru.lproj en.lproj
 for language in ru en; do
-  [[ -s "$resources_dir/$language.lproj/Localizable.strings" ]] \
-    || fail "Host $language.lproj/Localizable.strings is missing or empty"
-  [[ -s "$appex_resources_dir/$language.lproj/Localizable.strings" ]] \
-    || fail "FinderSync $language.lproj/Localizable.strings is missing or empty"
+  verify_localization_bundle \
+    "$resources_dir/$language.lproj" \
+    "$release_repo_root/Sources/Kontext/Resources/$language.lproj/Localizable.strings" \
+    "Host $language.lproj"
+  verify_localization_bundle \
+    "$appex_resources_dir/$language.lproj" \
+    "$release_repo_root/Sources/KontextFinderSync/Resources/$language.lproj/Localizable.strings" \
+    "FinderSync $language.lproj"
 done
 [[ -s "$icon" ]] || fail "Application icon is missing or empty: $icon"
 

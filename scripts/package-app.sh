@@ -102,16 +102,20 @@ strip -x "$staging_appex/Contents/MacOS/KontextFinderSync"
 install -m 644 "$info_plist_path" "$staging_app/Contents/Info.plist"
 install -m 644 "$repo_root/Sources/Kontext/Resources/Kontext.icns" \
   "$staging_app/Contents/Resources/Kontext.icns"
-ditto "$repo_root/Sources/Kontext/Resources/ru.lproj" \
-  "$staging_app/Contents/Resources/ru.lproj"
-ditto "$repo_root/Sources/Kontext/Resources/en.lproj" \
-  "$staging_app/Contents/Resources/en.lproj"
+for language in ru en; do
+  install -d "$staging_app/Contents/Resources/$language.lproj"
+  install -m 644 \
+    "$repo_root/Sources/Kontext/Resources/$language.lproj/Localizable.strings" \
+    "$staging_app/Contents/Resources/$language.lproj/Localizable.strings"
+done
 
 install -m 644 "$extension_info_plist_path" "$staging_appex/Contents/Info.plist"
-ditto "$repo_root/Sources/KontextFinderSync/Resources/ru.lproj" \
-  "$staging_appex/Contents/Resources/ru.lproj"
-ditto "$repo_root/Sources/KontextFinderSync/Resources/en.lproj" \
-  "$staging_appex/Contents/Resources/en.lproj"
+for language in ru en; do
+  install -d "$staging_appex/Contents/Resources/$language.lproj"
+  install -m 644 \
+    "$repo_root/Sources/KontextFinderSync/Resources/$language.lproj/Localizable.strings" \
+    "$staging_appex/Contents/Resources/$language.lproj/Localizable.strings"
+done
 
 # Sign inner-to-outer and never pass --deep: a deep sign of the outer bundle
 # would re-sign the extension and overwrite its sandbox entitlements.

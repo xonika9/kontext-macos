@@ -35,6 +35,13 @@ ENTITLEMENTS = {
 HOST_VERSION = "26.11.22.1"
 EXTENSION_VERSION = "26.11.22.1"
 
+LOCALIZATION_TABLES = {
+    ("host", "ru"): '"host.title" = "Контекст";\n',
+    ("host", "en"): '"host.title" = "Kontext";\n',
+    ("extension", "ru"): '"extension.copy" = "Скопировать путь";\n',
+    ("extension", "en"): '"extension.copy" = "Copy Path";\n',
+}
+
 
 class ReleaseScriptTests(unittest.TestCase):
     dmg_name = "Kontext-26.11.22.1.dmg"
@@ -119,6 +126,17 @@ class ReleaseScriptTests(unittest.TestCase):
         (extension_resources / "KontextFinderSync.entitlements").write_bytes(
             plistlib.dumps(ENTITLEMENTS)
         )
+        for language in ("ru", "en"):
+            host_lproj = resources / f"{language}.lproj"
+            host_lproj.mkdir()
+            (host_lproj / "Localizable.strings").write_text(
+                LOCALIZATION_TABLES[("host", language)]
+            )
+            ext_lproj = extension_resources / f"{language}.lproj"
+            ext_lproj.mkdir()
+            (ext_lproj / "Localizable.strings").write_text(
+                LOCALIZATION_TABLES[("extension", language)]
+            )
         self.info_plist = resources / "Kontext-Info.plist"
         self.extension_info_plist = extension_resources / "KontextFinderSync-Info.plist"
         self.entitlements_path = extension_resources / "KontextFinderSync.entitlements"
@@ -195,7 +213,9 @@ class ReleaseScriptTests(unittest.TestCase):
         for language in ("ru", "en"):
             language_dir = contents / f"Resources/{language}.lproj"
             language_dir.mkdir()
-            (language_dir / "Localizable.strings").write_text('"key" = "value";\n')
+            (language_dir / "Localizable.strings").write_text(
+                LOCALIZATION_TABLES[("host", language)]
+            )
         (framework / "Versions/Current").symlink_to("B")
         (framework / "Sparkle").symlink_to("Versions/Current/Sparkle")
         (framework / "Resources").symlink_to("Versions/Current/Resources")
@@ -221,7 +241,9 @@ class ReleaseScriptTests(unittest.TestCase):
         for language in ("ru", "en"):
             language_dir = appex / f"Contents/Resources/{language}.lproj"
             language_dir.mkdir()
-            (language_dir / "Localizable.strings").write_text('"key" = "value";\n')
+            (language_dir / "Localizable.strings").write_text(
+                LOCALIZATION_TABLES[("extension", language)]
+            )
         self.sign(app)
         return app
 
@@ -774,9 +796,12 @@ print -r -- fixture-disk-image > "$dmg_path"
 
     def test_bundle_rejects_empty_localization_files(self):
         app = self.new_bundle("empty-localization")
-        for relative in (
-            "Contents/Resources/ru.lproj/Localizable.strings",
-            "Contents/PlugIns/KontextFinderSync.appex/Contents/Resources/en.lproj/Localizable.strings",
+        for relative, original in (
+            ("Contents/Resources/ru.lproj/Localizable.strings", LOCALIZATION_TABLES[("host", "ru")]),
+            (
+                "Contents/PlugIns/KontextFinderSync.appex/Contents/Resources/en.lproj/Localizable.strings",
+                LOCALIZATION_TABLES[("extension", "en")],
+            ),
         ):
             with self.subTest(path=relative):
                 path = app / relative
@@ -785,8 +810,201 @@ print -r -- fixture-disk-image > "$dmg_path"
                 result = self.run_static_smoke(app)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("Localizable.strings", result.stderr)
-                path.write_text('"key" = "value";\n')
+                path.write_text(original)
                 self.sign(app)
+
+    def test_package_app_copies_only_localizable_strings_from_lproj(self):
+        (self.root / "Sources/Kontext/Resources/Kontext.icns").write_bytes(b"fixture icon\n")
+        (self.root / "Sources/Kontext/Resources/ru.lproj/.DS_Store").write_bytes(b"stray")
+        (self.root / "Sources/Kontext/Resources/en.lproj/Localizable.strings~").write_text("backup\n")
+        (self.root / "Sources/KontextFinderSync/Resources/ru.lproj/notes.txt").write_text("stray\n")
+        nested = self.root / "Sources/KontextFinderSync/Resources/en.lproj/extra"
+        nested.mkdir()
+        (nested / "stray.txt").write_text("stray\n")
+
+        fake_bin_path = self.root / "fake-build-bin"
+        fake_bin_path.mkdir()
+        shutil.copyfile(self.stub_binaries["arm64"], fake_bin_path / "Kontext")
+        (fake_bin_path / "Kontext").chmod(0o755)
+        shutil.copyfile(self.stub_binaries["appex"], fake_bin_path / "KontextFinderSync")
+        (fake_bin_path / "KontextFinderSync").chmod(0o755)
+
+        framework = fake_bin_path / "Sparkle.framework"
+        (framework / "Versions/B/Resources").mkdir(parents=True)
+        shutil.copyfile(self.stub_binaries["arm64"], framework / "Versions/B/Sparkle")
+        (framework / "Versions/B/Sparkle").chmod(0o755)
+        shutil.copyfile(self.stub_binaries["arm64"], framework / "Versions/B/Autoupdate")
+        (framework / "Versions/B/Autoupdate").chmod(0o755)
+        (framework / "Versions/B/Resources/Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": "fixture.Sparkle",
+            "CFBundleExecutable": "Sparkle",
+            "CFBundlePackageType": "FMWK",
+            "CFBundleShortVersionString": "1.0",
+            "CFBundleVersion": "1",
+        }))
+        (framework / "Versions/Current").symlink_to("B")
+        (framework / "Sparkle").symlink_to("Versions/Current/Sparkle")
+        (framework / "Resources").symlink_to("Versions/Current/Resources")
+        (framework / "Autoupdate").symlink_to("Versions/Current/Autoupdate")
+
+        fake_bin = self.root / "fake-swift-bin"
+        fake_bin.mkdir()
+        self.write_executable(
+            fake_bin / "swift",
+            "#!/bin/sh\n"
+            'for arg in "$@"; do\n'
+            '  if [ "$arg" = "--show-bin-path" ]; then\n'
+            f'    printf "%s\\n" "{fake_bin_path}"\n'
+            "    exit 0\n"
+            "  fi\n"
+            "done\n"
+            "exit 0\n",
+        )
+
+        env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"])
+        result = self.run_script("package-app.sh", env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        packaged_app = self.root / "dist/Kontext.app"
+        for lproj, expected in (
+            (packaged_app / "Contents/Resources/ru.lproj", LOCALIZATION_TABLES[("host", "ru")]),
+            (packaged_app / "Contents/Resources/en.lproj", LOCALIZATION_TABLES[("host", "en")]),
+            (
+                packaged_app / "Contents/PlugIns/KontextFinderSync.appex/Contents/Resources/ru.lproj",
+                LOCALIZATION_TABLES[("extension", "ru")],
+            ),
+            (
+                packaged_app / "Contents/PlugIns/KontextFinderSync.appex/Contents/Resources/en.lproj",
+                LOCALIZATION_TABLES[("extension", "en")],
+            ),
+        ):
+            with self.subTest(lproj=str(lproj.relative_to(packaged_app))):
+                self.assertEqual([entry.name for entry in lproj.iterdir()], ["Localizable.strings"])
+                strings = lproj / "Localizable.strings"
+                self.assertFalse(strings.is_symlink())
+                self.assertEqual(strings.read_text(), expected)
+
+    def test_bundle_rejects_extra_files_inside_lproj(self):
+        cases = (
+            ("host-dotfile", "Contents/Resources/ru.lproj/.DS_Store", False, "Host ru.lproj"),
+            ("host-extra-file", "Contents/Resources/en.lproj/Extra.strings", False, "Host en.lproj"),
+            (
+                "extension-extra-file",
+                "Contents/PlugIns/KontextFinderSync.appex/Contents/Resources/ru.lproj/notes.txt",
+                False,
+                "FinderSync ru.lproj",
+            ),
+            (
+                "extension-extra-dir",
+                "Contents/PlugIns/KontextFinderSync.appex/Contents/Resources/en.lproj/subdir",
+                True,
+                "FinderSync en.lproj",
+            ),
+        )
+        for name, relative, is_dir, label in cases:
+            with self.subTest(case=name):
+                app = self.new_bundle(f"lproj-extra-{name}")
+                extra = app / relative
+                if is_dir:
+                    extra.mkdir()
+                else:
+                    extra.write_text("stray\n")
+                self.sign(app)
+                result = self.run_static_smoke(app)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(label, result.stderr)
+                self.assertIn("must contain exactly [Localizable.strings]", result.stderr)
+
+    def test_bundle_rejects_symlinked_localization_files(self):
+        cases = (
+            (
+                "host-strings-symlink",
+                "Contents/Resources/en.lproj/Localizable.strings",
+                "../ru.lproj/Localizable.strings",
+                "regular file, not a symlink",
+            ),
+            (
+                "extension-strings-symlink",
+                "Contents/PlugIns/KontextFinderSync.appex/Contents/Resources/ru.lproj/Localizable.strings",
+                "../en.lproj/Localizable.strings",
+                "regular file, not a symlink",
+            ),
+            (
+                "host-lproj-symlink",
+                "Contents/Resources/en.lproj",
+                "ru.lproj",
+                "not a directory",
+            ),
+        )
+        for name, relative, target, message in cases:
+            with self.subTest(case=name):
+                app = self.new_bundle(f"lproj-symlink-{name}")
+                path = app / relative
+                if path.is_dir():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink()
+                path.symlink_to(target)
+                self.sign(app)
+                result = self.run_static_smoke(app)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+
+    def test_bundle_rejects_syntax_broken_localization_files(self):
+        cases = (
+            ("host-ru", "Contents/Resources/ru.lproj/Localizable.strings", "Host ru.lproj"),
+            (
+                "extension-en",
+                "Contents/PlugIns/KontextFinderSync.appex/Contents/Resources/en.lproj/Localizable.strings",
+                "FinderSync en.lproj",
+            ),
+        )
+        for name, relative, label in cases:
+            with self.subTest(case=name):
+                app = self.new_bundle(f"lproj-syntax-{name}")
+                (app / relative).write_text('"broken" = "unterminated\n')
+                self.sign(app)
+                result = self.run_static_smoke(app)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(label, result.stderr)
+                self.assertIn("failed syntax check", result.stderr)
+
+    def test_bundle_rejects_swapped_localization_tables(self):
+        cases = (
+            (
+                "host-ru-en-swapped",
+                "Contents/Resources/ru.lproj/Localizable.strings",
+                LOCALIZATION_TABLES[("host", "en")],
+                "Host ru.lproj",
+            ),
+            (
+                "extension-ru-en-swapped",
+                "Contents/PlugIns/KontextFinderSync.appex/Contents/Resources/en.lproj/Localizable.strings",
+                LOCALIZATION_TABLES[("extension", "ru")],
+                "FinderSync en.lproj",
+            ),
+            (
+                "host-given-extension-table",
+                "Contents/Resources/en.lproj/Localizable.strings",
+                LOCALIZATION_TABLES[("extension", "en")],
+                "Host en.lproj",
+            ),
+            (
+                "extension-given-host-table",
+                "Contents/PlugIns/KontextFinderSync.appex/Contents/Resources/ru.lproj/Localizable.strings",
+                LOCALIZATION_TABLES[("host", "ru")],
+                "FinderSync ru.lproj",
+            ),
+        )
+        for name, relative, content, label in cases:
+            with self.subTest(case=name):
+                app = self.new_bundle(f"lproj-swapped-{name}")
+                (app / relative).write_text(content)
+                self.sign(app)
+                result = self.run_static_smoke(app)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(label, result.stderr)
+                self.assertIn("does not match source table", result.stderr)
 
     def test_bundle_rejects_private_files_and_sparkle_headers(self):
         private_paths = (
@@ -1487,6 +1705,17 @@ class SmokeTestScriptTests(unittest.TestCase):
         (extension_resources / "KontextFinderSync-Info.plist").write_bytes(
             plistlib.dumps(self.extension_values)
         )
+        for language in ("ru", "en"):
+            host_lproj = resources / f"{language}.lproj"
+            host_lproj.mkdir()
+            (host_lproj / "Localizable.strings").write_text(
+                LOCALIZATION_TABLES[("host", language)]
+            )
+            ext_lproj = extension_resources / f"{language}.lproj"
+            ext_lproj.mkdir()
+            (ext_lproj / "Localizable.strings").write_text(
+                LOCALIZATION_TABLES[("extension", language)]
+            )
         self.entitlements_file = self.root / "entitlements.plist"
         self.entitlements_file.write_bytes(plistlib.dumps(ENTITLEMENTS))
 
@@ -1519,7 +1748,9 @@ exit 0
         for language in ("ru", "en"):
             language_dir = contents / f"Resources/{language}.lproj"
             language_dir.mkdir()
-            (language_dir / "Localizable.strings").write_text('"key" = "value";\n')
+            (language_dir / "Localizable.strings").write_text(
+                LOCALIZATION_TABLES[("host", language)]
+            )
         (contents / "Info.plist").write_bytes(plistlib.dumps(self.host_values))
         self.write_executable(contents / "MacOS/Kontext", FAKE_APP_SCRIPT)
 
@@ -1532,7 +1763,9 @@ exit 0
         for language in ("ru", "en"):
             language_dir = appex / f"Contents/Resources/{language}.lproj"
             language_dir.mkdir()
-            (language_dir / "Localizable.strings").write_text('"key" = "value";\n')
+            (language_dir / "Localizable.strings").write_text(
+                LOCALIZATION_TABLES[("extension", language)]
+            )
         self.write_executable(
             appex / "Contents/MacOS/KontextFinderSync", "#!/bin/sh\nexit 0\n"
         )
