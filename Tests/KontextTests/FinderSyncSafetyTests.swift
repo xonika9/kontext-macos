@@ -41,6 +41,10 @@ final class FinderSyncSafetyTests: XCTestCase {
             .joined(separator: "\n")
 
         XCTAssertTrue(
+            codeLines.contains("EnclosingHost.hostAppURL("),
+            "FinderSync must validate the enclosing host bundle structure and identifier via EnclosingHost before IPC dispatch"
+        )
+        XCTAssertTrue(
             codeLines.contains("withApplicationAt: hostAppURL"),
             "IPC URLs carrying ipc.token must target the enclosing host app bundle explicitly"
         )
