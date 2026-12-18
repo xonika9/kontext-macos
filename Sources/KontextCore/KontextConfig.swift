@@ -7,6 +7,10 @@ public struct KontextConfig: Codable, Equatable, Sendable {
     public var schemaVersion: Int
     public var actions: [ActionEntry]
 
+    public var hasUnsupportedNewerSchemaVersion: Bool {
+        schemaVersion > Self.currentSchemaVersion
+    }
+
     public static let `default` = KontextConfig(
         schemaVersion: currentSchemaVersion,
         actions: KontextAction.defaultDescriptors.map { descriptor in
@@ -86,6 +90,7 @@ private struct RawActionEntry: Decodable {
 
 public enum KontextConfigStoreError: Error, Equatable, Sendable {
     case atomicReplaceFailed(Int32)
+    case unsupportedNewerSchemaVersion(found: Int, supported: Int)
 }
 
 public final class KontextConfigStore: @unchecked Sendable {
@@ -95,8 +100,13 @@ public final class KontextConfigStore: @unchecked Sendable {
         let inode: UInt64
     }
 
+    private struct SchemaVersionProbe: Decodable {
+        let schemaVersion: Int?
+    }
+
     private let fileURL: URL
     private let fileManager: FileManager
+    private let replaceFile: @Sendable (String, String) -> Int32
     private let lock = NSLock()
     private var cachedConfig: KontextConfig?
     private var cachedStamp: FileStamp?
@@ -104,6 +114,19 @@ public final class KontextConfigStore: @unchecked Sendable {
     public init(fileURL: URL = KontextConstants.configFileURL(), fileManager: FileManager = .default) {
         self.fileURL = fileURL
         self.fileManager = fileManager
+        self.replaceFile = { sourcePath, destinationPath in
+            rename(sourcePath, destinationPath) == 0 ? 0 : errno
+        }
+    }
+
+    init(
+        fileURL: URL = KontextConstants.configFileURL(),
+        fileManager: FileManager = .default,
+        replaceFile: @escaping @Sendable (String, String) -> Int32
+    ) {
+        self.fileURL = fileURL
+        self.fileManager = fileManager
+        self.replaceFile = replaceFile
     }
 
     /// Unconditionally reads and decodes the config file. Throws on missing or malformed files.
@@ -147,6 +170,19 @@ public final class KontextConfigStore: @unchecked Sendable {
     /// Writes the config atomically via a temp file in the same directory and a POSIX rename.
     public func save(_ config: KontextConfig) throws {
         try lock.withLock {
+            if let foundVersion = onDiskUnsupportedSchemaVersion() {
+                throw KontextConfigStoreError.unsupportedNewerSchemaVersion(
+                    found: foundVersion,
+                    supported: KontextConfig.currentSchemaVersion
+                )
+            }
+            if config.hasUnsupportedNewerSchemaVersion {
+                throw KontextConfigStoreError.unsupportedNewerSchemaVersion(
+                    found: config.schemaVersion,
+                    supported: KontextConfig.currentSchemaVersion
+                )
+            }
+
             let directory = fileURL.deletingLastPathComponent()
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
 
@@ -160,8 +196,9 @@ public final class KontextConfigStore: @unchecked Sendable {
             )
             do {
                 try data.write(to: tempURL, options: [])
-                if rename(tempURL.path, fileURL.path) != 0 {
-                    throw KontextConfigStoreError.atomicReplaceFailed(errno)
+                let replaceError = replaceFile(tempURL.path, fileURL.path)
+                if replaceError != 0 {
+                    throw KontextConfigStoreError.atomicReplaceFailed(replaceError)
                 }
             } catch {
                 try? fileManager.removeItem(at: tempURL)
@@ -171,6 +208,16 @@ public final class KontextConfigStore: @unchecked Sendable {
             cachedConfig = config
             cachedStamp = fileStamp()
         }
+    }
+
+    private func onDiskUnsupportedSchemaVersion() -> Int? {
+        guard let data = try? Data(contentsOf: fileURL),
+              let probe = try? JSONDecoder().decode(SchemaVersionProbe.self, from: data),
+              let schemaVersion = probe.schemaVersion,
+              schemaVersion > KontextConfig.currentSchemaVersion else {
+            return nil
+        }
+        return schemaVersion
     }
 
     private func fileStamp() -> FileStamp? {

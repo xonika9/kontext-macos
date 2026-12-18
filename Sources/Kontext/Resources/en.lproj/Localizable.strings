@@ -13,6 +13,7 @@
 "settings.actions.moveUp" = "Move Up";
 "settings.actions.moveDown" = "Move Down";
 "settings.actions.saveError" = "Couldn't save settings.";
+"settings.actions.unsupportedSchemaError" = "Settings were created by a newer version of Kontext. Saving is disabled in this version to avoid overwriting them.";
 "settings.vscode.detected" = "VS Code detected";
 "settings.vscode.notInstalled" = "VS Code not installed";
 "settings.templates.title" = "Custom Templates";

@@ -174,6 +174,77 @@ final class KontextConfigTests: XCTestCase {
         XCTAssertEqual(store.loadCached(), second)
     }
 
+    func testSaveRefusesToOverwriteNewerSchemaVersionAndPreservesExactBytes() throws {
+        let directory = try makeTempDirectory()
+        let fileURL = directory.appendingPathComponent("config.json")
+        let v2JSON = """
+        {
+          "schemaVersion": 2,
+          "futureFeature": { "enabled": true, "mode": "beta" },
+          "actions": [
+            { "id": "openInVSCode", "isEnabled": true },
+            { "id": "copyPath", "isEnabled": false }
+          ]
+        }
+        """
+        let v2Data = Data(v2JSON.utf8)
+        try v2Data.write(to: fileURL)
+
+        let store = KontextConfigStore(fileURL: fileURL)
+        let loaded = store.loadCached()
+        XCTAssertEqual(loaded.schemaVersion, 2)
+        XCTAssertTrue(loaded.hasUnsupportedNewerSchemaVersion)
+
+        XCTAssertThrowsError(try store.save(.default)) { error in
+            XCTAssertEqual(
+                error as? KontextConfigStoreError,
+                .unsupportedNewerSchemaVersion(found: 2, supported: KontextConfig.currentSchemaVersion)
+            )
+        }
+
+        XCTAssertEqual(try Data(contentsOf: fileURL), v2Data)
+        let entries = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        XCTAssertEqual(entries, ["config.json"])
+
+        let v1Data = try JSONEncoder().encode(KontextConfig.default)
+        try v1Data.write(to: fileURL)
+
+        var updated = KontextConfig.default
+        updated.actions[0].isEnabled = false
+        try store.save(updated)
+        XCTAssertEqual(try store.load(), updated)
+    }
+
+    func testSaveFailureDuringAtomicReplaceLeavesExistingFileAndCacheUnchanged() throws {
+        let directory = try makeTempDirectory()
+        let fileURL = directory.appendingPathComponent("config.json")
+        let initialStore = KontextConfigStore(fileURL: fileURL)
+        let initial = KontextConfig(actions: [
+            ActionEntry(id: .copyPath, isEnabled: true),
+            ActionEntry(id: .openInVSCode, isEnabled: false),
+            ActionEntry(id: .createFile, isEnabled: true)
+        ])
+        try initialStore.save(initial)
+        let initialBytes = try Data(contentsOf: fileURL)
+
+        let failingStore = KontextConfigStore(
+            fileURL: fileURL,
+            replaceFile: { _, _ in EIO }
+        )
+        XCTAssertEqual(failingStore.loadCached(), initial)
+
+        var modified = initial
+        modified.actions[0].isEnabled = false
+        XCTAssertThrowsError(try failingStore.save(modified)) { error in
+            XCTAssertEqual(error as? KontextConfigStoreError, .atomicReplaceFailed(EIO))
+        }
+
+        XCTAssertEqual(try Data(contentsOf: fileURL), initialBytes)
+        XCTAssertEqual(failingStore.loadCached(), initial)
+        let entries = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        XCTAssertEqual(entries, ["config.json"])
+    }
+
     // MARK: - IPCTokenStore
 
     func testEnsureTokenCreatesValid0600TokenAndReusesIt() throws {
