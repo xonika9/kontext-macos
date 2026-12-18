@@ -291,6 +291,126 @@ final class KontextConfigTests: XCTestCase {
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: victimDir.path).isEmpty)
     }
 
+    func testMalformedActionsContainerThrowsOnDecodePreservesWarmCacheAndDefaultsOnColdStore() throws {
+        let payloads = [
+            "{}",
+            #"{"actions": {}}"#,
+            #"{"actions": "oops"}"#,
+            #"{"actions": null}"#
+        ]
+
+        let custom = KontextConfig(actions: [
+            ActionEntry(id: .openInVSCode, isEnabled: false),
+            ActionEntry(id: .createFile, isEnabled: true),
+            ActionEntry(id: .copyPath, isEnabled: false)
+        ])
+
+        for payload in payloads {
+            let data = Data(payload.utf8)
+            XCTAssertThrowsError(
+                try JSONDecoder().decode(KontextConfig.self, from: data),
+                "Expected decode failure for payload: \(payload)"
+            )
+
+            let directory = try makeTempDirectory()
+            let fileURL = directory.appendingPathComponent("config.json")
+            let warmStore = KontextConfigStore(fileURL: fileURL)
+
+            try warmStore.save(custom)
+            XCTAssertEqual(warmStore.loadCached(), custom)
+
+            try data.write(to: fileURL)
+
+            XCTAssertThrowsError(
+                try warmStore.load(),
+                "Expected direct load failure for payload: \(payload)"
+            )
+            XCTAssertEqual(
+                warmStore.loadCached(),
+                custom,
+                "Warm cache should retain last valid config for payload: \(payload)"
+            )
+
+            let coldStore = KontextConfigStore(fileURL: fileURL)
+            XCTAssertEqual(
+                coldStore.loadCached(),
+                .default,
+                "Cold store should fall back to defaults for payload: \(payload)"
+            )
+        }
+    }
+
+    func testDecodeAllowsEmptyActionsArrayAndUnknownEntries() throws {
+        let emptyActions = try JSONDecoder().decode(KontextConfig.self, from: Data(#"{"actions": []}"#.utf8))
+        XCTAssertEqual(emptyActions, .default)
+
+        let withUnknownsJSON = """
+        {
+          "actions": [
+            { "id": "futureAction", "isEnabled": true },
+            "unexpectedEntry",
+            { "id": "createFile", "isEnabled": true }
+          ]
+        }
+        """
+        let withUnknowns = try JSONDecoder().decode(KontextConfig.self, from: Data(withUnknownsJSON.utf8))
+        XCTAssertEqual(withUnknowns.schemaVersion, KontextConfig.currentSchemaVersion)
+        XCTAssertEqual(withUnknowns.actions, [
+            ActionEntry(id: .createFile, isEnabled: true),
+            ActionEntry(id: .copyPath, isEnabled: true),
+            ActionEntry(id: .openInVSCode, isEnabled: true)
+        ])
+    }
+
+    func testSaveNormalizesDuplicateAndIncompleteActionListsAcrossDiskAndCache() throws {
+        let cases: [(input: [ActionEntry], expected: [ActionEntry])] = [
+            (
+                input: [
+                    ActionEntry(id: .createFile, isEnabled: true),
+                    ActionEntry(id: .createFile, isEnabled: false)
+                ],
+                expected: [
+                    ActionEntry(id: .createFile, isEnabled: true),
+                    ActionEntry(id: .copyPath, isEnabled: true),
+                    ActionEntry(id: .openInVSCode, isEnabled: true)
+                ]
+            ),
+            (
+                input: [
+                    ActionEntry(id: .openInVSCode, isEnabled: false)
+                ],
+                expected: [
+                    ActionEntry(id: .openInVSCode, isEnabled: false),
+                    ActionEntry(id: .copyPath, isEnabled: true),
+                    ActionEntry(id: .createFile, isEnabled: false)
+                ]
+            )
+        ]
+
+        for testCase in cases {
+            let directory = try makeTempDirectory()
+            let fileURL = directory.appendingPathComponent("config.json")
+            let store = KontextConfigStore(fileURL: fileURL)
+            let expected = KontextConfig(actions: testCase.expected)
+
+            try store.save(KontextConfig(actions: testCase.input))
+
+            XCTAssertEqual(store.loadCached(), expected)
+            XCTAssertEqual(try store.load(), expected)
+
+            let freshStore = KontextConfigStore(fileURL: fileURL)
+            XCTAssertEqual(freshStore.loadCached(), expected)
+
+            let diskData = try Data(contentsOf: fileURL)
+            let directDecoded = try JSONDecoder().decode(KontextConfig.self, from: diskData)
+            XCTAssertEqual(directDecoded, expected)
+
+            let rawObject = try XCTUnwrap(JSONSerialization.jsonObject(with: diskData) as? [String: Any])
+            let rawActions = try XCTUnwrap(rawObject["actions"] as? [[String: Any]])
+            XCTAssertEqual(rawActions.count, expected.actions.count)
+        }
+    }
+
     // MARK: - IPCTokenStore
 
     func testEnsureTokenCreatesValid0600TokenAndReusesIt() throws {
