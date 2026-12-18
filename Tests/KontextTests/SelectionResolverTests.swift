@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import KontextCore
@@ -110,7 +111,7 @@ final class SelectionResolverTests: XCTestCase {
             menuKind: .items,
             selectedItemURLs: [fileURL],
             targetedURL: folderURL,
-            isDirectory: { _ in false }
+            targetKind: { _ in .file }
         )
 
         XCTAssertEqual(directory, folderURL)
@@ -121,10 +122,23 @@ final class SelectionResolverTests: XCTestCase {
             menuKind: .items,
             selectedItemURLs: [folderURL],
             targetedURL: parentURL,
-            isDirectory: { $0 == folderURL }
+            targetKind: { $0 == folderURL ? .directory : .file }
         )
 
         XCTAssertEqual(directory, folderURL)
+    }
+
+    func testCreationDirectoryForUnknownTargetReturnsNilWithoutFallingBackToParentOrSecondItem() {
+        let directory = SelectionResolver.resolveCreationDirectory(
+            menuKind: .items,
+            selectedItemURLs: [folderURL, fileURL],
+            targetedURL: parentURL,
+            targetKind: { url in
+                url == folderURL ? .unknown : .file
+            }
+        )
+
+        XCTAssertNil(directory)
     }
 
     func testCreationDirectoryForContainerAndToolbarReturnsTargetedURL() {
@@ -133,7 +147,7 @@ final class SelectionResolverTests: XCTestCase {
                 menuKind: .container,
                 selectedItemURLs: [],
                 targetedURL: folderURL,
-                isDirectory: { _ in false }
+                targetKind: { _ in .unknown }
             ),
             folderURL
         )
@@ -142,7 +156,7 @@ final class SelectionResolverTests: XCTestCase {
                 menuKind: .toolbar,
                 selectedItemURLs: [fileURL],
                 targetedURL: folderURL,
-                isDirectory: { _ in false }
+                targetKind: { _ in .unknown }
             ),
             folderURL
         )
@@ -154,7 +168,7 @@ final class SelectionResolverTests: XCTestCase {
                 menuKind: .items,
                 selectedItemURLs: [],
                 targetedURL: folderURL,
-                isDirectory: { _ in false }
+                targetKind: { _ in .unknown }
             ),
             folderURL
         )
@@ -166,7 +180,150 @@ final class SelectionResolverTests: XCTestCase {
                 menuKind: .sidebar,
                 selectedItemURLs: [fileURL],
                 targetedURL: folderURL,
-                isDirectory: { _ in true }
+                targetKind: { _ in .directory }
+            )
+        )
+    }
+
+    func testDefaultTargetKindAndCreationDirectoryForRealAndVanishedItems() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kontext-selection-resolver-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let existingFolder = tempRoot.appendingPathComponent("folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: existingFolder, withIntermediateDirectories: true)
+
+        let existingFile = existingFolder.appendingPathComponent("note.txt", isDirectory: false)
+        try Data("hello".utf8).write(to: existingFile)
+
+        let vanishedFolder = tempRoot.appendingPathComponent("vanished", isDirectory: true)
+        try FileManager.default.createDirectory(at: vanishedFolder, withIntermediateDirectories: true)
+        try FileManager.default.removeItem(at: vanishedFolder)
+
+        XCTAssertEqual(SelectionResolver.defaultTargetKind(existingFolder), .directory)
+        XCTAssertEqual(SelectionResolver.defaultTargetKind(existingFile), .file)
+        XCTAssertEqual(SelectionResolver.defaultTargetKind(vanishedFolder), .unknown)
+
+        XCTAssertEqual(
+            SelectionResolver.resolveCreationDirectory(
+                menuKind: .items,
+                selectedItemURLs: [existingFolder],
+                targetedURL: tempRoot
+            ),
+            existingFolder
+        )
+        XCTAssertEqual(
+            SelectionResolver.resolveCreationDirectory(
+                menuKind: .items,
+                selectedItemURLs: [existingFile],
+                targetedURL: existingFolder
+            ),
+            existingFolder
+        )
+        XCTAssertNil(
+            SelectionResolver.resolveCreationDirectory(
+                menuKind: .items,
+                selectedItemURLs: [vanishedFolder],
+                targetedURL: tempRoot
+            )
+        )
+    }
+
+    func testDefaultTargetKindDoesNotTreatPermissionRefusalAsRegularFile() throws {
+        try XCTSkipIf(geteuid() == 0, "Root bypasses directory search permission checks")
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kontext-selection-eacces-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tempRoot.path)
+            try? FileManager.default.removeItem(at: tempRoot)
+        }
+
+        let inaccessibleFile = tempRoot.appendingPathComponent("secret.txt", isDirectory: false)
+        try Data("secret".utf8).write(to: inaccessibleFile)
+        let inaccessibleFolder = tempRoot.appendingPathComponent("subfolder", isDirectory: true)
+        try FileManager.default.createDirectory(at: inaccessibleFolder, withIntermediateDirectories: true)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: tempRoot.path)
+
+        XCTAssertEqual(SelectionResolver.defaultTargetKind(inaccessibleFile), .unknown)
+        XCTAssertNil(
+            SelectionResolver.resolveCreationDirectory(
+                menuKind: .items,
+                selectedItemURLs: [inaccessibleFile],
+                targetedURL: tempRoot
+            )
+        )
+        XCTAssertEqual(SelectionResolver.defaultTargetKind(inaccessibleFolder), .directory)
+    }
+
+    func testMixedSelectionWithNonFileURLIsRejectedAsWhole() throws {
+        let remoteURL = try XCTUnwrap(URL(string: "https://example.com/file.txt"))
+
+        XCTAssertEqual(
+            SelectionResolver.resolveTargets(
+                menuKind: .items,
+                selectedItemURLs: [fileURL, remoteURL],
+                targetedURL: folderURL
+            ),
+            []
+        )
+        XCTAssertEqual(
+            SelectionResolver.resolveTargets(
+                menuKind: .items,
+                selectedItemURLs: [remoteURL, fileURL],
+                targetedURL: folderURL
+            ),
+            []
+        )
+        XCTAssertEqual(
+            SelectionResolver.resolveTargets(
+                menuKind: .items,
+                selectedItemURLs: [],
+                targetedURL: remoteURL
+            ),
+            []
+        )
+        XCTAssertEqual(
+            SelectionResolver.resolveTargets(
+                menuKind: .container,
+                selectedItemURLs: [],
+                targetedURL: remoteURL
+            ),
+            []
+        )
+        XCTAssertEqual(
+            SelectionResolver.resolveTargets(
+                menuKind: .toolbar,
+                selectedItemURLs: [],
+                targetedURL: remoteURL
+            ),
+            []
+        )
+
+        XCTAssertEqual(SelectionResolver.defaultTargetKind(remoteURL), .unknown)
+        XCTAssertNil(
+            SelectionResolver.resolveCreationDirectory(
+                menuKind: .items,
+                selectedItemURLs: [fileURL, remoteURL],
+                targetedURL: folderURL,
+                targetKind: { _ in .file }
+            )
+        )
+        XCTAssertNil(
+            SelectionResolver.resolveCreationDirectory(
+                menuKind: .container,
+                selectedItemURLs: [],
+                targetedURL: remoteURL
+            )
+        )
+        XCTAssertNil(
+            SelectionResolver.resolveCreationDirectory(
+                menuKind: .toolbar,
+                selectedItemURLs: [],
+                targetedURL: remoteURL
             )
         )
     }
