@@ -45,6 +45,15 @@ final class UpdateErrorMappingTests: XCTestCase {
     private let genericFailure = UpdateReport.failed(
         message: "Couldn't check for updates. Try again later."
     )
+    private let connectivityFailure = UpdateReport.failed(
+        message: "Couldn't download the update. Check your connection."
+    )
+    private let readDataFailure = UpdateReport.failed(
+        message: "Couldn't read the update information."
+    )
+    private let authenticityFailure = UpdateReport.failed(
+        message: "Couldn't verify the update's authenticity."
+    )
 
     func testAbsenceOfAnUpdateIsNotAFailure() {
         let noUpdateCode = Int(SUError.noUpdateError.rawValue)
@@ -146,6 +155,134 @@ final class UpdateErrorMappingTests: XCTestCase {
             XCTAssertFalse(message.contains("\(code)"))
             XCTAssertFalse(message.lowercased().contains("error"))
         }
+    }
+
+    func testDirectConnectivityURLErrorsMapToConnectionGuidanceWithoutLeakingDetails() {
+        let syntheticURL = "https://updates.example.invalid/feed/appcast.xml?secret=1"
+        for code in [
+            NSURLErrorNotConnectedToInternet,
+            NSURLErrorTimedOut,
+            NSURLErrorCannotFindHost,
+            NSURLErrorCannotConnectToHost,
+            NSURLErrorNetworkConnectionLost,
+            NSURLErrorDNSLookupFailed
+        ] {
+            let systemDescription = "Synthetic URLSession failure \(code) for \(syntheticURL)"
+            let error = NSError(
+                domain: NSURLErrorDomain,
+                code: code,
+                userInfo: [
+                    NSLocalizedDescriptionKey: systemDescription,
+                    NSURLErrorFailingURLErrorKey: URL(string: syntheticURL)!
+                ]
+            )
+            let report = UpdateErrorMapping.report(forError: error)
+            XCTAssertEqual(report, connectivityFailure)
+            XCTAssertEqual(
+                UpdateErrorMapping.report(forErrorCode: code, domain: NSURLErrorDomain),
+                connectivityFailure
+            )
+            guard case let .failed(message) = report else {
+                return XCTFail("Expected a failure report")
+            }
+            XCTAssertFalse(message.contains(syntheticURL))
+            XCTAssertFalse(message.contains("Synthetic URLSession"))
+            XCTAssertFalse(message.contains("\(code)"))
+        }
+    }
+
+    func testNonConnectivityURLErrorsFallBackToGenericFailure() {
+        for code in [
+            NSURLErrorBadURL,
+            NSURLErrorCancelled,
+            NSURLErrorServerCertificateUntrusted,
+            NSURLErrorCannotParseResponse
+        ] {
+            let error = NSError(domain: NSURLErrorDomain, code: code)
+            XCTAssertEqual(UpdateErrorMapping.report(forError: error), genericFailure)
+        }
+    }
+
+    func testNestedConnectivityErrorsInsideSparkleFeedAndDownloadErrorsMapToConnectionGuidance() {
+        let syntheticURL = "https://updates.example.invalid/appcast.xml"
+        for urlCode in [NSURLErrorNotConnectedToInternet, NSURLErrorTimedOut] {
+            let underlying = NSError(
+                domain: NSURLErrorDomain,
+                code: urlCode,
+                userInfo: [
+                    NSLocalizedDescriptionKey: "Raw transport failure \(urlCode)",
+                    NSURLErrorFailingURLErrorKey: URL(string: syntheticURL)!
+                ]
+            )
+            for sparkleCode in [
+                Int(SUError.appcastError.rawValue),
+                Int(SUError.resumeAppcastError.rawValue),
+                Int(SUError.downloadError.rawValue)
+            ] {
+                let wrapped = NSError(
+                    domain: SUSparkleErrorDomain,
+                    code: sparkleCode,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Outer Sparkle description for \(syntheticURL)",
+                        NSUnderlyingErrorKey: underlying
+                    ]
+                )
+                let report = UpdateErrorMapping.report(forError: wrapped)
+                XCTAssertEqual(report, connectivityFailure)
+                guard case let .failed(message) = report else {
+                    return XCTFail("Expected a failure report")
+                }
+                XCTAssertFalse(message.contains(syntheticURL))
+                XCTAssertFalse(message.contains("Raw transport failure"))
+                XCTAssertFalse(message.contains("Outer Sparkle description"))
+            }
+        }
+    }
+
+    func testFeedParseSignatureAndCancellationErrorsAreNotMaskedByNetworkMapping() {
+        let parseWithoutUnderlying = NSError(
+            domain: SUSparkleErrorDomain,
+            code: Int(SUError.appcastParseError.rawValue)
+        )
+        XCTAssertEqual(UpdateErrorMapping.report(forError: parseWithoutUnderlying), readDataFailure)
+
+        let xmlUnderlying = NSError(domain: XMLParser.errorDomain, code: 4)
+        let parseWithXMLUnderlying = NSError(
+            domain: SUSparkleErrorDomain,
+            code: Int(SUError.appcastParseError.rawValue),
+            userInfo: [NSUnderlyingErrorKey: xmlUnderlying]
+        )
+        XCTAssertEqual(UpdateErrorMapping.report(forError: parseWithXMLUnderlying), readDataFailure)
+
+        let appcastWithoutNetwork = NSError(
+            domain: SUSparkleErrorDomain,
+            code: Int(SUError.appcastError.rawValue)
+        )
+        XCTAssertEqual(UpdateErrorMapping.report(forError: appcastWithoutNetwork), readDataFailure)
+
+        let offlineUnderlying = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorNotConnectedToInternet
+        )
+        let signatureWithUnderlyingNetwork = NSError(
+            domain: SUSparkleErrorDomain,
+            code: Int(SUError.signatureError.rawValue),
+            userInfo: [NSUnderlyingErrorKey: offlineUnderlying]
+        )
+        XCTAssertEqual(
+            UpdateErrorMapping.report(forError: signatureWithUnderlyingNetwork),
+            authenticityFailure
+        )
+
+        let canceledWithUnderlyingNetwork = NSError(
+            domain: SUSparkleErrorDomain,
+            code: Int(SUError.installationCanceledError.rawValue),
+            userInfo: [NSUnderlyingErrorKey: offlineUnderlying]
+        )
+        XCTAssertEqual(
+            UpdateErrorMapping.report(forError: canceledWithUnderlyingNetwork),
+            .cancelledByUser
+        )
     }
 
     private func sparkleReport(_ code: Int) -> UpdateReport {
