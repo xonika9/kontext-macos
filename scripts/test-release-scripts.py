@@ -436,6 +436,48 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(counter.read_text().splitlines(), ["run"])
 
+    def test_release_checks_forces_full_smoke_test_even_when_static_only_is_inherited(self):
+        fake_bin = self.prepare_release_check_repo()
+        smoke_env_log = self.root / "smoke-static-only.txt"
+        artifacts_marker = self.root / "artifacts-ran"
+        self.write_executable(
+            self.scripts / "smoke-test-app.sh",
+            "#!/bin/sh\n"
+            "printf '%s\\n' \"${KONTEXT_SMOKE_STATIC_ONLY-<unset>}\" > \"$SMOKE_ENV_LOG\"\n"
+            "if [ \"${SMOKE_SHOULD_FAIL:-0}\" = \"1\" ]; then\n"
+            "  echo 'full smoke test failed' >&2\n"
+            "  exit 1\n"
+            "fi\n"
+            "exit 0\n",
+        )
+        self.write_executable(
+            self.scripts / "build-release-artifacts.sh",
+            "#!/bin/sh\ntouch \"$ARTIFACTS_MARKER\"\nexit 0\n",
+        )
+        env = dict(
+            os.environ,
+            PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+            KONTEXT_SMOKE_STATIC_ONLY="1",
+            SMOKE_ENV_LOG=str(smoke_env_log),
+            ARTIFACTS_MARKER=str(artifacts_marker),
+        )
+
+        result = self.run_script("release-checks.sh", env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(smoke_env_log.read_text().strip(), "0")
+        self.assertTrue(artifacts_marker.exists())
+
+        smoke_env_log.unlink()
+        artifacts_marker.unlink()
+        failing = self.run_script(
+            "release-checks.sh",
+            env=dict(env, SMOKE_SHOULD_FAIL="1"),
+        )
+        self.assertNotEqual(failing.returncode, 0)
+        self.assertEqual(smoke_env_log.read_text().strip(), "0")
+        self.assertIn("full smoke test failed", failing.stderr)
+        self.assertFalse(artifacts_marker.exists())
+
     def check_version(self, short, canonical, heading,
                       extension_short=None, extension_canonical=None):
         extension_short = short if extension_short is None else extension_short
