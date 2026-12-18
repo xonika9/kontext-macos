@@ -67,11 +67,11 @@ public struct VSCodeDiscovery: Sendable {
             return false
         }
 
-        var isDirectory: ObjCBool = false
-        guard fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory),
-              isDirectory.boolValue else {
-            return false
+        var st = stat()
+        guard stat(url.path, &st) == 0 else {
+            return errno == EPERM || errno == EACCES
         }
+        guard (st.st_mode & S_IFMT) == S_IFDIR else { return false }
 
         let infoPlistURL = url
             .appendingPathComponent("Contents", isDirectory: true)

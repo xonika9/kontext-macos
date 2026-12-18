@@ -230,7 +230,7 @@ final class SelectionResolverTests: XCTestCase {
         )
     }
 
-    func testDefaultTargetKindDoesNotTreatPermissionRefusalAsRegularFile() throws {
+    func testDefaultTargetKindUsesFinderHintsOnPermissionRefusal() throws {
         try XCTSkipIf(geteuid() == 0, "Root bypasses directory search permission checks")
 
         let tempRoot = FileManager.default.temporaryDirectory
@@ -248,13 +248,14 @@ final class SelectionResolverTests: XCTestCase {
 
         try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: tempRoot.path)
 
-        XCTAssertEqual(SelectionResolver.defaultTargetKind(inaccessibleFile), .unknown)
-        XCTAssertNil(
+        XCTAssertEqual(SelectionResolver.defaultTargetKind(inaccessibleFile), .file)
+        XCTAssertEqual(
             SelectionResolver.resolveCreationDirectory(
                 menuKind: .items,
                 selectedItemURLs: [inaccessibleFile],
                 targetedURL: tempRoot
-            )
+            ),
+            tempRoot
         )
         XCTAssertEqual(SelectionResolver.defaultTargetKind(inaccessibleFolder), .directory)
     }

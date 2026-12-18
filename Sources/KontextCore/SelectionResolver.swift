@@ -83,22 +83,12 @@ public enum SelectionResolver {
         }
 
         if outcome.result == 0 {
-            switch fileStatus.st_mode & S_IFMT {
-            case S_IFDIR:
-                return .directory
-            case S_IFREG:
-                return .file
-            default:
-                return .unknown
-            }
+            return (fileStatus.st_mode & S_IFMT) == S_IFDIR ? .directory : .file
         }
 
-        // In the sandboxed Finder Sync extension, stat() can fail with EPERM/EACCES
-        // on normal Finder folders outside the container; preserve explicit folder
-        // URLs so the unsandboxed host can still verify and create the file, while
-        // never mistaking a refused read for a confirmed regular file.
-        if (outcome.errorCode == EACCES || outcome.errorCode == EPERM) && url.hasDirectoryPath {
-            return .directory
+        // Finder can supply URLs outside the sandbox. The host verifies the destination.
+        if outcome.errorCode == EACCES || outcome.errorCode == EPERM {
+            return url.hasDirectoryPath ? .directory : .file
         }
         return .unknown
     }

@@ -27,12 +27,21 @@ final class InstanceLockTests: XCTestCase {
         let second = InstanceLock(url: lockURL)
 
         XCTAssertTrue(try first.acquire())
+        let initialStat = try lstatItem(at: lockURL)
+        XCTAssertEqual(initialStat.st_mode & S_IFMT, S_IFREG)
+        XCTAssertEqual(initialStat.st_mode & 0o7777, 0o600)
+
         XCTAssertFalse(try second.acquire())
         XCTAssertTrue(first.isHeld)
         XCTAssertFalse(second.isHeld)
 
+        let contendedStat = try lstatItem(at: lockURL)
+        XCTAssertEqual(contendedStat.st_ino, initialStat.st_ino)
+
         first.release()
         XCTAssertTrue(try second.acquire())
+        let reacquiredStat = try lstatItem(at: lockURL)
+        XCTAssertEqual(reacquiredStat.st_ino, initialStat.st_ino)
         second.release()
     }
 
@@ -133,6 +142,146 @@ final class InstanceLockTests: XCTestCase {
         let victimMode = (try FileManager.default.attributesOfItem(atPath: victimDir.path)[.posixPermissions] as? NSNumber)?.uint16Value
         XCTAssertEqual(victimMode, 0o755, "Symlink target directory permissions must not be changed")
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: victimDir.path).isEmpty)
+    }
+
+    func testFIFOLockPathIsRejectedPromptlyWithoutChangingPermissions() throws {
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true
+        )
+        XCTAssertEqual(mkfifo(lockURL.path, 0o644), 0)
+        XCTAssertEqual(chmod(lockURL.path, 0o644), 0)
+
+        let lock = InstanceLock(url: lockURL) { _, _ in
+            XCTFail("flock must not be called on a FIFO")
+            return 0
+        }
+
+        XCTAssertThrowsError(try lock.acquire()) { error in
+            XCTAssertEqual(error as? InstanceLock.Failure, .unavailableLockFile)
+        }
+        XCTAssertFalse(lock.isHeld)
+
+        let fifoStat = try lstatItem(at: lockURL)
+        XCTAssertEqual(fifoStat.st_mode & S_IFMT, S_IFIFO)
+        XCTAssertEqual(fifoStat.st_mode & 0o7777, 0o644)
+    }
+
+    func testDirectoryLockPathIsRejectedWithoutChangingPermissions() throws {
+        try FileManager.default.createDirectory(
+            at: lockURL,
+            withIntermediateDirectories: true
+        )
+        XCTAssertEqual(chmod(lockURL.path, 0o755), 0)
+
+        let lock = InstanceLock(url: lockURL) { _, _ in
+            XCTFail("flock must not be called on a directory")
+            return 0
+        }
+
+        XCTAssertThrowsError(try lock.acquire()) { error in
+            XCTAssertEqual(error as? InstanceLock.Failure, .unavailableLockFile)
+        }
+        XCTAssertFalse(lock.isHeld)
+
+        let dirStat = try lstatItem(at: lockURL)
+        XCTAssertEqual(dirStat.st_mode & S_IFMT, S_IFDIR)
+        XCTAssertEqual(dirStat.st_mode & 0o7777, 0o755)
+    }
+
+    func testSymlinkToExistingFileIsRejectedWithoutModifyingTargetPermissions() throws {
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true
+        )
+        let target = directory.appendingPathComponent("target")
+        try Data("keep".utf8).write(to: target)
+        XCTAssertEqual(chmod(target.path, 0o644), 0)
+        try FileManager.default.createSymbolicLink(
+            at: lockURL,
+            withDestinationURL: target
+        )
+
+        let lock = InstanceLock(url: lockURL) { _, _ in
+            XCTFail("flock must not be called on a symlink")
+            return 0
+        }
+
+        XCTAssertThrowsError(try lock.acquire()) { error in
+            XCTAssertEqual(error as? InstanceLock.Failure, .unavailableLockFile)
+        }
+        XCTAssertFalse(lock.isHeld)
+
+        let targetStat = try lstatItem(at: target)
+        XCTAssertEqual(targetStat.st_mode & 0o7777, 0o644)
+    }
+
+    func testForeignOwnedRegularLockFileIsRejectedWithoutChangingPermissions() throws {
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true
+        )
+        try Data().write(to: lockURL)
+        XCTAssertEqual(chmod(lockURL.path, 0o644), 0)
+
+        let lock = InstanceLock(
+            url: lockURL,
+            expectedOwnerUID: getuid() &+ 1
+        ) { _, _ in
+            XCTFail("flock must not be called on a file owned by another user")
+            return 0
+        }
+
+        XCTAssertThrowsError(try lock.acquire()) { error in
+            XCTAssertEqual(error as? InstanceLock.Failure, .unavailableLockFile)
+        }
+        XCTAssertFalse(lock.isHeld)
+
+        let fileStat = try lstatItem(at: lockURL)
+        XCTAssertEqual(fileStat.st_mode & 0o7777, 0o644)
+    }
+
+    func testOwnedRegularLockFileTightensPermissionsTo0600WithoutChangingInode() throws {
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true
+        )
+        try Data().write(to: lockURL)
+        XCTAssertEqual(chmod(lockURL.path, 0o644), 0)
+        let beforeStat = try lstatItem(at: lockURL)
+
+        let lock = InstanceLock(url: lockURL)
+        XCTAssertTrue(try lock.acquire())
+        defer { lock.release() }
+
+        let afterStat = try lstatItem(at: lockURL)
+        XCTAssertEqual(afterStat.st_ino, beforeStat.st_ino)
+        XCTAssertEqual(afterStat.st_mode & 0o7777, 0o600)
+    }
+
+    func testFlockRetriesCleanlyOnEINTR() throws {
+        let attempts = AttemptCounter()
+        let lock = InstanceLock(url: lockURL) { descriptor, operation in
+            let current = attempts.increment()
+            if current <= 2 {
+                errno = EINTR
+                return -1
+            }
+            return flock(descriptor, operation)
+        }
+
+        XCTAssertTrue(try lock.acquire())
+        defer { lock.release() }
+        XCTAssertTrue(lock.isHeld)
+        XCTAssertEqual(attempts.count, 3)
+    }
+
+    private func lstatItem(at url: URL) throws -> stat {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        return info
     }
 }
 
@@ -285,6 +434,53 @@ final class SingleInstanceGateTests: XCTestCase {
         XCTAssertFalse(channel.isObserving)
         XCTAssertEqual(gate.claimSession(), .failed)
         XCTAssertEqual(channel.postedRequests, 0)
+    }
+
+    func testInvalidLockObjectsReturnFailedWithoutPostingSignals() throws {
+        let directory = try makeTempDirectory(prefix: "kontext-gate-invalid")
+
+        // FIFO
+        let fifoURL = directory.appendingPathComponent("fifo.lock")
+        XCTAssertEqual(mkfifo(fifoURL.path, 0o644), 0)
+        XCTAssertEqual(chmod(fifoURL.path, 0o644), 0)
+
+        // Directory
+        let dirURL = directory.appendingPathComponent("dir.lock")
+        try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        XCTAssertEqual(chmod(dirURL.path, 0o755), 0)
+
+        // Symlink to existing file
+        let targetURL = directory.appendingPathComponent("target.txt")
+        try Data("keep".utf8).write(to: targetURL)
+        XCTAssertEqual(chmod(targetURL.path, 0o644), 0)
+        let symlinkURL = directory.appendingPathComponent("symlink.lock")
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: targetURL)
+
+        for lockURL in [fifoURL, dirURL, symlinkURL] {
+            let channel = ActivationChannelSpy()
+            let gate = SingleInstanceGate(
+                lock: InstanceLock(url: lockURL),
+                channel: channel,
+                sleep: { _ in }
+            )
+
+            XCTAssertEqual(gate.claimSession(), .failed)
+            XCTAssertEqual(channel.postedRequests, 0)
+            XCTAssertEqual(channel.postedURLs, [])
+            XCTAssertFalse(channel.isObserving)
+        }
+
+        var fifoStat = stat()
+        XCTAssertEqual(lstat(fifoURL.path, &fifoStat), 0)
+        XCTAssertEqual(fifoStat.st_mode & 0o7777, 0o644)
+
+        var dirStat = stat()
+        XCTAssertEqual(lstat(dirURL.path, &dirStat), 0)
+        XCTAssertEqual(dirStat.st_mode & 0o7777, 0o755)
+
+        var targetStat = stat()
+        XCTAssertEqual(lstat(targetURL.path, &targetStat), 0)
+        XCTAssertEqual(targetStat.st_mode & 0o7777, 0o644)
     }
 
     func testEarlyActivationRequestsCoalesceIntoOneDelivery() {
@@ -496,6 +692,24 @@ final class DistributedActivationChannelTests: XCTestCase {
             try? FileManager.default.removeItem(at: directory.deletingLastPathComponent())
         }
         return directory
+    }
+}
+
+private final class AttemptCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    func increment() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        value += 1
+        return value
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
     }
 }
 

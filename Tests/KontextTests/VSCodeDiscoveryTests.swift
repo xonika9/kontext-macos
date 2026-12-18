@@ -5,6 +5,21 @@ import XCTest
 import KontextCore
 
 final class VSCodeDiscoveryTests: XCTestCase {
+    func testAcceptsBundleWhenStatIsDenied() throws {
+        try XCTSkipIf(geteuid() == 0)
+        let root = try makeTempDirectory(prefix: "VSCodeDiscoveryTests")
+        let url = root.appendingPathComponent("Editor.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        XCTAssertEqual(chmod(root.path, 0), 0)
+        defer { chmod(root.path, 0o700) }
+        var st = stat()
+        XCTAssertEqual(stat(url.path, &st), -1)
+        XCTAssertTrue(errno == EACCES || errno == EPERM)
+        XCTAssertTrue(VSCodeDiscovery.defaultValidateBundle(
+            at: url, expectedBundleIdentifier: KontextConstants.vsCodeBundleIdentifier
+        ))
+    }
+
     func testAcceptsValidLaunchServicesBundleAndPrefersItOverFallback() throws {
         let root = try makeTempDirectory(prefix: "VSCodeDiscoveryTests")
         let launchServicesApp = try makeMockAppBundle(
