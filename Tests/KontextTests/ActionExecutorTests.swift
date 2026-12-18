@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import KontextCore
 import XCTest
@@ -170,13 +171,15 @@ final class ActionExecutorTests: XCTestCase {
         let templateContent = Data("# Agenda\n".utf8)
         try templateContent.write(to: templateURL)
 
-        let collidingFileManager = CollidingFileManager()
+        let collider = ForcedCollisionInjector(maxCollisions: 1)
         let revealer = FakeFileRevealer()
         let executor = makeExecutor(
             revealer: revealer,
             root: root,
             templatesDirectory: templatesDirectory,
-            fileManager: collidingFileManager
+            beforeCreateCandidate: { candidate in
+                collider.maybeCollide(at: candidate)
+            }
         )
 
         let created = try executor.createFile(
@@ -184,9 +187,9 @@ final class ActionExecutorTests: XCTestCase {
             templateID: "custom:Meeting.md"
         )
 
-        XCTAssertEqual(collidingFileManager.collisionCount, 1)
+        XCTAssertEqual(collider.collisionCount, 1)
         XCTAssertEqual(
-            collidingFileManager.simulatedCollisionURL?.lastPathComponent,
+            collider.simulatedCollisionURLs.first?.lastPathComponent,
             "Meeting.md"
         )
         XCTAssertEqual(created.lastPathComponent, "Meeting 2.md")
@@ -196,6 +199,241 @@ final class ActionExecutorTests: XCTestCase {
             Data("concurrent creator".utf8)
         )
         XCTAssertEqual(revealer.revealedBatches, [[created]])
+    }
+
+    func testCreateFileCopiesMultiChunkBinaryTemplateByteForByte() throws {
+        let root = try makeTempDirectory()
+        let destination = root.appendingPathComponent("Destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let templatesDirectory = root.appendingPathComponent("Templates", isDirectory: true)
+        try FileManager.default.createDirectory(at: templatesDirectory, withIntermediateDirectories: true)
+
+        let templateURL = templatesDirectory.appendingPathComponent("Payload.bin")
+        let bytes = (0..<(150 * 1024)).map { UInt8(($0 &* 31 &+ 17) & 0xFF) }
+        let templateContent = Data(bytes)
+        try templateContent.write(to: templateURL)
+
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(revealer: revealer, root: root, templatesDirectory: templatesDirectory)
+
+        let created = try executor.createFile(destination: destination, templateID: "custom:Payload.bin")
+        XCTAssertEqual(created.lastPathComponent, "Payload.bin")
+        XCTAssertEqual(try Data(contentsOf: created), templateContent)
+        XCTAssertEqual(revealer.revealedBatches, [[created]])
+    }
+
+    func testCreateFileCleansUpPartialFileOnWriteFailureWithoutTouchingExistingFiles() throws {
+        let root = try makeTempDirectory()
+        let destination = root.appendingPathComponent("Destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let preExisting = destination.appendingPathComponent("Report.bin")
+        try Data("pre-existing".utf8).write(to: preExisting)
+
+        let templatesDirectory = root.appendingPathComponent("Templates", isDirectory: true)
+        try FileManager.default.createDirectory(at: templatesDirectory, withIntermediateDirectories: true)
+        let templateURL = templatesDirectory.appendingPathComponent("Report.bin")
+        let templateContent = Data(repeating: 0xAB, count: 128 * 1024)
+        try templateContent.write(to: templateURL)
+
+        let writeTracker = FailingWriteInjector(failOnCall: 2, errorCode: ENOSPC)
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(
+            revealer: revealer,
+            root: root,
+            templatesDirectory: templatesDirectory,
+            writeChunk: { fd, buffer, count in
+                writeTracker.write(fd: fd, buffer: buffer, count: count)
+            }
+        )
+
+        let expectedPartial = destination.appendingPathComponent("Report 2.bin")
+        do {
+            _ = try executor.createFile(destination: destination, templateID: "custom:Report.bin")
+            XCTFail("Expected creationFailed on write error")
+        } catch {
+            XCTAssertEqual(error as? ActionExecutorError, .creationFailed)
+        }
+
+        XCTAssertEqual(writeTracker.callCount, 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: expectedPartial.path))
+        XCTAssertEqual(try Data(contentsOf: preExisting), Data("pre-existing".utf8))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.path), ["Report.bin"])
+        XCTAssertTrue(revealer.revealedBatches.isEmpty)
+    }
+
+    func testCreateFileRejectsTemplateSwappedForSymlinkWithoutCreatingOrRevealing() throws {
+        let root = try makeTempDirectory()
+        let destination = root.appendingPathComponent("Destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let templatesDirectory = root.appendingPathComponent("Templates", isDirectory: true)
+        try FileManager.default.createDirectory(at: templatesDirectory, withIntermediateDirectories: true)
+
+        let templateURL = templatesDirectory.appendingPathComponent("Swap.md")
+        try Data("original".utf8).write(to: templateURL)
+        let outsideSecret = root.appendingPathComponent("Secret.txt")
+        try Data("do not copy".utf8).write(to: outsideSecret)
+
+        let catalog = SwappingTemplateCatalog {
+            try? FileManager.default.removeItem(at: templateURL)
+            try? FileManager.default.createSymbolicLink(at: templateURL, withDestinationURL: outsideSecret)
+        }
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(
+            revealer: revealer,
+            root: root,
+            templatesDirectory: templatesDirectory,
+            templateCatalog: catalog
+        )
+
+        do {
+            _ = try executor.createFile(destination: destination, templateID: "custom:Swap.md")
+            XCTFail("Expected creationFailed for symlink template")
+        } catch {
+            guard case .creationFailed = error as? ActionExecutorError else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: destination.path).isEmpty)
+        XCTAssertTrue(revealer.revealedBatches.isEmpty)
+    }
+
+    func testCreateFileRejectsTemplateSwappedForDirectoryWithoutCreatingOrRevealing() throws {
+        let root = try makeTempDirectory()
+        let destination = root.appendingPathComponent("Destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let templatesDirectory = root.appendingPathComponent("Templates", isDirectory: true)
+        try FileManager.default.createDirectory(at: templatesDirectory, withIntermediateDirectories: true)
+
+        let templateURL = templatesDirectory.appendingPathComponent("Swap.md")
+        try Data("original".utf8).write(to: templateURL)
+
+        let catalog = SwappingTemplateCatalog {
+            try? FileManager.default.removeItem(at: templateURL)
+            try? FileManager.default.createDirectory(at: templateURL, withIntermediateDirectories: true)
+        }
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(
+            revealer: revealer,
+            root: root,
+            templatesDirectory: templatesDirectory,
+            templateCatalog: catalog
+        )
+
+        do {
+            _ = try executor.createFile(destination: destination, templateID: "custom:Swap.md")
+            XCTFail("Expected creationFailed for directory template")
+        } catch {
+            guard case .creationFailed = error as? ActionExecutorError else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: destination.path).isEmpty)
+        XCTAssertTrue(revealer.revealedBatches.isEmpty)
+    }
+
+    func testCreateFileRejectsTemplateSwappedForFIFOWithoutHangingCreatingOrRevealing() throws {
+        let root = try makeTempDirectory()
+        let destination = root.appendingPathComponent("Destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let templatesDirectory = root.appendingPathComponent("Templates", isDirectory: true)
+        try FileManager.default.createDirectory(at: templatesDirectory, withIntermediateDirectories: true)
+
+        let templateURL = templatesDirectory.appendingPathComponent("Swap.md")
+        try Data("original".utf8).write(to: templateURL)
+
+        let catalog = SwappingTemplateCatalog {
+            try? FileManager.default.removeItem(at: templateURL)
+            _ = templateURL.path.withCString { Darwin.mkfifo($0, 0o600) }
+        }
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(
+            revealer: revealer,
+            root: root,
+            templatesDirectory: templatesDirectory,
+            templateCatalog: catalog
+        )
+
+        let start = Date()
+        do {
+            _ = try executor.createFile(destination: destination, templateID: "custom:Swap.md")
+            XCTFail("Expected creationFailed for FIFO template")
+        } catch {
+            guard case .creationFailed = error as? ActionExecutorError else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2.0, "Opening a FIFO template must not hang")
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: destination.path).isEmpty)
+        XCTAssertTrue(revealer.revealedBatches.isEmpty)
+    }
+
+    func testCreateFileContinuesNumberingBeyond100AndFillsGaps() throws {
+        let root = try makeTempDirectory()
+        let destination = root.appendingPathComponent("Destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+
+        for index in 1...150 {
+            let url = FileTemplateCatalog.candidateURL(
+                in: destination,
+                baseName: "Untitled",
+                fileExtension: "txt",
+                index: index
+            )
+            try Data("occupied \(index)".utf8).write(to: url)
+        }
+
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(revealer: revealer, root: root)
+
+        let created151 = try executor.createFile(destination: destination, templateID: "txt")
+        XCTAssertEqual(created151.lastPathComponent, "Untitled 151.txt")
+        XCTAssertEqual(try Data(contentsOf: created151), Data())
+
+        let gapURL = FileTemplateCatalog.candidateURL(
+            in: destination,
+            baseName: "Untitled",
+            fileExtension: "txt",
+            index: 107
+        )
+        try FileManager.default.removeItem(at: gapURL)
+
+        let created107 = try executor.createFile(destination: destination, templateID: "txt")
+        XCTAssertEqual(created107.lastPathComponent, "Untitled 107.txt")
+        XCTAssertEqual(try Data(contentsOf: created107), Data())
+        XCTAssertEqual(revealer.revealedBatches, [[created151], [created107]])
+    }
+
+    func testCreateFileBoundsRetriesOnPerpetualConcurrentCollisionsAndPreservesForeignFiles() throws {
+        let root = try makeTempDirectory()
+        let destination = root.appendingPathComponent("Destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+
+        let collider = ForcedCollisionInjector(maxCollisions: .max)
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(
+            revealer: revealer,
+            root: root,
+            beforeCreateCandidate: { candidate in
+                collider.maybeCollide(at: candidate)
+            }
+        )
+
+        do {
+            _ = try executor.createFile(destination: destination, templateID: "txt")
+            XCTFail("Expected creationFailed after bounded collision retries")
+        } catch {
+            guard case .creationFailed = error as? ActionExecutorError else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+
+        XCTAssertEqual(collider.collisionCount, 101)
+        for url in collider.simulatedCollisionURLs {
+            XCTAssertEqual(try Data(contentsOf: url), Data("concurrent creator".utf8))
+        }
+        XCTAssertTrue(revealer.revealedBatches.isEmpty)
     }
 
     func testCreateFileNeverOverwritesExistingOrConcurrentlyCreatedFiles() throws {
@@ -522,7 +760,12 @@ final class ActionExecutorTests: XCTestCase {
         revealer: FakeFileRevealer = FakeFileRevealer(),
         root: URL? = nil,
         templatesDirectory: URL? = nil,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        templateCatalog: (any TemplateCatalogProviding)? = nil,
+        beforeCreateCandidate: @escaping @Sendable (URL) -> Void = { _ in },
+        writeChunk: @escaping @Sendable (Int32, UnsafeRawPointer, Int) -> Int = { fd, buffer, count in
+            Darwin.write(fd, buffer, count)
+        }
     ) -> ActionExecutor {
         let base = root ?? FileManager.default.temporaryDirectory
         let templatesURL = templatesDirectory ?? base.appendingPathComponent("Templates", isDirectory: true)
@@ -531,8 +774,10 @@ final class ActionExecutorTests: XCTestCase {
             launcher: launcher,
             fileRevealer: revealer,
             fileManager: fileManager,
-            templateCatalog: SystemTemplateCatalog(fileManager: fileManager),
-            templatesDirectoryURL: templatesURL
+            templateCatalog: templateCatalog ?? SystemTemplateCatalog(fileManager: fileManager),
+            templatesDirectoryURL: templatesURL,
+            beforeCreateCandidate: beforeCreateCandidate,
+            writeChunk: writeChunk
         )
     }
 }
@@ -591,38 +836,83 @@ private final class FakeFileRevealer: FileRevealing, @unchecked Sendable {
     }
 }
 
-private final class CollidingFileManager: FileManager, @unchecked Sendable {
-    private let collisionLock = NSLock()
-    private var didSimulateCollision = false
-    private var recordedCollisionURL: URL?
-    private var recordedCollisionCount = 0
+private final class ForcedCollisionInjector: @unchecked Sendable {
+    private let lock = NSLock()
+    private let maxCollisions: Int
+    private var recordedURLs: [URL] = []
 
-    var simulatedCollisionURL: URL? {
-        collisionLock.lock()
-        defer { collisionLock.unlock() }
-        return recordedCollisionURL
+    init(maxCollisions: Int) {
+        self.maxCollisions = maxCollisions
+    }
+
+    var simulatedCollisionURLs: [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedURLs
     }
 
     var collisionCount: Int {
-        collisionLock.lock()
-        defer { collisionLock.unlock() }
-        return recordedCollisionCount
+        lock.lock()
+        defer { lock.unlock() }
+        return recordedURLs.count
     }
 
-    override func copyItem(at srcURL: URL, to dstURL: URL) throws {
-        collisionLock.lock()
-        let shouldCollide = !didSimulateCollision
+    func maybeCollide(at candidate: URL) {
+        lock.lock()
+        let shouldCollide = recordedURLs.count < maxCollisions
         if shouldCollide {
-            didSimulateCollision = true
-            recordedCollisionURL = dstURL
-            recordedCollisionCount += 1
+            recordedURLs.append(candidate)
         }
-        collisionLock.unlock()
+        lock.unlock()
 
         if shouldCollide {
-            try Data("concurrent creator".utf8).write(to: dstURL, options: .withoutOverwriting)
+            try? Data("concurrent creator".utf8).write(to: candidate, options: .withoutOverwriting)
         }
-        try super.copyItem(at: srcURL, to: dstURL)
+    }
+}
+
+private final class FailingWriteInjector: @unchecked Sendable {
+    private let lock = NSLock()
+    private let failOnCall: Int
+    private let errorCode: Int32
+    private var calls = 0
+
+    init(failOnCall: Int, errorCode: Int32) {
+        self.failOnCall = failOnCall
+        self.errorCode = errorCode
+    }
+
+    var callCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return calls
+    }
+
+    func write(fd: Int32, buffer: UnsafeRawPointer, count: Int) -> Int {
+        lock.lock()
+        calls += 1
+        let currentCall = calls
+        lock.unlock()
+
+        if currentCall >= failOnCall {
+            errno = errorCode
+            return -1
+        }
+        return Darwin.write(fd, buffer, count)
+    }
+}
+
+private final class SwappingTemplateCatalog: TemplateCatalogProviding, @unchecked Sendable {
+    private let onLoad: @Sendable () -> Void
+
+    init(onLoad: @escaping @Sendable () -> Void) {
+        self.onLoad = onLoad
+    }
+
+    func templates(in directory: URL) -> [FileTemplate] {
+        let loaded = FileTemplateCatalog.loadTemplates(templatesDirectory: directory)
+        onLoad()
+        return loaded
     }
 }
 
