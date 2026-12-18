@@ -332,7 +332,7 @@ final class ActionURLCodecTests: XCTestCase {
                 "secret-relative-marker"
             ),
             (
-                makeURL(action: "openInVSCode", token: token, targets: ["/Users/secret-traversal-marker/../etc/passwd"]),
+                makeURL(action: "openInVSCode", token: token, targets: ["/tmp/secret-traversal-marker/../etc/passwd"]),
                 .pathTraversal,
                 "secret-traversal-marker"
             )

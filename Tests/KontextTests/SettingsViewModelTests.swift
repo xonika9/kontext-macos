@@ -777,7 +777,7 @@ final class SettingsViewModelTests: XCTestCase {
 
         XCTAssertFalse(model.isReloadingExtension)
         XCTAssertEqual(model.extensionStatus, .notRegistered)
-        XCTAssertEqual(model.extensionErrorMessage, "Registration failed")
+        XCTAssertEqual(model.extensionErrorMessage, "Couldn't register the Finder extension.")
         XCTAssertEqual(fixture.extensionManager.registerCallCount, 2)
     }
 
@@ -838,7 +838,7 @@ final class SettingsViewModelTests: XCTestCase {
     }
 
     func testExternalErrorsDoNotLeakPathMarkersIntoSettingsUI() async throws {
-        let pathMarker = "/Users/synthetic-user/Library/LaunchAgents/dev.gotacat.Kontext.plist"
+        let pathMarker = "/tmp/synthetic-user/Library/LaunchAgents/dev.gotacat.Kontext.plist"
         let leakedError = StubError(message: "Operation failed at \(pathMarker)")
 
         let fixture = try makeFixture()
@@ -972,9 +972,9 @@ final class SettingsViewModelTests: XCTestCase {
 
     func testIPCTokenPreparationFailureSurfacesSafeMessageSurvivesRefreshAndClearsOnRetry() async throws {
         let fixture = try makeFixture()
-        let secretPath = "/Users/private-user/Library/Application Support/Kontext/.ipc.token.secret.tmp"
+        let secretPath = "/tmp/private-user/Library/Application Support/Kontext/.ipc.token.secret.tmp"
         let secretToken = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
-        fixture.tokenStore.ensureError = IPCTokenStoreError.writeFailed("\(secretPath) token=\(secretToken)")
+        fixture.tokenStore.ensureError = StubError(message: "\(secretPath) token=\(secretToken)")
 
         let model = fixture.makeModel()
         XCTAssertNil(model.ipcTokenErrorMessage)

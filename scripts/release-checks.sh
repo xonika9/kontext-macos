@@ -140,10 +140,6 @@ elif (( hygiene_status != 0 )); then
 fi
 print "no key, token, or local path patterns found"
 
-if [[ "${KONTEXT_RELEASE_SCAN_ONLY:-0}" == "1" ]]; then
-  exit 0
-fi
-
 step "release script tests"
 (cd "$release_repo_root" && python3 scripts/test-release-scripts.py)
 

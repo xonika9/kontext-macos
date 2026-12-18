@@ -579,9 +579,9 @@ final class KontextConfigTests: XCTestCase {
         ])
 
         let externalStore = KontextConfigStore(fileURL: fileURL)
-        let storeA = KontextConfigStore(fileURL: fileURL) {
+        let storeA = KontextConfigStore(fileURL: fileURL, onAfterRenameForTesting: {
             try? externalStore.save(configB)
-        }
+        })
 
         try storeA.save(configA)
 
@@ -776,19 +776,15 @@ final class KontextConfigTests: XCTestCase {
     func testEnsureTokenErrorsExcludePrivatePathsAndPreserveErrorCodes() throws {
         let directory = try makeTempDirectory()
         let writeMarker = "secret-token-write-dir"
-        let readOnlyDir = directory.appendingPathComponent(writeMarker, isDirectory: true)
-        try FileManager.default.createDirectory(at: readOnlyDir, withIntermediateDirectories: true)
-        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: readOnlyDir.path)
-        addTeardownBlock {
-            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: readOnlyDir.path)
-        }
-
-        let unwritableStore = IPCTokenStore(fileURL: readOnlyDir.appendingPathComponent("ipc.token"))
+        // A valid leaf at NAME_MAX makes the UUID-suffixed temporary name too long.
+        let parent = directory.appendingPathComponent(writeMarker, isDirectory: true)
+        let name = "ipc.token" + String(repeating: "x", count: Int(NAME_MAX) - "ipc.token".utf8.count)
+        let unwritableStore = IPCTokenStore(fileURL: parent.appendingPathComponent(name))
         XCTAssertThrowsError(try unwritableStore.ensureToken()) { error in
             guard case .writeFailed(let code) = error as? IPCTokenStoreError else {
                 return XCTFail("Expected IPCTokenStoreError.writeFailed, got \(error)")
             }
-            XCTAssertEqual(code, EACCES)
+            XCTAssertEqual(code, ENAMETOOLONG)
             for representation in [String(describing: error), String(reflecting: error), error.localizedDescription] {
                 XCTAssertFalse(representation.contains(writeMarker))
                 XCTAssertFalse(representation.contains("ipc.token"))

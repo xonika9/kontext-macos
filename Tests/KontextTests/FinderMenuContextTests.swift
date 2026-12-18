@@ -78,7 +78,7 @@ final class FinderMenuContextTests: XCTestCase {
             menuKind: createContext.menuKind,
             selectedItemURLs: freshSelection,
             targetedURL: freshTargeted,
-            isDirectory: { $0 == self.folderURL || $0 == self.parentURL }
+            targetKind: { ($0 == self.folderURL || $0 == self.parentURL) ? .directory : .file }
         )
         XCTAssertEqual(creationDirectory, folderURL)
 

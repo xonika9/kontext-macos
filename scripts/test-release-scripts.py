@@ -1119,6 +1119,7 @@ EOF
         )
 
     def test_build_release_artifacts_atomic_staging_preserves_previous_on_every_failure(self):
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         self.install_dist_app()
         fake_bin = self.prepare_staged_build_stubs()
         base_env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"])
@@ -1138,7 +1139,7 @@ EOF
         artifacts, before = self.make_previous_release_set()
         minimal_bin = self.root / "minimal-bin"
         minimal_bin.mkdir()
-        for tool in ("shasum", "ditto", "mktemp", "install", "rm", "mv", "awk", "date"):
+        for tool in ("git", "shasum", "ditto", "mktemp", "install", "rm", "mv", "awk", "date"):
             resolved = shutil.which(tool)
             if resolved:
                 os.symlink(resolved, minimal_bin / tool)
@@ -1594,7 +1595,7 @@ exec /bin/mv "$@"
 
         fake_bin_path = self.root / "fake-build-bin"
         fake_bin_path.mkdir()
-        shutil.copyfile(self.stub_binaries["arm64"], fake_bin_path / "Kontext")
+        shutil.copyfile(self.stub_binaries["host"], fake_bin_path / "Kontext")
         (fake_bin_path / "Kontext").chmod(0o755)
         shutil.copyfile(self.stub_binaries["appex"], fake_bin_path / "KontextFinderSync")
         (fake_bin_path / "KontextFinderSync").chmod(0o755)
@@ -1940,7 +1941,7 @@ exec /usr/bin/lipo "$@"
         if bin_dir.exists():
             shutil.rmtree(bin_dir)
         bin_dir.mkdir()
-        shutil.copyfile(self.stub_binaries["arm64"], bin_dir / "Kontext")
+        shutil.copyfile(self.stub_binaries["host"], bin_dir / "Kontext")
         (bin_dir / "Kontext").chmod(0o755)
         shutil.copyfile(self.stub_binaries["appex"], bin_dir / "KontextFinderSync")
         (bin_dir / "KontextFinderSync").chmod(0o755)
