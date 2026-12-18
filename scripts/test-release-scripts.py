@@ -1890,7 +1890,7 @@ exec /bin/mv "$@"
         for label, mutate, reason in (
             ("missing appcast", without("appcast.xml"), "missing an entry for: appcast.xml"),
             ("missing dmg", without(self.dmg_name), "missing an entry for: " + self.dmg_name),
-            ("extra", extra, "unexpected extra entry: extra.txt"),
+            ("extra", extra, "unexpected extra entry on line 3"),
             ("duplicate", duplicate, "duplicate entry for: " + self.dmg_name),
             ("malformed", malformed, "malformed entry on line 1"),
             ("wrong digest", wrong_digest, "Checksums do not match the artifacts"),
@@ -1915,6 +1915,161 @@ exec /bin/mv "$@"
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("malformed entry on line 1", result.stderr)
                 self.assertFalse(marker.exists())
+
+    def test_verification_redacts_untrusted_values_and_external_tool_output(self):
+        marker = "SENSITIVE-MARKER-9F8E7D6C"
+
+        def mutate_http_url(directory):
+            xml = self.appcast_xml(directory).replace(
+                'url="https://',
+                f'url="http://example.invalid/{marker}/',
+                1,
+            )
+            self.write_appcast(directory, xml)
+
+        def mutate_non_https_link(directory):
+            xml = self.appcast_xml(directory).replace(
+                "<sparkle:releaseNotesLink>https://github.com/xonika9/kontext-macos/blob/main/CHANGELOG.md</sparkle:releaseNotesLink>",
+                f"<sparkle:releaseNotesLink>ftp://example.invalid/{marker}</sparkle:releaseNotesLink>",
+                1,
+            )
+            self.write_appcast(directory, xml)
+
+        def mutate_length(directory):
+            length = (directory / self.dmg_name).stat().st_size
+            xml = self.appcast_xml(directory).replace(
+                f'length="{length}"', f'length="{marker}"', 1
+            )
+            self.write_appcast(directory, xml)
+
+        def mutate_extra_filename(directory):
+            checksums = directory / "SHA256SUMS"
+            checksums.write_text(
+                checksums.read_text() + "0" * 64 + f"  {marker}.txt\n"
+            )
+
+        def mutate_malformed_checksum(directory):
+            (directory / "SHA256SUMS").write_text(f"{marker}  {self.dmg_name}\n")
+
+        cases = (
+            ("http-url", mutate_http_url, "plain HTTP address"),
+            ("non-https-link", mutate_non_https_link, "link is not HTTPS"),
+            ("length", mutate_length, "does not match disk image size"),
+            ("extra-filename", mutate_extra_filename, "unexpected extra entry on line 3"),
+            ("malformed-checksum", mutate_malformed_checksum, "malformed entry on line 1"),
+        )
+        for label, mutate, reason in cases:
+            for mode, directory, arguments in self.artifact_modes():
+                with self.subTest(case=label, mode=mode):
+                    mutate(directory)
+                    result = self.run_script("verify-release-artifacts.sh", *arguments)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(reason, result.stderr)
+                    self.assertNotIn(marker, result.stdout + result.stderr)
+
+        # Stubbed external verifier stdout/stderr must never leak on failure.
+        original_sign_update = (self.tools / "sign_update").read_text()
+        try:
+            self.write_executable(
+                self.tools / "sign_update",
+                f"#!/bin/zsh\nprint -r -- 'STDOUT-{marker}'\nprint -u2 -r -- 'STDERR-{marker}'\nexit 1\n",
+            )
+            for mode, directory, arguments in self.artifact_modes():
+                with self.subTest(case="sign-update-output", mode=mode):
+                    result = self.run_script("verify-release-artifacts.sh", *arguments)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("published signature", result.stderr)
+                    self.assertNotIn(marker, result.stdout + result.stderr)
+        finally:
+            self.write_executable(self.tools / "sign_update", original_sign_update)
+
+        fake_bin = self.root / "fake-shasum-bin"
+        fake_bin.mkdir()
+        self.write_executable(
+            fake_bin / "shasum",
+            f"#!/bin/sh\necho 'STDOUT-{marker}'\necho 'STDERR-{marker}' >&2\nexit 1\n",
+        )
+        env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"])
+        for mode, directory, arguments in self.artifact_modes():
+            with self.subTest(case="shasum-output", mode=mode):
+                result = self.run_script(
+                    "verify-release-artifacts.sh", *arguments, env=env
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Checksums do not match", result.stderr)
+                self.assertNotIn(marker, result.stdout + result.stderr)
+
+    def test_malformed_signature_fails_before_invoking_external_verifier(self):
+        verifier_ran = self.root / "sign-update-ran"
+        self.write_executable(
+            self.tools / "sign_update",
+            f"#!/bin/zsh\ntouch '{verifier_ran}'\nexit 0\n",
+        )
+        malformed_signatures = (
+            ("plain-text", "invalid-signature-MARKER"),
+            ("option-like", "--verify"),
+            ("32-byte-base64", base64.b64encode(bytes(32)).decode()),
+            ("63-byte-base64", base64.b64encode(bytes(63)).decode()),
+            ("65-byte-base64", base64.b64encode(bytes(65)).decode()),
+            ("invalid-chars", "!" * 86 + "=="),
+            ("embedded-space", TEST_SIGNATURE[:40] + " " + TEST_SIGNATURE[40:]),
+        )
+        for label, bad_signature in malformed_signatures:
+            for mode, directory, arguments in self.artifact_modes():
+                with self.subTest(case=label, mode=mode):
+                    verifier_ran.unlink(missing_ok=True)
+                    self.write_appcast(
+                        directory,
+                        self.appcast_xml(directory, signature=bad_signature),
+                    )
+                    result = self.run_script("verify-release-artifacts.sh", *arguments)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("malformed EdDSA signature", result.stderr)
+                    self.assertNotIn(bad_signature, result.stdout + result.stderr)
+                    self.assertFalse(verifier_ran.exists())
+
+    def test_secret_scan_rejects_pem_keys_and_token_prefixes_in_both_modes(self):
+        secrets = (
+            ("pem-rsa", "-----BEGIN RSA " + "PRIVATE KEY-----"),
+            ("pem-openssh", "-----BEGIN OPENSSH " + "PRIVATE KEY-----"),
+            ("pem-generic", "-----BEGIN " + "PRIVATE KEY-----"),
+            ("ghp", "ghp_" + "A" * 24),
+            ("github-pat", "github_pat_" + "B" * 24),
+            ("sk", "sk-" + "C" * 24),
+            ("sk-proj", "sk-proj-" + "D" * 24),
+            ("aws-akia", "AKIA" + "0123456789ABCDEF"),
+            ("slack", "xoxb-" + "1234567890-abcdef"),
+            ("google-api", "AIza" + "E" * 35),
+        )
+        for label, secret in secrets:
+            for mode, directory, arguments in self.artifact_modes():
+                for location in ("appcast", "release-notes"):
+                    with self.subTest(label=label, mode=mode, location=location):
+                        self.make_artifacts(directory)
+                        if location == "appcast":
+                            appcast = directory / "appcast.xml"
+                            appcast.write_text(
+                                appcast.read_text().replace(
+                                    "</item>",
+                                    f"      <description>{secret}</description>\n    </item>",
+                                    1,
+                                )
+                            )
+                            self.write_checksums(directory)
+                            if mode == "local":
+                                (directory / "RELEASE_NOTES.md").write_text("Fixture notes\n")
+                            artifact_name = "appcast.xml"
+                        else:
+                            (directory / "RELEASE_NOTES.md").write_text(
+                                f"Fixture notes\n{secret}\n"
+                            )
+                            artifact_name = "RELEASE_NOTES.md"
+                        result = self.run_script(
+                            "verify-release-artifacts.sh", *arguments
+                        )
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(artifact_name, result.stderr)
+                        self.assertNotIn(secret, result.stdout + result.stderr)
 
 
 FAKE_APP_SCRIPT = r'''#!/usr/bin/env python3
