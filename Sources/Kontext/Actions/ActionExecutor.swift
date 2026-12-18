@@ -116,6 +116,8 @@ final class ActionExecutor: @unchecked Sendable {
     private let fileManager: FileManager
     private let templateCatalog: any TemplateCatalogProviding
     private let templatesDirectoryURL: URL
+    private let beforeCreateCandidate: @Sendable (URL) -> Void
+    private let writeChunk: @Sendable (Int32, UnsafeRawPointer, Int) -> Int
 
     init(
         vsCodeLocator: any VSCodeLocating = VSCodeLocator(),
@@ -123,7 +125,11 @@ final class ActionExecutor: @unchecked Sendable {
         fileRevealer: any FileRevealing = SystemFileRevealer(),
         fileManager: FileManager = .default,
         templateCatalog: (any TemplateCatalogProviding)? = nil,
-        templatesDirectoryURL: URL = KontextConstants.templatesDirectoryURL()
+        templatesDirectoryURL: URL = KontextConstants.templatesDirectoryURL(),
+        beforeCreateCandidate: @escaping @Sendable (URL) -> Void = { _ in },
+        writeChunk: @escaping @Sendable (Int32, UnsafeRawPointer, Int) -> Int = { fd, buffer, count in
+            Darwin.write(fd, buffer, count)
+        }
     ) {
         self.vsCodeLocator = vsCodeLocator
         self.launcher = launcher
@@ -131,6 +137,8 @@ final class ActionExecutor: @unchecked Sendable {
         self.fileManager = fileManager
         self.templateCatalog = templateCatalog ?? SystemTemplateCatalog(fileManager: fileManager)
         self.templatesDirectoryURL = templatesDirectoryURL
+        self.beforeCreateCandidate = beforeCreateCandidate
+        self.writeChunk = writeChunk
     }
 
     func openInVSCode(targets: [URL]) async throws {
@@ -183,54 +191,171 @@ final class ActionExecutor: @unchecked Sendable {
         return createdURL
     }
 
-    private static let maximumCreationAttempts = 100
+    private static let maximumCollisionRetries = 100
+    private static let copyBufferSize = 64 * 1024
 
     private func createUniqueFile(for template: FileTemplate, in directory: URL) throws -> URL {
-        let customSourceURL: URL?
+        let sourceFD: Int32?
         if template.isBuiltIn {
-            customSourceURL = nil
+            sourceFD = nil
         } else if let sourceURL = template.sourceURL {
-            customSourceURL = sourceURL
+            sourceFD = try Self.openSourceRegularFile(at: sourceURL)
         } else {
             throw ActionExecutorError.creationFailed(directory.path)
         }
+        defer {
+            if let sourceFD {
+                _ = Darwin.close(sourceFD)
+            }
+        }
 
-        var lastCandidate = directory
-        for index in 1...Self.maximumCreationAttempts {
+        let (existingNames, caseSensitive) = existingEntryNames(in: directory)
+        var index = FileTemplateCatalog.nextAvailableIndex(
+            baseName: template.baseName,
+            fileExtension: template.fileExtension,
+            startingAt: 1,
+            existingNames: existingNames,
+            caseSensitive: caseSensitive
+        )
+
+        var collisionRetries = 0
+        while true {
             let candidate = FileTemplateCatalog.candidateURL(
                 in: directory,
                 baseName: template.baseName,
                 fileExtension: template.fileExtension,
                 index: index
             )
-            lastCandidate = candidate
-            do {
-                if let customSourceURL {
-                    try fileManager.copyItem(at: customSourceURL, to: candidate)
-                } else {
-                    try Data().write(to: candidate, options: .withoutOverwriting)
-                }
-                return candidate
-            } catch {
-                guard Self.isFileExistsError(error) else {
+            beforeCreateCandidate(candidate)
+
+            let (destinationFD, errorCode) = Self.openExclusiveDestination(at: candidate)
+            if destinationFD < 0 {
+                guard errorCode == EEXIST else {
                     throw ActionExecutorError.creationFailed(candidate.path)
+                }
+                collisionRetries += 1
+                if collisionRetries > Self.maximumCollisionRetries {
+                    throw ActionExecutorError.creationFailed(candidate.path)
+                }
+                index = FileTemplateCatalog.nextAvailableIndex(
+                    baseName: template.baseName,
+                    fileExtension: template.fileExtension,
+                    startingAt: index + 1,
+                    existingNames: existingNames,
+                    caseSensitive: caseSensitive
+                )
+                continue
+            }
+
+            if let sourceFD, !copyBytes(from: sourceFD, to: destinationFD) {
+                _ = Darwin.close(destinationFD)
+                Self.unlinkFile(at: candidate)
+                throw ActionExecutorError.creationFailed(candidate.path)
+            }
+
+            if Darwin.close(destinationFD) != 0 && errno != EINTR {
+                Self.unlinkFile(at: candidate)
+                throw ActionExecutorError.creationFailed(candidate.path)
+            }
+            return candidate
+        }
+    }
+
+    private func existingEntryNames(in directory: URL) -> (names: Set<String>, caseSensitive: Bool) {
+        let caseSensitive = (try? directory.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?
+            .volumeSupportsCaseSensitiveNames ?? true
+        guard let entries = try? fileManager.contentsOfDirectory(atPath: directory.path) else {
+            return ([], caseSensitive)
+        }
+        if caseSensitive {
+            return (Set(entries), true)
+        }
+        return (Set(entries.map { $0.lowercased() }), false)
+    }
+
+    private static func openSourceRegularFile(at url: URL) throws -> Int32 {
+        let fd: Int32 = url.path.withCString { path in
+            while true {
+                let descriptor = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+                if descriptor >= 0 || errno != EINTR {
+                    return descriptor
                 }
             }
         }
-        throw ActionExecutorError.creationFailed(lastCandidate.path)
+        guard fd >= 0 else {
+            throw ActionExecutorError.creationFailed(url.path)
+        }
+
+        var fileStat = stat()
+        guard Darwin.fstat(fd, &fileStat) == 0,
+              (fileStat.st_mode & S_IFMT) == S_IFREG else {
+            _ = Darwin.close(fd)
+            throw ActionExecutorError.creationFailed(url.path)
+        }
+        return fd
     }
 
-    private static func isFileExistsError(_ error: Error) -> Bool {
-        let nsError = error as NSError
-        if nsError.domain == NSCocoaErrorDomain,
-           nsError.code == CocoaError.Code.fileWriteFileExists.rawValue {
-            return true
+    private static func openExclusiveDestination(at url: URL) -> (fd: Int32, errorCode: Int32) {
+        url.path.withCString { path in
+            while true {
+                let descriptor = Darwin.open(
+                    path,
+                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                    mode_t(0o644)
+                )
+                if descriptor >= 0 {
+                    return (descriptor, 0)
+                }
+                let code = errno
+                if code != EINTR {
+                    return (-1, code)
+                }
+            }
         }
-        if nsError.domain == NSPOSIXErrorDomain,
-           nsError.code == Int(EEXIST) {
-            return true
+    }
+
+    private func copyBytes(from sourceFD: Int32, to destinationFD: Int32) -> Bool {
+        var buffer = [UInt8](repeating: 0, count: Self.copyBufferSize)
+        return buffer.withUnsafeMutableBytes { rawBuffer in
+            guard let baseAddress = rawBuffer.baseAddress else {
+                return false
+            }
+            while true {
+                let bytesRead = Darwin.read(sourceFD, baseAddress, rawBuffer.count)
+                if bytesRead == 0 {
+                    return true
+                }
+                if bytesRead < 0 {
+                    if errno == EINTR {
+                        continue
+                    }
+                    return false
+                }
+
+                var offset = 0
+                while offset < bytesRead {
+                    let written = writeChunk(
+                        destinationFD,
+                        baseAddress.advanced(by: offset),
+                        bytesRead - offset
+                    )
+                    if written < 0 {
+                        if errno == EINTR {
+                            continue
+                        }
+                        return false
+                    }
+                    if written == 0 {
+                        return false
+                    }
+                    offset += written
+                }
+            }
         }
-        return false
+    }
+
+    private static func unlinkFile(at url: URL) {
+        _ = url.path.withCString { Darwin.unlink($0) }
     }
 
     func execute(_ command: KontextCommand) async {

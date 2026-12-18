@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import KontextCore
@@ -204,5 +205,55 @@ final class FileTemplateCatalogTests: XCTestCase {
 
         let templates = FileTemplateCatalog.loadTemplates(templatesDirectory: missing)
         XCTAssertEqual(templates, FileTemplateCatalog.builtInTemplates)
+    }
+
+    func testLoadTemplatesIgnoresFIFOWithoutHanging() throws {
+        let root = try makeTempDirectory()
+        let templatesDirectory = root.appendingPathComponent("Templates", isDirectory: true)
+        try FileManager.default.createDirectory(at: templatesDirectory, withIntermediateDirectories: true)
+
+        let regular = templatesDirectory.appendingPathComponent("Note.md")
+        try Data("# Note".utf8).write(to: regular)
+        let fifo = templatesDirectory.appendingPathComponent("Pipe.md")
+        XCTAssertEqual(fifo.path.withCString { Darwin.mkfifo($0, 0o600) }, 0)
+
+        let templates = FileTemplateCatalog.loadTemplates(templatesDirectory: templatesDirectory)
+        XCTAssertEqual(templates.map(\.id), ["txt", "md", "custom:Note.md"])
+    }
+
+    func testNextAvailableIndexSkipsPast100AndPicksGaps() {
+        let occupied150 = Set((1...150).map {
+            FileTemplateCatalog.candidateName(baseName: "Untitled", fileExtension: "txt", index: $0)
+        })
+        XCTAssertEqual(
+            FileTemplateCatalog.nextAvailableIndex(
+                baseName: "Untitled",
+                fileExtension: "txt",
+                existingNames: occupied150
+            ),
+            151
+        )
+
+        var withGap = occupied150
+        withGap.remove("Untitled 107.txt")
+        XCTAssertEqual(
+            FileTemplateCatalog.nextAvailableIndex(
+                baseName: "Untitled",
+                fileExtension: "txt",
+                existingNames: withGap
+            ),
+            107
+        )
+
+        let lowercasedOccupied = Set(occupied150.map { $0.lowercased() })
+        XCTAssertEqual(
+            FileTemplateCatalog.nextAvailableIndex(
+                baseName: "Untitled",
+                fileExtension: "txt",
+                existingNames: lowercasedOccupied,
+                caseSensitive: false
+            ),
+            151
+        )
     }
 }

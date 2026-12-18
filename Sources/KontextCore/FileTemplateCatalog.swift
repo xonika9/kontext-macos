@@ -109,15 +109,47 @@ public enum FileTemplateCatalog {
         templates.first { $0.id == id }
     }
 
+    public static func candidateName(
+        baseName: String,
+        fileExtension: String,
+        index: Int
+    ) -> String {
+        let stem = index <= 1 ? baseName : "\(baseName) \(index)"
+        return fileExtension.isEmpty ? stem : "\(stem).\(fileExtension)"
+    }
+
     public static func candidateURL(
         in directory: URL,
         baseName: String,
         fileExtension: String,
         index: Int
     ) -> URL {
-        let stem = index <= 1 ? baseName : "\(baseName) \(index)"
-        let candidateName = fileExtension.isEmpty ? stem : "\(stem).\(fileExtension)"
-        return directory.appendingPathComponent(candidateName, isDirectory: false)
+        directory.appendingPathComponent(
+            candidateName(baseName: baseName, fileExtension: fileExtension, index: index),
+            isDirectory: false
+        )
+    }
+
+    public static func nextAvailableIndex(
+        baseName: String,
+        fileExtension: String,
+        startingAt startIndex: Int = 1,
+        existingNames: Set<String>,
+        caseSensitive: Bool = true
+    ) -> Int {
+        var index = max(1, startIndex)
+        while true {
+            let name = candidateName(
+                baseName: baseName,
+                fileExtension: fileExtension,
+                index: index
+            )
+            let lookupKey = caseSensitive ? name : name.lowercased()
+            if !existingNames.contains(lookupKey) {
+                return index
+            }
+            index += 1
+        }
     }
 
     public static func nextAvailableURL(
