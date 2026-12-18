@@ -14,8 +14,7 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
     private let stateLock = NSLock()
     private let configStore = KontextConfigStore()
     private let templateCache = TemplateCache()
-    private var lastMenuKind: MenuKind = .items
-    private var lastTemplatesSnapshot: [FileTemplate] = []
+    private let menuContextStore = FinderMenuContextStore()
     private var cachedVSCodeIconPath: String?
     private var cachedVSCodeIcon: NSImage?
     private var configObserver: NSObjectProtocol?
@@ -43,7 +42,6 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
         configStore.invalidateCacheStamp()
         templateCache.invalidate()
         stateLock.withLock {
-            lastTemplatesSnapshot = []
             cachedVSCodeIconPath = nil
             cachedVSCodeIcon = nil
         }
@@ -79,40 +77,60 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
             entry.id == .createFile && entry.isEnabled
         }
         let templates = createFileEnabled ? templateCache.loadTemplates() : []
+        let openInVSCodeEnabled = config.actions.contains { entry in
+            entry.id == .openInVSCode && entry.isEnabled
+        }
+        let vsCodeAppURL = openInVSCodeEnabled ? Self.vsCodeApplicationURL() : nil
 
-        stateLock.withLock {
-            lastMenuKind = mappedKind
-            lastTemplatesSnapshot = templates
+        let visibleActions: [(ActionEntry, ActionDescriptor)] = config.actions.compactMap { entry in
+            guard entry.isEnabled,
+                  let descriptor = KontextAction.descriptor(for: entry.id),
+                  descriptor.supportedContexts.contains(mappedKind) else {
+                return nil
+            }
+            switch entry.id {
+            case .copyPath:
+                return (entry, descriptor)
+            case .openInVSCode:
+                return vsCodeAppURL != nil ? (entry, descriptor) : nil
+            case .createFile:
+                return !templates.isEmpty ? (entry, descriptor) : nil
+            }
+        }
+
+        guard !visibleActions.isEmpty,
+              let registration = menuContextStore.registerMenu(
+                menuKind: mappedKind,
+                templateIDs: createFileEnabled ? templates.map(\.id) : []
+              ) else {
+            return nil
         }
 
         let bundle = Bundle(for: KontextFinderSync.self)
         let menu = NSMenu(title: "Kontext")
 
-        for entry in config.actions where entry.isEnabled {
-            guard let descriptor = KontextAction.descriptor(for: entry.id),
-                  descriptor.supportedContexts.contains(mappedKind) else {
-                continue
-            }
-
+        for (entry, descriptor) in visibleActions {
             switch entry.id {
             case .copyPath:
                 let title = localized(descriptor.localizationKey, bundle: bundle)
                 let item = makeItem(
                     title: title,
                     image: symbolImage(named: descriptor.symbolName),
-                    action: #selector(copyPathAction(_:))
+                    action: #selector(copyPathAction(_:)),
+                    tag: registration.copyPathTag
                 )
                 menu.addItem(item)
 
             case .openInVSCode:
-                guard let appURL = Self.vsCodeApplicationURL() else {
+                guard let appURL = vsCodeAppURL else {
                     continue
                 }
                 let title = localized(descriptor.localizationKey, bundle: bundle)
                 let item = makeItem(
                     title: title,
                     image: vsCodeMenuImage(for: appURL),
-                    action: #selector(openInVSCodeAction(_:))
+                    action: #selector(openInVSCodeAction(_:)),
+                    tag: registration.openInVSCodeTag
                 )
                 menu.addItem(item)
 
@@ -128,13 +146,13 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
                 )
                 let submenu = NSMenu(title: title)
                 let templateImage = symbolImage(named: Self.templateSymbolName)
-                for (index, template) in templates.enumerated() {
+                for (template, registeredTemplate) in zip(templates, registration.templateItems) {
                     let templateTitle = localizedTemplateTitle(template, bundle: bundle)
                     let subItem = makeItem(
                         title: templateTitle,
                         image: templateImage,
                         action: #selector(createFileAction(_:)),
-                        tag: index
+                        tag: registeredTemplate.tag
                     )
                     submenu.addItem(subItem)
                 }
@@ -151,8 +169,12 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
 
     // MARK: - Actions
 
-    @objc func copyPathAction(_: AnyObject?) {
-        let targets = currentTargets()
+    @objc func copyPathAction(_ sender: AnyObject?) {
+        guard let menuItem = sender as? NSMenuItem,
+              let context = menuContextStore.resolve(tag: menuItem.tag, expectedAction: .copyPath) else {
+            return
+        }
+        let targets = currentTargets(for: context.menuKind)
         guard !targets.isEmpty else {
             return
         }
@@ -162,8 +184,12 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
         pasteboard.setString(text, forType: .string)
     }
 
-    @objc func openInVSCodeAction(_: AnyObject?) {
-        let targets = currentTargets()
+    @objc func openInVSCodeAction(_ sender: AnyObject?) {
+        guard let menuItem = sender as? NSMenuItem,
+              let context = menuContextStore.resolve(tag: menuItem.tag, expectedAction: .openInVSCode) else {
+            return
+        }
+        let targets = currentTargets(for: context.menuKind)
         guard !targets.isEmpty, let token = IPCTokenStore().readToken() else {
             return
         }
@@ -177,22 +203,15 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
     }
 
     @objc func createFileAction(_ sender: AnyObject?) {
-        guard let menuItem = sender as? NSMenuItem else {
-            return
-        }
-        let selection: (MenuKind, FileTemplate)? = stateLock.withLock {
-            guard lastTemplatesSnapshot.indices.contains(menuItem.tag) else {
-                return nil
-            }
-            return (lastMenuKind, lastTemplatesSnapshot[menuItem.tag])
-        }
-        guard let (menuKind, template) = selection else {
+        guard let menuItem = sender as? NSMenuItem,
+              let context = menuContextStore.resolve(tag: menuItem.tag, expectedAction: .createFile),
+              let templateID = context.templateID else {
             return
         }
 
         let controller = FIFinderSyncController.default()
         guard let directoryURL = SelectionResolver.resolveCreationDirectory(
-            menuKind: menuKind,
+            menuKind: context.menuKind,
             selectedItemURLs: controller.selectedItemURLs() ?? [],
             targetedURL: controller.targetedURL()
         ), let token = IPCTokenStore().readToken() else {
@@ -201,7 +220,7 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
         let command = KontextCommand(
             action: .createFile,
             targets: [directoryURL],
-            templateID: template.id,
+            templateID: templateID,
             token: token
         )
         dispatch(command)
@@ -209,9 +228,7 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
 
     // MARK: - Helpers
 
-    private func currentTargets() -> [URL] {
-        let menuKind = stateLock.withLock { lastMenuKind }
-
+    private func currentTargets(for menuKind: MenuKind) -> [URL] {
         let controller = FIFinderSyncController.default()
         return SelectionResolver.resolveTargets(
             menuKind: menuKind,

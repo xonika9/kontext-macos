@@ -49,4 +49,40 @@ final class FinderSyncSafetyTests: XCTestCase {
             "Untargeted NSWorkspace.shared.open(url) leaks ipc.token to arbitrary kontext:// scheme handlers"
         )
     }
+
+    func testFinderSyncUsesXPCSafeTagsWithoutRepresentedObjectOrSharedMenuState() throws {
+        let testFile = URL(fileURLWithPath: #filePath)
+        let repoRoot = testFile
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let finderSyncURL = repoRoot.appendingPathComponent("Sources/KontextFinderSync/FinderSync.swift")
+        let source = try String(contentsOf: finderSyncURL, encoding: .utf8)
+
+        let codeLines = source
+            .components(separatedBy: .newlines)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+            .joined(separator: "\n")
+
+        XCTAssertFalse(
+            codeLines.contains("representedObject"),
+            "FinderSync menu items must only use XPC-safe fields, never representedObject"
+        )
+        XCTAssertFalse(
+            codeLines.contains("lastMenuKind"),
+            "FinderSync must bind menu actions to originating snapshots instead of shared lastMenuKind"
+        )
+        XCTAssertFalse(
+            codeLines.contains("lastTemplatesSnapshot"),
+            "FinderSync must bind template actions to originating snapshots instead of shared lastTemplatesSnapshot"
+        )
+        XCTAssertTrue(
+            codeLines.contains("case .contextualMenuForSidebar:\n            return nil"),
+            "FinderSync must keep sidebar menus returning nil"
+        )
+        XCTAssertTrue(
+            codeLines.contains("menuContextStore.registerMenu(") && codeLines.contains("menuContextStore.resolve("),
+            "FinderSync must register and resolve menu action contexts via FinderMenuContextStore"
+        )
+    }
 }
