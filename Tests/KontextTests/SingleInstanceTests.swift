@@ -90,6 +90,50 @@ final class InstanceLockTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: lockURL.path))
         follower.release()
     }
+
+    func testAcquireCreatesSupportDirectoryWith0700WithoutModifyingParentPermissions() throws {
+        let parent = directory.appendingPathComponent("Parent", isDirectory: true)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: parent.path)
+
+        let supportDir = parent.appendingPathComponent("Kontext", isDirectory: true)
+        let nestedLockURL = supportDir.appendingPathComponent("instance.lock", isDirectory: false)
+        let lock = InstanceLock(url: nestedLockURL)
+
+        let previousMask = umask(0o000)
+        defer { umask(previousMask) }
+
+        XCTAssertTrue(try lock.acquire())
+        defer { lock.release() }
+
+        let parentMode = (try FileManager.default.attributesOfItem(atPath: parent.path)[.posixPermissions] as? NSNumber)?.uint16Value
+        let supportMode = (try FileManager.default.attributesOfItem(atPath: supportDir.path)[.posixPermissions] as? NSNumber)?.uint16Value
+        let lockMode = (try FileManager.default.attributesOfItem(atPath: nestedLockURL.path)[.posixPermissions] as? NSNumber)?.uint16Value
+
+        XCTAssertEqual(parentMode, 0o755, "Parent directory permissions must not be modified")
+        XCTAssertEqual(supportMode, 0o700, "Freshly created support directory must be 0700")
+        XCTAssertEqual(lockMode, 0o600, "Lock file must be 0600")
+    }
+
+    func testSymlinkSupportDirectoryIsRejectedWithoutTouchingTarget() throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let victimDir = directory.appendingPathComponent("victim", isDirectory: true)
+        try FileManager.default.createDirectory(at: victimDir, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: victimDir.path)
+
+        let symlinkDir = directory.appendingPathComponent("Kontext", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: victimDir)
+
+        let lock = InstanceLock(url: symlinkDir.appendingPathComponent("instance.lock"))
+        XCTAssertThrowsError(try lock.acquire()) { error in
+            XCTAssertEqual(error as? InstanceLock.Failure, .unavailableLockFile)
+        }
+        XCTAssertFalse(lock.isHeld)
+
+        let victimMode = (try FileManager.default.attributesOfItem(atPath: victimDir.path)[.posixPermissions] as? NSNumber)?.uint16Value
+        XCTAssertEqual(victimMode, 0o755, "Symlink target directory permissions must not be changed")
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: victimDir.path).isEmpty)
+    }
 }
 
 final class InstanceIdentityTests: XCTestCase {

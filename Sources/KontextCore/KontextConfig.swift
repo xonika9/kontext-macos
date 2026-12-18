@@ -85,6 +85,7 @@ private struct RawActionEntry: Decodable {
 }
 
 public enum KontextConfigStoreError: Error, Equatable, Sendable {
+    case writeFailed(Int32)
     case atomicReplaceFailed(Int32)
 }
 
@@ -97,6 +98,7 @@ public final class KontextConfigStore: @unchecked Sendable {
 
     private let fileURL: URL
     private let fileManager: FileManager
+    private let tempNameGenerator: @Sendable () -> String
     private let lock = NSLock()
     private var cachedConfig: KontextConfig?
     private var cachedStamp: FileStamp?
@@ -104,6 +106,17 @@ public final class KontextConfigStore: @unchecked Sendable {
     public init(fileURL: URL = KontextConstants.configFileURL(), fileManager: FileManager = .default) {
         self.fileURL = fileURL
         self.fileManager = fileManager
+        self.tempNameGenerator = { UUID().uuidString }
+    }
+
+    init(
+        fileURL: URL = KontextConstants.configFileURL(),
+        fileManager: FileManager = .default,
+        tempNameGenerator: @escaping @Sendable () -> String
+    ) {
+        self.fileURL = fileURL
+        self.fileManager = fileManager
+        self.tempNameGenerator = tempNameGenerator
     }
 
     /// Unconditionally reads and decodes the config file. Throws on missing or malformed files.
@@ -144,29 +157,56 @@ public final class KontextConfigStore: @unchecked Sendable {
         }
     }
 
-    /// Writes the config atomically via a temp file in the same directory and a POSIX rename.
+    /// Writes the config atomically via an exclusive `0o600` temp file in the validated directory and a POSIX rename.
     public func save(_ config: KontextConfig) throws {
         try lock.withLock {
-            let directory = fileURL.deletingLastPathComponent()
-            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
-
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(config)
 
-            let tempURL = directory.appendingPathComponent(
-                ".\(fileURL.lastPathComponent).\(UUID().uuidString).tmp",
-                isDirectory: false
+            let directory = fileURL.deletingLastPathComponent()
+            let dirDescriptor = try KontextConstants.openOrCreatePrivateDirectory(
+                at: directory,
+                fileManager: fileManager
             )
-            do {
-                try data.write(to: tempURL, options: [])
-                if rename(tempURL.path, fileURL.path) != 0 {
-                    throw KontextConfigStoreError.atomicReplaceFailed(errno)
-                }
-            } catch {
-                try? fileManager.removeItem(at: tempURL)
-                throw error
+            defer { close(dirDescriptor) }
+
+            let fileName = fileURL.lastPathComponent
+            let tempName = ".\(fileName).\(tempNameGenerator()).tmp"
+            let fileDescriptor = openat(
+                dirDescriptor,
+                tempName,
+                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                0o600
+            )
+            guard fileDescriptor >= 0 else {
+                throw KontextConfigStoreError.writeFailed(errno)
             }
+
+            var shouldRemoveTemp = true
+            defer {
+                if shouldRemoveTemp {
+                    unlinkat(dirDescriptor, tempName, 0)
+                }
+            }
+
+            var writeError: Int32?
+            if fchmod(fileDescriptor, 0o600) != 0 {
+                writeError = errno
+            } else if !KontextConstants.writeAll(data, to: fileDescriptor) {
+                writeError = errno
+            }
+            if close(fileDescriptor) != 0, writeError == nil {
+                writeError = errno
+            }
+            if let writeError {
+                throw KontextConfigStoreError.writeFailed(writeError)
+            }
+
+            if renameat(dirDescriptor, tempName, dirDescriptor, fileName) != 0 {
+                throw KontextConfigStoreError.atomicReplaceFailed(errno)
+            }
+            shouldRemoveTemp = false
 
             cachedConfig = config
             cachedStamp = fileStamp()

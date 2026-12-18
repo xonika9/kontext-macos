@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import KontextCore
@@ -172,6 +173,122 @@ final class KontextConfigTests: XCTestCase {
         try writer.save(second)
 
         XCTAssertEqual(store.loadCached(), second)
+    }
+
+    func testSaveCreatesLeafSupportDirectoryWith0700And0600ConfigWithoutChangingParentPermissions() throws {
+        let root = try makeTempDirectory()
+        let parent = root.appendingPathComponent("Parent", isDirectory: true)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: parent.path)
+
+        let supportDir = parent.appendingPathComponent("Kontext", isDirectory: true)
+        let fileURL = supportDir.appendingPathComponent("config.json", isDirectory: false)
+        let store = KontextConfigStore(fileURL: fileURL)
+
+        let previousMask = umask(0o000)
+        defer { umask(previousMask) }
+
+        try store.save(.default)
+
+        let parentMode = (try FileManager.default.attributesOfItem(atPath: parent.path)[.posixPermissions] as? NSNumber)?.uint16Value
+        let supportMode = (try FileManager.default.attributesOfItem(atPath: supportDir.path)[.posixPermissions] as? NSNumber)?.uint16Value
+        let configMode = (try FileManager.default.attributesOfItem(atPath: fileURL.path)[.posixPermissions] as? NSNumber)?.uint16Value
+
+        XCTAssertEqual(parentMode, 0o755, "Parent directory permissions must not be modified")
+        XCTAssertEqual(supportMode, 0o700, "Freshly created support directory must be 0700 even under permissive umask")
+        XCTAssertEqual(configMode, 0o600, "Saved config file must be 0600 even under permissive umask")
+    }
+
+    func testSaveRejectsSymlinkedSupportDirectoryWithoutModifyingTarget() throws {
+        let root = try makeTempDirectory()
+        let targetDir = root.appendingPathComponent("target", isDirectory: true)
+        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: targetDir.path)
+        let sentinel = targetDir.appendingPathComponent("sentinel.txt")
+        try Data("keep".utf8).write(to: sentinel)
+
+        let symlinkDir = root.appendingPathComponent("Kontext", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: targetDir)
+
+        let store = KontextConfigStore(fileURL: symlinkDir.appendingPathComponent("config.json"))
+        XCTAssertThrowsError(try store.save(.default)) { error in
+            XCTAssertEqual(error as? KontextPrivateDirectoryError, .invalidDirectory)
+        }
+
+        let targetMode = (try FileManager.default.attributesOfItem(atPath: targetDir.path)[.posixPermissions] as? NSNumber)?.uint16Value
+        XCTAssertEqual(targetMode, 0o755, "Symlink target permissions must not be modified")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: targetDir.path), ["sentinel.txt"])
+        XCTAssertEqual(try String(contentsOf: sentinel, encoding: .utf8), "keep")
+    }
+
+    func testSaveRejectsTempNameCollisionAndPreservesExistingConfig() throws {
+        let root = try makeTempDirectory()
+        let supportDir = root.appendingPathComponent("Kontext", isDirectory: true)
+        let fileURL = supportDir.appendingPathComponent("config.json", isDirectory: false)
+
+        var original = KontextConfig.default
+        original.actions[0].isEnabled = false
+        let initialStore = KontextConfigStore(fileURL: fileURL)
+        try initialStore.save(original)
+
+        let collidingTemp = supportDir.appendingPathComponent(".config.json.fixed-collision.tmp", isDirectory: false)
+        try Data("preexisting-temp".utf8).write(to: collidingTemp)
+
+        var updated = KontextConfig.default
+        updated.actions[1].isEnabled = false
+        let collidingStore = KontextConfigStore(
+            fileURL: fileURL,
+            tempNameGenerator: { "fixed-collision" }
+        )
+
+        XCTAssertThrowsError(try collidingStore.save(updated)) { error in
+            XCTAssertEqual(error as? KontextConfigStoreError, .writeFailed(EEXIST))
+        }
+
+        XCTAssertEqual(try initialStore.load(), original, "Existing config.json must remain untouched on temp collision")
+        XCTAssertEqual(
+            try String(contentsOf: collidingTemp, encoding: .utf8),
+            "preexisting-temp",
+            "Pre-existing colliding temp file must not be overwritten or unlinked"
+        )
+    }
+
+    func testEnsureTokenCreatesLeafSupportDirectoryWith0700AndRejectsSymlink() throws {
+        let root = try makeTempDirectory()
+        let parent = root.appendingPathComponent("Parent", isDirectory: true)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: parent.path)
+
+        let supportDir = parent.appendingPathComponent("Kontext", isDirectory: true)
+        let tokenURL = supportDir.appendingPathComponent("ipc.token", isDirectory: false)
+        let store = IPCTokenStore(fileURL: tokenURL)
+
+        let previousMask = umask(0o000)
+        defer { umask(previousMask) }
+
+        let token = try store.ensureToken()
+        XCTAssertTrue(IPCTokenStore.isValidToken(token))
+
+        let parentMode = (try FileManager.default.attributesOfItem(atPath: parent.path)[.posixPermissions] as? NSNumber)?.uint16Value
+        let supportMode = (try FileManager.default.attributesOfItem(atPath: supportDir.path)[.posixPermissions] as? NSNumber)?.uint16Value
+        let tokenMode = (try FileManager.default.attributesOfItem(atPath: tokenURL.path)[.posixPermissions] as? NSNumber)?.uint16Value
+        XCTAssertEqual(parentMode, 0o755)
+        XCTAssertEqual(supportMode, 0o700)
+        XCTAssertEqual(tokenMode, 0o600)
+
+        let victimDir = root.appendingPathComponent("victim", isDirectory: true)
+        try FileManager.default.createDirectory(at: victimDir, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: victimDir.path)
+        let symlinkDir = root.appendingPathComponent("symlink-support", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: victimDir)
+
+        let symlinkStore = IPCTokenStore(fileURL: symlinkDir.appendingPathComponent("ipc.token"))
+        XCTAssertThrowsError(try symlinkStore.ensureToken()) { error in
+            XCTAssertEqual(error as? KontextPrivateDirectoryError, .invalidDirectory)
+        }
+        let victimMode = (try FileManager.default.attributesOfItem(atPath: victimDir.path)[.posixPermissions] as? NSNumber)?.uint16Value
+        XCTAssertEqual(victimMode, 0o755)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: victimDir.path).isEmpty)
     }
 
     // MARK: - IPCTokenStore
