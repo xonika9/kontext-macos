@@ -67,21 +67,21 @@ Kontext is a native macOS 26 menu-bar application and Finder Sync extension that
 ### Acceptance Examples
 
 - AE1. Covers R1.
-  - **Given:** Finder window open at `/Users/xonika/Documents/projects`, with folder `agent-skills` right-clicked (`selectedItemURLs = ["/Users/xonika/Documents/projects/agent-skills"]`, `targetedURL = "/Users/xonika/Documents/projects"`).
+  - **Given:** Finder window open at `/Users/example/Documents/projects`, with folder `agent-skills` right-clicked (`selectedItemURLs = ["/Users/example/Documents/projects/agent-skills"]`, `targetedURL = "/Users/example/Documents/projects"`).
   - **When:** User triggers Copy Path.
-  - **Then:** Clipboard contains `/Users/xonika/Documents/projects/agent-skills` (not `/Users/xonika/Documents/projects`).
+  - **Then:** Clipboard contains `/Users/example/Documents/projects/agent-skills` (not `/Users/example/Documents/projects`).
 - AE2. Covers R1.
-  - **Given:** Finder window open at `/Users/xonika/Documents/projects/agent-skills`, with file `README.md` right-clicked.
+  - **Given:** Finder window open at `/Users/example/Documents/projects/agent-skills`, with file `README.md` right-clicked.
   - **When:** User triggers Copy Path.
-  - **Then:** Clipboard contains `/Users/xonika/Documents/projects/agent-skills/README.md`.
+  - **Then:** Clipboard contains `/Users/example/Documents/projects/agent-skills/README.md`.
 - AE3. Covers R2.
-  - **Given:** Finder window open at `/Users/xonika/Documents/projects/agent-skills`, user right-clicks empty background space (`selectedItemURLs` empty, `targetedURL = "/Users/xonika/Documents/projects/agent-skills"`).
+  - **Given:** Finder window open at `/Users/example/Documents/projects/agent-skills`, user right-clicks empty background space (`selectedItemURLs` empty, `targetedURL = "/Users/example/Documents/projects/agent-skills"`).
   - **When:** User triggers Copy Path.
-  - **Then:** Clipboard contains `/Users/xonika/Documents/projects/agent-skills`.
+  - **Then:** Clipboard contains `/Users/example/Documents/projects/agent-skills`.
 - AE4. Covers R3.
   - **Given:** Visual Studio Code is installed at `/Applications/Visual Studio Code.app` and user right-clicks `agent-skills`.
   - **When:** User triggers Open in VS Code from the top-level context menu.
-  - **Then:** Visual Studio Code becomes frontmost with `/Users/xonika/Documents/projects/agent-skills` opened.
+  - **Then:** Visual Studio Code becomes frontmost with `/Users/example/Documents/projects/agent-skills` opened.
 - AE5. Covers R4, R5.
   - **Given:** User enables New File in Settings and triggers New File → Markdown inside a folder already containing `Untitled.md`.
   - **When:** Host creates the file.
