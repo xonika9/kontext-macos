@@ -131,12 +131,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         )
     }
 
-    private func scheduleUpdaterStartup() {
+    enum UpdaterConfigurationStatus: Equatable {
+        case unconfigured
+        case valid
+        case invalid
+    }
+
+    func scheduleUpdaterStartup(info: [String: Any] = Bundle.main.infoDictionary ?? [:]) {
         guard !isTerminating, updater == nil, updaterStartup == nil else {
             return
         }
-        guard Self.isUpdaterConfigured(info: Bundle.main.infoDictionary ?? [:]) else {
+        switch Self.updaterConfigurationStatus(info: info) {
+        case .unconfigured:
             return
+        case .invalid:
+            updates.startupFailed()
+            return
+        case .valid:
+            break
         }
         updates.beginPreparing()
         updaterStartup = Task { @MainActor [weak self] in
@@ -178,9 +190,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         NSApplication.shared.mainMenu = makeMainMenu()
     }
 
+    static func updaterConfigurationStatus(info: [String: Any]) -> UpdaterConfigurationStatus {
+        let rawFeedURL = info["SUFeedURL"]
+        let rawPublicKey = info["SUPublicEDKey"]
+
+        if rawFeedURL == nil && rawPublicKey == nil {
+            return .unconfigured
+        }
+
+        guard let feedURL = rawFeedURL as? String,
+              let publicKey = rawPublicKey as? String,
+              isValidFeedURL(feedURL),
+              isValidEdDSAPublicKey(publicKey) else {
+            return .invalid
+        }
+
+        return .valid
+    }
+
     static func isUpdaterConfigured(info: [String: Any]) -> Bool {
-        guard let feedURL = info["SUFeedURL"] as? String, !feedURL.isEmpty,
-              let publicKey = info["SUPublicEDKey"] as? String, !publicKey.isEmpty else {
+        updaterConfigurationStatus(info: info) == .valid
+    }
+
+    private static func isValidFeedURL(_ rawValue: String) -> Bool {
+        guard !rawValue.isEmpty,
+              rawValue.unicodeScalars.allSatisfy({
+                  !CharacterSet.whitespacesAndNewlines.contains($0) &&
+                  !CharacterSet.controlCharacters.contains($0)
+              }),
+              let components = URLComponents(string: rawValue),
+              components.url != nil,
+              components.scheme?.lowercased() == "https",
+              let host = components.host,
+              !host.isEmpty else {
+            return false
+        }
+        return true
+    }
+
+    private static func isValidEdDSAPublicKey(_ rawValue: String) -> Bool {
+        guard let keyData = Data(base64Encoded: rawValue),
+              keyData.count == 32 else {
             return false
         }
         return true
