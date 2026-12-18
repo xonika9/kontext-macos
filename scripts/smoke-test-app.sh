@@ -734,8 +734,132 @@ done < "$macho_candidates_file"
 rm -f "$macho_candidates_file"
 macho_candidates_file=
 
-nm -u "$appex_executable" 2>/dev/null | grep -q '_NSExtensionMain' \
-  || fail "FinderSync executable does not import _NSExtensionMain: $appex_executable"
+python3 - "$executable" "$appex_executable" <<'PY' || exit 1
+import subprocess
+import sys
+
+host_exec, appex_exec = sys.argv[1:3]
+
+
+def reject(message):
+    print(message, file=sys.stderr)
+    sys.exit(1)
+
+
+def run_tool(args, description):
+    try:
+        result = subprocess.run(args, text=True, capture_output=True)
+    except OSError as error:
+        reject(f"Could not {description}: {error}")
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip()
+        suffix = f": {detail}" if detail else ""
+        reject(f"Could not {description} (exit {result.returncode}){suffix}")
+    return result.stdout
+
+
+def parse_rpaths(output):
+    rpaths = []
+    current_cmd = None
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if line.startswith("Load command "):
+            current_cmd = None
+        elif line.startswith("cmd "):
+            current_cmd = line.split(None, 1)[1].strip()
+        elif current_cmd == "LC_RPATH" and line.startswith("path "):
+            value = line[len("path "):].strip()
+            offset_index = value.rfind(" (offset ")
+            if offset_index != -1 and value.endswith(")"):
+                value = value[:offset_index]
+            rpaths.append(value)
+    return rpaths
+
+
+def parse_linked_libraries(output):
+    libraries = []
+    for raw_line in output.splitlines():
+        if not raw_line or not raw_line[0].isspace():
+            continue
+        entry = raw_line.strip()
+        compat_index = entry.find(" (compatibility version ")
+        if compat_index != -1:
+            entry = entry[:compat_index]
+        if entry:
+            libraries.append(entry)
+    return libraries
+
+
+def links_sparkle(libraries):
+    return any("Sparkle.framework" in lib for lib in libraries)
+
+
+def is_forbidden_appex_rpath(rpath):
+    normalized = rpath.rstrip("/")
+    return normalized == "@executable_path/../Frameworks" or "sparkle" in rpath.lower()
+
+
+host_rpaths = parse_rpaths(
+    run_tool(
+        ["otool", "-l", host_exec],
+        f"inspect Mach-O load commands of host executable: {host_exec}",
+    )
+)
+if "@executable_path/../Frameworks" not in host_rpaths:
+    reject(
+        "Host executable must declare LC_RPATH @executable_path/../Frameworks: "
+        f"{host_exec}"
+    )
+
+host_libraries = parse_linked_libraries(
+    run_tool(
+        ["otool", "-L", host_exec],
+        f"inspect linked libraries of host executable: {host_exec}",
+    )
+)
+if not links_sparkle(host_libraries):
+    reject(f"Host executable must link Sparkle.framework: {host_exec}")
+
+appex_rpaths = parse_rpaths(
+    run_tool(
+        ["otool", "-l", appex_exec],
+        f"inspect Mach-O load commands of FinderSync executable: {appex_exec}",
+    )
+)
+forbidden_rpaths = [rpath for rpath in appex_rpaths if is_forbidden_appex_rpath(rpath)]
+if forbidden_rpaths:
+    reject(
+        "FinderSync executable must not carry forbidden rpath "
+        f"({', '.join(forbidden_rpaths)}): {appex_exec}"
+    )
+
+appex_libraries = parse_linked_libraries(
+    run_tool(
+        ["otool", "-L", appex_exec],
+        f"inspect linked libraries of FinderSync executable: {appex_exec}",
+    )
+)
+if links_sparkle(appex_libraries):
+    reject(f"FinderSync executable must not link Sparkle.framework: {appex_exec}")
+
+appex_symbols = [
+    line.strip()
+    for line in run_tool(
+        ["nm", "-u", appex_exec],
+        f"inspect undefined symbols of FinderSync executable: {appex_exec}",
+    ).splitlines()
+    if line.strip()
+]
+if "_NSExtensionMain" not in appex_symbols:
+    reject(f"FinderSync executable does not import _NSExtensionMain: {appex_exec}")
+
+forbidden_symbols = [sym for sym in appex_symbols if "NSAppleScript" in sym]
+if forbidden_symbols:
+    reject(
+        "FinderSync executable must not reference NSAppleScript "
+        f"({', '.join(forbidden_symbols)}): {appex_exec}"
+    )
+PY
 
 entitlements_file=$(mktemp "${TMPDIR:-/tmp}/kontext-entitlements.XXXXXX")
 codesign -d --entitlements :- "$appex_path" > "$entitlements_file" 2>/dev/null \
