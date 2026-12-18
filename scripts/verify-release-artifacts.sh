@@ -4,10 +4,18 @@ set -euo pipefail
 
 source "${0:A:h}/release-metadata.sh"
 
-(( $# <= 1 )) || fail "Usage: scripts/verify-release-artifacts.sh [artifact-directory]"
 require_release_notes=1
+force_release_notes=0
+if (( $# >= 1 )) && [[ "$1" == "--require-release-notes" ]]; then
+  force_release_notes=1
+  shift
+fi
+
+(( $# <= 1 )) || fail "Usage: scripts/verify-release-artifacts.sh [--require-release-notes] [artifact-directory]"
 if (( $# == 1 )); then
-  require_release_notes=0
+  if (( ! force_release_notes )); then
+    require_release_notes=0
+  fi
   release_dir=${1:A}
   dmg_path="$release_dir/$dmg_name"
   appcast_path="$release_dir/appcast.xml"
@@ -20,6 +28,9 @@ fi
 [[ -f "$checksums_path" ]] || fail "Checksums are missing: $checksums_path"
 text_artifacts=("$appcast_path" "$checksums_path")
 if [[ -f "$release_notes_path" ]]; then
+  if (( require_release_notes )) && [[ ! -s "$release_notes_path" ]]; then
+    fail "Release notes are empty: $release_notes_path"
+  fi
   text_artifacts+=("$release_notes_path")
 elif (( require_release_notes )); then
   fail "Release notes are missing: $release_notes_path"

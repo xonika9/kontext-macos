@@ -26,7 +26,7 @@ release_project_url="https://github.com/$release_repository"
 download_url_prefix="$release_project_url/releases/download/$release_tag/"
 
 app_path="$release_repo_root/dist/Kontext.app"
-release_dir="$release_repo_root/dist/release"
+release_dir=${KONTEXT_RELEASE_DIR:-"$release_repo_root/dist/release"}
 dmg_name="Kontext-$canonical_version.dmg"
 dmg_path="$release_dir/$dmg_name"
 appcast_path="$release_dir/appcast.xml"
@@ -36,11 +36,49 @@ sparkle_notes_path="$release_dir/Kontext-$canonical_version.md"
 
 sparkle_tools="$release_repo_root/.build/artifacts/sparkle/Sparkle/bin"
 
+require_command() {
+  local tool=$1
+  command -v "$tool" >/dev/null 2>&1 || fail "Required tool is missing: $tool"
+}
+
 require_sparkle_tools() {
   [[ -x "$sparkle_tools/generate_appcast" ]] || {
-    print -u2 "Sparkle tools are missing. Run 'swift build' first."
+    print -u2 "Sparkle tools are missing: generate_appcast. Run 'swift build' first."
     exit 1
   }
+  [[ -x "$sparkle_tools/sign_update" ]] || {
+    print -u2 "Sparkle tools are missing: sign_update. Run 'swift build' first."
+    exit 1
+  }
+}
+
+require_packaged_app_version() {
+  local target_app=${1:-"$app_path"}
+  local host_plist="$target_app/Contents/Info.plist"
+  local ext_plist="$target_app/Contents/PlugIns/KontextFinderSync.appex/Contents/Info.plist"
+
+  [[ -d "$target_app" ]] || fail "Application bundle is missing. Run scripts/package-app.sh first."
+  [[ -f "$host_plist" ]] || fail "Packaged host Info.plist is missing: $host_plist"
+  [[ -f "$ext_plist" ]] || fail "Packaged FinderSync Info.plist is missing: $ext_plist"
+
+  local host_short host_build ext_short ext_build
+  host_short=$("$plist_buddy" -c "Print :CFBundleShortVersionString" "$host_plist" 2>/dev/null) \
+    || fail "Packaged host Info.plist is missing CFBundleShortVersionString"
+  host_build=$("$plist_buddy" -c "Print :CFBundleVersion" "$host_plist" 2>/dev/null) \
+    || fail "Packaged host Info.plist is missing CFBundleVersion"
+  ext_short=$("$plist_buddy" -c "Print :CFBundleShortVersionString" "$ext_plist" 2>/dev/null) \
+    || fail "Packaged FinderSync Info.plist is missing CFBundleShortVersionString"
+  ext_build=$("$plist_buddy" -c "Print :CFBundleVersion" "$ext_plist" 2>/dev/null) \
+    || fail "Packaged FinderSync Info.plist is missing CFBundleVersion"
+
+  [[ "$host_short" == "$display_version" ]] \
+    || fail "Packaged host CFBundleShortVersionString $host_short does not match $display_version. Run scripts/package-app.sh first."
+  [[ "$host_build" == "$canonical_version" ]] \
+    || fail "Packaged host CFBundleVersion $host_build does not match $canonical_version. Run scripts/package-app.sh first."
+  [[ "$ext_short" == "$display_version" ]] \
+    || fail "Packaged FinderSync CFBundleShortVersionString $ext_short does not match $display_version. Run scripts/package-app.sh first."
+  [[ "$ext_build" == "$canonical_version" ]] \
+    || fail "Packaged FinderSync CFBundleVersion $ext_build does not match $canonical_version. Run scripts/package-app.sh first."
 }
 
 require_calendar_version() {

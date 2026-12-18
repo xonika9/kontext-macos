@@ -71,6 +71,14 @@ The smoke test launches the app with `KONTEXT_SMOKE_SKIP_REGISTRATION=1` so a
 development bundle does not re-register its extension over the installed copy.
 The same variable can be used when launching a development copy by hand.
 
+`scripts/build-release-artifacts.sh` builds and verifies all four artifacts
+(`Kontext-<version>.dmg`, `appcast.xml`, `SHA256SUMS`, `RELEASE_NOTES.md`) in a
+sibling temporary staging directory before swapping them into `dist/release`, so
+a failure at any stage leaves the last verified `dist/release` intact.
+`scripts/make-dmg.sh` checks required tools, host and extension version parity
+in `dist/Kontext.app`, and `KONTEXT_SMOKE_STATIC_ONLY=1` static bundle integrity
+before creating a disk image.
+
 Regression tests for the release guards run without building the application,
 accessing the Keychain or publishing anything:
 

@@ -74,7 +74,7 @@ class ReleaseScriptTests(unittest.TestCase):
         self.scripts.mkdir()
         for name in (
             "release-metadata.sh", "release-checks.sh", "verify-release-artifacts.sh",
-            "smoke-test-app.sh", "package-app.sh",
+            "smoke-test-app.sh", "package-app.sh", "make-dmg.sh",
             "build-release-artifacts.sh",
         ):
             shutil.copy2(REPOSITORY / "scripts" / name, self.scripts / name)
@@ -611,6 +611,289 @@ print -r -- fixture-disk-image > "$dmg_path"
         self.assertEqual(
             sorted(path.name for path in artifacts.iterdir()), ["sentinel.txt"]
         )
+
+    def snapshot_directory_hashes(self, directory):
+        return {
+            str(path.relative_to(directory)): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sorted(directory.rglob("*"))
+            if path.is_file()
+        }
+
+    def install_dist_app(self):
+        source_app = self.root / "bundles/dist-source.app"
+        if source_app.exists():
+            shutil.rmtree(source_app)
+        app = self.new_bundle("dist-source")
+        dist_app = self.root / "dist/Kontext.app"
+        dist_app.parent.mkdir(parents=True, exist_ok=True)
+        if dist_app.exists():
+            shutil.rmtree(dist_app)
+        shutil.copytree(app, dist_app, symlinks=True)
+        return dist_app
+
+    def make_previous_release_set(self):
+        artifacts = self.root / "dist/release"
+        if artifacts.exists():
+            shutil.rmtree(artifacts)
+        artifacts.mkdir(parents=True)
+        (artifacts / "Kontext-26.11.21.1.dmg").write_text("previous-dmg-payload")
+        (artifacts / "appcast.xml").write_text("<rss>previous-appcast</rss>\n")
+        (artifacts / "SHA256SUMS").write_text("0" * 64 + "  Kontext-26.11.21.1.dmg\n")
+        (artifacts / "RELEASE_NOTES.md").write_text("Previous release notes.\n")
+        return artifacts, self.snapshot_directory_hashes(artifacts)
+
+    def prepare_staged_build_stubs(self, hdiutil_marker=None):
+        (self.root / "CHANGELOG.md").write_text(
+            "## 26.11.22.1 — 2026-11-22\n\nNew staged release notes.\n"
+        )
+        fake_bin = self.root / "fake-bin"
+        fake_bin.mkdir(exist_ok=True)
+        marker_line = f'touch "{hdiutil_marker}"\n' if hdiutil_marker else ""
+        self.write_executable(
+            fake_bin / "hdiutil",
+            f'''#!/bin/zsh
+{marker_line}if [[ "$1" == "create" ]]; then
+  printf '%s' '{TEST_MESSAGE}' > "${{@: -1}}"
+  exit 0
+fi
+if [[ "$1" == "verify" ]]; then
+  [[ -f "${{@: -1}}" ]]
+  exit $?
+fi
+exit 1
+''',
+        )
+        self.write_executable(
+            self.tools / "generate_appcast",
+            f'''#!/bin/zsh
+target="${{@: -1}}"
+dmg="$target/{self.dmg_name}"
+length=$(stat -f%z "$dmg")
+cat > "$target/appcast.xml" <<EOF
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <title>Kontext</title>
+    <link>https://github.com/xonika9/kontext-macos</link>
+    <sparkle:releaseNotesLink>https://github.com/xonika9/kontext-macos/blob/main/CHANGELOG.md</sparkle:releaseNotesLink>
+    <item>
+      <title>Kontext 26.11.22.1</title>
+      <sparkle:version>26.11.22.1</sparkle:version>
+      <sparkle:shortVersionString>26.11.22.1</sparkle:shortVersionString>
+      <enclosure url="https://github.com/xonika9/kontext-macos/releases/download/v26.11.22.1/{self.dmg_name}" length="$length" type="application/octet-stream" sparkle:edSignature="{TEST_SIGNATURE}" />
+    </item>
+  </channel>
+</rss>
+EOF
+''',
+        )
+        return fake_bin
+
+    def assert_no_staging_leftovers(self):
+        dist = self.root / "dist"
+        if not dist.exists():
+            return
+        leftovers = [
+            entry.name for entry in dist.iterdir()
+            if entry.name.startswith((".release-staging.", ".release-backup."))
+        ]
+        self.assertEqual(leftovers, [])
+
+    def test_make_dmg_rejects_stale_and_broken_app_before_creating_dmg(self):
+        hdiutil_marker = self.root / "hdiutil-ran"
+        fake_bin = self.prepare_staged_build_stubs(hdiutil_marker=hdiutil_marker)
+        env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"])
+
+        # Missing app bundle
+        result = self.run_script("make-dmg.sh", env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Application bundle is missing", result.stderr)
+        self.assertFalse(hdiutil_marker.exists())
+
+        # Stale host version
+        dist_app = self.install_dist_app()
+        self.update_info(
+            dist_app,
+            CFBundleShortVersionString="26.11.21.1",
+            CFBundleVersion="26.11.21.1",
+        )
+        result = self.run_script("make-dmg.sh", env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("26.11.21.1", result.stderr)
+        self.assertFalse(hdiutil_marker.exists())
+
+        # Stale extension version
+        dist_app = self.install_dist_app()
+        self.update_extension_info(
+            dist_app,
+            CFBundleShortVersionString="26.11.21.1",
+            CFBundleVersion="26.11.21.1",
+        )
+        result = self.run_script("make-dmg.sh", env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FinderSync", result.stderr)
+        self.assertFalse(hdiutil_marker.exists())
+
+        # Static bundle check failure (extra unexpected resource)
+        dist_app = self.install_dist_app()
+        (dist_app / "Contents/Resources/Unexpected.txt").write_text("stale\n")
+        self.sign(dist_app)
+        result = self.run_script("make-dmg.sh", env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Host Contents/Resources", result.stderr)
+        self.assertFalse(hdiutil_marker.exists())
+
+        # Valid app bundle succeeds
+        self.install_dist_app()
+        result = self.run_script("make-dmg.sh", env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(hdiutil_marker.exists())
+        self.assertEqual(
+            (self.root / "dist/release" / self.dmg_name).read_text(), TEST_MESSAGE
+        )
+
+    def test_build_release_artifacts_atomic_staging_preserves_previous_on_every_failure(self):
+        self.install_dist_app()
+        fake_bin = self.prepare_staged_build_stubs()
+        base_env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"])
+
+        # 1. Missing required tool (sign_update)
+        artifacts, before = self.make_previous_release_set()
+        sign_update_backup = (self.tools / "sign_update").read_text()
+        (self.tools / "sign_update").unlink()
+        result = self.run_script("build-release-artifacts.sh", env=base_env)
+        self.write_executable(self.tools / "sign_update", sign_update_backup)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("sign_update", result.stderr)
+        self.assertEqual(self.snapshot_directory_hashes(artifacts), before)
+        self.assert_no_staging_leftovers()
+
+        # 2. Missing required tool (hdiutil)
+        artifacts, before = self.make_previous_release_set()
+        minimal_bin = self.root / "minimal-bin"
+        minimal_bin.mkdir()
+        for tool in ("shasum", "ditto", "mktemp", "install", "rm", "mv", "awk", "date"):
+            resolved = shutil.which(tool)
+            if resolved:
+                os.symlink(resolved, minimal_bin / tool)
+        result = self.run_script(
+            "build-release-artifacts.sh",
+            env=dict(os.environ, PATH=str(minimal_bin)),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("hdiutil", result.stderr)
+        self.assertEqual(self.snapshot_directory_hashes(artifacts), before)
+        self.assert_no_staging_leftovers()
+
+        # 3. Stale dist/Kontext.app version
+        artifacts, before = self.make_previous_release_set()
+        dist_app = self.install_dist_app()
+        self.update_info(
+            dist_app,
+            CFBundleShortVersionString="26.11.21.1",
+            CFBundleVersion="26.11.21.1",
+        )
+        result = self.run_script("build-release-artifacts.sh", env=base_env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("26.11.21.1", result.stderr)
+        self.assertEqual(self.snapshot_directory_hashes(artifacts), before)
+        self.assert_no_staging_leftovers()
+        self.install_dist_app()
+
+        # 4. Failure during DMG creation
+        artifacts, before = self.make_previous_release_set()
+        hdiutil_backup = (fake_bin / "hdiutil").read_text()
+        self.write_executable(fake_bin / "hdiutil", "#!/bin/sh\nexit 1\n")
+        result = self.run_script("build-release-artifacts.sh", env=base_env)
+        self.write_executable(fake_bin / "hdiutil", hdiutil_backup)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.snapshot_directory_hashes(artifacts), before)
+        self.assert_no_staging_leftovers()
+
+        # 5. Failure during generate_appcast (produces no appcast.xml)
+        artifacts, before = self.make_previous_release_set()
+        appcast_backup = (self.tools / "generate_appcast").read_text()
+        self.write_executable(self.tools / "generate_appcast", "#!/bin/sh\nexit 0\n")
+        result = self.run_script("build-release-artifacts.sh", env=base_env)
+        self.write_executable(self.tools / "generate_appcast", appcast_backup)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("appcast.xml", result.stderr)
+        self.assertEqual(self.snapshot_directory_hashes(artifacts), before)
+        self.assert_no_staging_leftovers()
+
+        # 6. Failure during verification (bad public key)
+        artifacts, before = self.make_previous_release_set()
+        original_plist = self.info_plist.read_bytes()
+        values = plistlib.loads(original_plist)
+        values["SUPublicEDKey"] = TEST_WRONG_PUBLIC_KEY
+        self.info_plist.write_bytes(plistlib.dumps(values))
+        self.update_info(self.root / "dist/Kontext.app", SUPublicEDKey=TEST_WRONG_PUBLIC_KEY)
+        result = self.run_script("build-release-artifacts.sh", env=base_env)
+        self.info_plist.write_bytes(original_plist)
+        self.install_dist_app()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SUPublicEDKey", result.stderr)
+        self.assertEqual(self.snapshot_directory_hashes(artifacts), before)
+        self.assert_no_staging_leftovers()
+
+        # 7. Failure during swap rolls back the previous release directory
+        artifacts, before = self.make_previous_release_set()
+        swap_bin = self.root / "swap-fail-bin"
+        swap_bin.mkdir()
+        self.write_executable(
+            swap_bin / "mv",
+            '''#!/bin/zsh
+if [[ "$1" == *".release-staging."* && "$2" == *"/dist/release" ]]; then
+  exit 1
+fi
+exec /bin/mv "$@"
+''',
+        )
+        swap_env = dict(
+            os.environ,
+            PATH=str(swap_bin) + os.pathsep + str(fake_bin) + os.pathsep + os.environ["PATH"],
+        )
+        result = self.run_script("build-release-artifacts.sh", env=swap_env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("restored previous artifacts", result.stderr)
+        self.assertEqual(self.snapshot_directory_hashes(artifacts), before)
+        self.assert_no_staging_leftovers()
+
+        # 8. Success produces the complete 4-artifact set and cleans up staging
+        artifacts, before = self.make_previous_release_set()
+        result = self.run_script("build-release-artifacts.sh", env=base_env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            sorted(path.name for path in artifacts.iterdir()),
+            sorted([self.dmg_name, "appcast.xml", "SHA256SUMS", "RELEASE_NOTES.md"]),
+        )
+        self.assertIn("New staged release notes.", (artifacts / "RELEASE_NOTES.md").read_text())
+        self.assertNotEqual(self.snapshot_directory_hashes(artifacts), before)
+        self.assert_no_staging_leftovers()
+
+    def test_verify_release_artifacts_require_notes_flag_preserves_downloaded_mode(self):
+        staged = self.root / "staged release"
+        self.make_artifacts(staged)
+
+        # Downloaded mode (no flag) still succeeds without RELEASE_NOTES.md
+        result = self.run_script("verify-release-artifacts.sh", staged)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        # Local-build staged verification (--require-release-notes) rejects missing notes
+        result = self.run_script("verify-release-artifacts.sh", "--require-release-notes", staged)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Release notes are missing", result.stderr)
+
+        # Rejects empty RELEASE_NOTES.md when required
+        (staged / "RELEASE_NOTES.md").write_text("")
+        result = self.run_script("verify-release-artifacts.sh", "--require-release-notes", staged)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Release notes are empty", result.stderr)
+
+        # Passes when non-empty RELEASE_NOTES.md is present
+        (staged / "RELEASE_NOTES.md").write_text("Fixture notes\n")
+        result = self.run_script("verify-release-artifacts.sh", "--require-release-notes", staged)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_next_version_continues_todays_sequence(self):
         shutil.copy2(REPOSITORY / "scripts/next-version.sh", self.scripts)
