@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import KontextCore
@@ -172,6 +173,185 @@ final class KontextConfigTests: XCTestCase {
         try writer.save(second)
 
         XCTAssertEqual(store.loadCached(), second)
+    }
+
+    func testFIFOConfigWithoutWriterFailsPromptlyAndKeepsLastValidConfig() throws {
+        let directory = try makeTempDirectory()
+        let fileURL = directory.appendingPathComponent("config.json")
+        let store = KontextConfigStore(fileURL: fileURL)
+
+        var custom = KontextConfig.default
+        custom.actions = [
+            ActionEntry(id: .createFile, isEnabled: true),
+            ActionEntry(id: .copyPath, isEnabled: false),
+            ActionEntry(id: .openInVSCode, isEnabled: true)
+        ]
+        try store.save(custom)
+        XCTAssertEqual(store.loadCached(), custom)
+
+        try FileManager.default.removeItem(at: fileURL)
+        XCTAssertEqual(mkfifo(fileURL.path, 0o600), 0, "mkfifo failed with errno \(errno)")
+
+        let start = CFAbsoluteTimeGetCurrent()
+        let cached = store.loadCached()
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+
+        XCTAssertEqual(cached, custom)
+        XCTAssertLessThan(elapsed, 1.0, "Reading a FIFO without a writer must not block")
+
+        XCTAssertThrowsError(try store.load()) { error in
+            XCTAssertEqual(error as? KontextConfigStoreError, .nonRegularFile)
+        }
+    }
+
+    func testSymlinkConfigIsRejectedAndKeepsLastValidConfig() throws {
+        let directory = try makeTempDirectory()
+        let fileURL = directory.appendingPathComponent("config.json")
+        let targetURL = directory.appendingPathComponent("external.json")
+        let store = KontextConfigStore(fileURL: fileURL)
+
+        var first = KontextConfig.default
+        first.actions = [
+            ActionEntry(id: .copyPath, isEnabled: false),
+            ActionEntry(id: .openInVSCode, isEnabled: true),
+            ActionEntry(id: .createFile, isEnabled: true)
+        ]
+        try store.save(first)
+        XCTAssertEqual(store.loadCached(), first)
+
+        var second = KontextConfig.default
+        second.actions = [
+            ActionEntry(id: .createFile, isEnabled: false),
+            ActionEntry(id: .openInVSCode, isEnabled: false),
+            ActionEntry(id: .copyPath, isEnabled: true)
+        ]
+        let externalStore = KontextConfigStore(fileURL: targetURL)
+        try externalStore.save(second)
+
+        try FileManager.default.removeItem(at: fileURL)
+        try FileManager.default.createSymbolicLink(at: fileURL, withDestinationURL: targetURL)
+
+        XCTAssertEqual(store.loadCached(), first)
+        XCTAssertThrowsError(try store.load()) { error in
+            XCTAssertEqual(error as? KontextConfigStoreError, .openFailed(ELOOP))
+        }
+    }
+
+    func testOversizedAndGrowingConfigIsRejectedAndKeepsLastValidConfig() throws {
+        let directory = try makeTempDirectory()
+        let fileURL = directory.appendingPathComponent("config.json")
+        let store = KontextConfigStore(fileURL: fileURL)
+
+        var custom = KontextConfig.default
+        custom.actions = [
+            ActionEntry(id: .openInVSCode, isEnabled: false),
+            ActionEntry(id: .createFile, isEnabled: true),
+            ActionEntry(id: .copyPath, isEnabled: true)
+        ]
+        try store.save(custom)
+        XCTAssertEqual(store.loadCached(), custom)
+
+        let baseJSON = Data("{\"schemaVersion\":1,\"actions\":[]}".utf8)
+        let exactLimitData = baseJSON + Data(repeating: 0x20, count: KontextConfigStore.maxConfigBytes - baseJSON.count)
+        XCTAssertEqual(exactLimitData.count, KontextConfigStore.maxConfigBytes)
+        try exactLimitData.write(to: fileURL)
+        XCTAssertEqual(try store.load(), .default)
+
+        // Restore custom config in cache before replacing with an oversized file.
+        try store.save(custom)
+        XCTAssertEqual(store.loadCached(), custom)
+
+        let oversizedData = exactLimitData + Data([0x20])
+        XCTAssertEqual(oversizedData.count, KontextConfigStore.maxConfigBytes + 1)
+        try oversizedData.write(to: fileURL)
+
+        XCTAssertEqual(store.loadCached(), custom)
+        XCTAssertThrowsError(try store.load()) { error in
+            XCTAssertEqual(error as? KontextConfigStoreError, .fileTooLarge)
+        }
+
+        // Also verify bounded read rejects an fd that grows past maxBytes after fstat.
+        let fd = open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { close(fd) }
+        XCTAssertThrowsError(try KontextConfigStore.readBounded(from: fd, maxBytes: KontextConfigStore.maxConfigBytes)) { error in
+            XCTAssertEqual(error as? KontextConfigStoreError, .fileTooLarge)
+        }
+    }
+
+    func testAtomicRenameWithIdenticalMtimeAndSizeDetectsNewInode() throws {
+        let directory = try makeTempDirectory()
+        let fileURL = directory.appendingPathComponent("config.json")
+        let tempURL = directory.appendingPathComponent("replacement.json")
+
+        let configA = KontextConfig(actions: [
+            ActionEntry(id: .copyPath, isEnabled: true),
+            ActionEntry(id: .openInVSCode, isEnabled: false),
+            ActionEntry(id: .createFile, isEnabled: true)
+        ])
+        let configB = KontextConfig(actions: [
+            ActionEntry(id: .copyPath, isEnabled: false),
+            ActionEntry(id: .openInVSCode, isEnabled: true),
+            ActionEntry(id: .createFile, isEnabled: true)
+        ])
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let dataA = try encoder.encode(configA)
+        let dataB = try encoder.encode(configB)
+        XCTAssertEqual(dataA.count, dataB.count, "Test requires identical file sizes")
+
+        try dataA.write(to: fileURL)
+        let fixedTime = timespec(tv_sec: 1_700_000_000, tv_nsec: 123_456_000)
+        var timesA = [fixedTime, fixedTime]
+        XCTAssertEqual(utimensat(AT_FDCWD, fileURL.path, &timesA, 0), 0)
+
+        var statA = stat()
+        XCTAssertEqual(stat(fileURL.path, &statA), 0)
+
+        let store = KontextConfigStore(fileURL: fileURL)
+        XCTAssertEqual(store.loadCached(), configA)
+
+        try dataB.write(to: tempURL)
+        var timesB = [fixedTime, fixedTime]
+        XCTAssertEqual(utimensat(AT_FDCWD, tempURL.path, &timesB, 0), 0)
+        XCTAssertEqual(rename(tempURL.path, fileURL.path), 0)
+
+        var statB = stat()
+        XCTAssertEqual(stat(fileURL.path, &statB), 0)
+        XCTAssertEqual(statA.st_mtimespec.tv_sec, statB.st_mtimespec.tv_sec)
+        XCTAssertEqual(statA.st_mtimespec.tv_nsec, statB.st_mtimespec.tv_nsec)
+        XCTAssertEqual(statA.st_size, statB.st_size)
+        XCTAssertNotEqual(statA.st_ino, statB.st_ino)
+
+        XCTAssertEqual(store.loadCached(), configB)
+    }
+
+    func testSaveInterleavedWithExternalReplacementDoesNotCacheWrongStamp() throws {
+        let directory = try makeTempDirectory()
+        let fileURL = directory.appendingPathComponent("config.json")
+
+        let configA = KontextConfig(actions: [
+            ActionEntry(id: .copyPath, isEnabled: true),
+            ActionEntry(id: .openInVSCode, isEnabled: false),
+            ActionEntry(id: .createFile, isEnabled: false)
+        ])
+        let configB = KontextConfig(actions: [
+            ActionEntry(id: .createFile, isEnabled: true),
+            ActionEntry(id: .openInVSCode, isEnabled: true),
+            ActionEntry(id: .copyPath, isEnabled: false)
+        ])
+
+        let externalStore = KontextConfigStore(fileURL: fileURL)
+        let storeA = KontextConfigStore(fileURL: fileURL) {
+            try? externalStore.save(configB)
+        }
+
+        try storeA.save(configA)
+
+        // Because storeA captured the stamp from its own written temp fd rather than
+        // re-statting fileURL after rename, loadCached() detects externalStore's replacement.
+        XCTAssertEqual(storeA.loadCached(), configB)
     }
 
     // MARK: - IPCTokenStore
