@@ -68,17 +68,20 @@ final class FinderExtensionManager: @unchecked Sendable {
     private let userDefaults: UserDefaults
     private let environment: [String: String]
     private let extensionBundleIdentifier: String
+    private let appBundleURL: URL
 
     init(
         runner: any ProcessRunning = SystemProcessRunner(),
         userDefaults: UserDefaults = .standard,
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        extensionBundleIdentifier: String = KontextConstants.extensionBundleIdentifier
+        extensionBundleIdentifier: String = KontextConstants.extensionBundleIdentifier,
+        appBundleURL: URL = Bundle.main.bundleURL
     ) {
         self.runner = runner
         self.userDefaults = userDefaults
         self.environment = environment
         self.extensionBundleIdentifier = extensionBundleIdentifier
+        self.appBundleURL = appBundleURL
     }
 
     func currentStatus() -> Status {
@@ -94,30 +97,151 @@ final class FinderExtensionManager: @unchecked Sendable {
         guard result.exitCode == 0 else {
             return .unknown
         }
+        let expectedExtensionURL = appBundleURL
+            .standardizedFileURL
+            .appendingPathComponent(Self.appExtensionRelativePath, isDirectory: true)
         return Self.parseStatus(
             from: result.standardOutput,
-            extensionBundleIdentifier: extensionBundleIdentifier
+            extensionBundleIdentifier: extensionBundleIdentifier,
+            expectedExtensionURL: expectedExtensionURL
         )
+    }
+
+    private struct ParsedRecord {
+        let status: Status
+        let path: String?
     }
 
     static func parseStatus(
         from output: String,
-        extensionBundleIdentifier: String = KontextConstants.extensionBundleIdentifier
+        extensionBundleIdentifier: String = KontextConstants.extensionBundleIdentifier,
+        expectedExtensionURL: URL? = nil
     ) -> Status {
-        for rawLine in output.split(whereSeparator: \.isNewline) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            guard line.contains(extensionBundleIdentifier) else {
-                continue
-            }
-            if line.hasPrefix("+") {
-                return .enabled
-            }
-            if line.hasPrefix("-") {
-                return .disabled
-            }
+        let records = output
+            .split(whereSeparator: \.isNewline)
+            .compactMap { parseRecord(from: $0, extensionBundleIdentifier: extensionBundleIdentifier) }
+
+        guard !records.isEmpty else {
+            return .notRegistered
+        }
+
+        let pathRecords = records.filter { $0.path != nil }
+        let pathlessRecords = records.filter { $0.path == nil }
+
+        guard let expectedExtensionURL else {
+            return records.count == 1 ? records[0].status : .unknown
+        }
+
+        if pathRecords.isEmpty {
+            return records.count == 1 ? records[0].status : .unknown
+        }
+
+        let expectedPath = canonicalPath(for: expectedExtensionURL)
+        let matchingRecords = pathRecords.filter { $0.path == expectedPath }
+
+        guard pathlessRecords.isEmpty else {
             return .unknown
         }
-        return .notRegistered
+
+        guard let firstMatch = matchingRecords.first else {
+            return .notRegistered
+        }
+
+        if matchingRecords.allSatisfy({ $0.status == firstMatch.status }) {
+            return firstMatch.status
+        }
+        return .unknown
+    }
+
+    private static func parseRecord(
+        from rawLine: Substring,
+        extensionBundleIdentifier: String
+    ) -> ParsedRecord? {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else {
+            return nil
+        }
+
+        let flagCharacter: Character?
+        let afterFlag: Substring
+        if let first = trimmed.first,
+           let second = trimmed.dropFirst().first,
+           second.isWhitespace {
+            flagCharacter = first
+            afterFlag = trimmed.dropFirst().drop(while: \.isWhitespace)
+        } else {
+            flagCharacter = nil
+            afterFlag = trimmed[...]
+        }
+
+        guard afterFlag.hasPrefix(extensionBundleIdentifier) else {
+            return nil
+        }
+
+        let afterIdentifier = afterFlag.dropFirst(extensionBundleIdentifier.count)
+        let remainder: Substring
+        if afterIdentifier.isEmpty {
+            remainder = afterIdentifier
+        } else if afterIdentifier.first == "(" {
+            guard let closeParen = afterIdentifier.firstIndex(of: ")") else {
+                return nil
+            }
+            let afterParen = afterIdentifier[afterIdentifier.index(after: closeParen)...]
+            guard afterParen.isEmpty || afterParen.first?.isWhitespace == true else {
+                return nil
+            }
+            remainder = afterParen
+        } else if afterIdentifier.first?.isWhitespace == true {
+            remainder = afterIdentifier
+        } else {
+            return nil
+        }
+
+        let status: Status
+        switch flagCharacter {
+        case "+":
+            status = .enabled
+        case "-":
+            status = .disabled
+        default:
+            status = .unknown
+        }
+
+        let path = extractExtensionPath(from: remainder).map { canonicalPath(for: $0) }
+        return ParsedRecord(status: status, path: path)
+    }
+
+    private static func extractExtensionPath(from remainder: Substring) -> String? {
+        if remainder.contains("\t") {
+            let fields = remainder
+                .split(separator: "\t", omittingEmptySubsequences: true)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            if let last = fields.last, last.hasPrefix("/") {
+                return last
+            }
+            return nil
+        }
+
+        let trimmed = remainder.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.hasPrefix("/") {
+            return trimmed
+        }
+        if let range = trimmed.range(of: " /") {
+            return String(trimmed[trimmed.index(after: range.lowerBound)...])
+        }
+        return nil
+    }
+
+    private static func canonicalPath(for url: URL) -> String {
+        url.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    private static func canonicalPath(for path: String) -> String {
+        canonicalPath(for: URL(fileURLWithPath: path))
     }
 
     func registerAndEnable(appBundleURL: URL) throws {
