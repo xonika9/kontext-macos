@@ -1,4 +1,15 @@
+import Darwin
 import Foundation
+
+public struct TemplateLoadResult: Equatable, Sendable {
+    public let templates: [FileTemplate]
+    public let isComplete: Bool
+
+    public init(templates: [FileTemplate], isComplete: Bool) {
+        self.templates = templates
+        self.isComplete = isComplete
+    }
+}
 
 public struct FileTemplate: Equatable, Sendable {
     public let id: String
@@ -59,15 +70,31 @@ public enum FileTemplateCatalog {
         templatesDirectory: URL,
         fileManager: FileManager = .default
     ) -> [FileTemplate] {
+        loadTemplatesResult(
+            templatesDirectory: templatesDirectory,
+            fileManager: fileManager
+        ).templates
+    }
+
+    public static func loadTemplatesResult(
+        templatesDirectory: URL,
+        fileManager: FileManager = .default
+    ) -> TemplateLoadResult {
         var templates = builtInTemplates
         let resourceKeys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
 
-        guard let entries = try? fileManager.contentsOfDirectory(
-            at: templatesDirectory,
-            includingPropertiesForKeys: Array(resourceKeys),
-            options: [.skipsHiddenFiles]
-        ) else {
-            return templates
+        let entries: [URL]
+        do {
+            entries = try fileManager.contentsOfDirectory(
+                at: templatesDirectory,
+                includingPropertiesForKeys: Array(resourceKeys),
+                options: [.skipsHiddenFiles]
+            )
+        } catch {
+            return TemplateLoadResult(
+                templates: templates,
+                isComplete: isMissingDirectoryError(error)
+            )
         }
 
         var customTemplates: [FileTemplate] = []
@@ -102,7 +129,22 @@ public enum FileTemplateCatalog {
         }
 
         templates.append(contentsOf: customTemplates)
-        return templates
+        return TemplateLoadResult(templates: templates, isComplete: true)
+    }
+
+    static func isMissingDirectoryError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain,
+           nsError.code == NSFileReadNoSuchFileError || nsError.code == NSFileNoSuchFileError {
+            return true
+        }
+        if nsError.domain == NSPOSIXErrorDomain, nsError.code == Int(ENOENT) {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isMissingDirectoryError(underlying)
+        }
+        return false
     }
 
     public static func template(withID id: String, in templates: [FileTemplate]) -> FileTemplate? {
