@@ -54,17 +54,119 @@ class ReleaseScriptTests(unittest.TestCase):
                 input=source, check=True, capture_output=True, timeout=30,
             )
             cls.stub_binaries[architecture] = binary
+        sparkle_dylib = Path(binaries.name) / "libSparkleStub.dylib"
+        subprocess.run(
+            [
+                "clang", "-arch", "arm64", "-dynamiclib",
+                "-install_name", "@rpath/Sparkle.framework/Versions/B/Sparkle",
+                "-x", "c", "-", "-o", str(sparkle_dylib),
+            ],
+            input=b"void sparkle_stub(void) {}\n",
+            check=True, capture_output=True, timeout=30,
+        )
+        sparkle_caller = (
+            b"extern void sparkle_stub(void);\n"
+            b"int main(void) { sparkle_stub(); return 0; }\n"
+        )
+        appex_source = (
+            b"extern int NSExtensionMain(void);\n"
+            b"int main(void) { return NSExtensionMain(); }\n"
+        )
+        host_binary = Path(binaries.name) / "host-arm64"
+        subprocess.run(
+            [
+                "clang", "-arch", "arm64", "-x", "c", "-", "-x", "none",
+                str(sparkle_dylib),
+                "-Wl,-rpath,@executable_path/../Frameworks",
+                "-o", str(host_binary),
+            ],
+            input=sparkle_caller,
+            check=True, capture_output=True, timeout=30,
+        )
+        cls.stub_binaries["host"] = host_binary
+        host_no_rpath = Path(binaries.name) / "host-no-rpath"
+        subprocess.run(
+            [
+                "clang", "-arch", "arm64", "-x", "c", "-", "-x", "none",
+                str(sparkle_dylib),
+                "-o", str(host_no_rpath),
+            ],
+            input=sparkle_caller,
+            check=True, capture_output=True, timeout=30,
+        )
+        cls.stub_binaries["host-no-rpath"] = host_no_rpath
+        host_no_sparkle = Path(binaries.name) / "host-no-sparkle"
+        subprocess.run(
+            [
+                "clang", "-arch", "arm64", "-x", "c", "-",
+                "-Wl,-rpath,@executable_path/../Frameworks",
+                "-o", str(host_no_sparkle),
+            ],
+            input=source,
+            check=True, capture_output=True, timeout=30,
+        )
+        cls.stub_binaries["host-no-sparkle"] = host_no_sparkle
         appex_binary = Path(binaries.name) / "appex-arm64"
         subprocess.run(
             [
                 "clang", "-arch", "arm64", "-x", "c", "-",
                 "-Wl,-undefined,dynamic_lookup", "-o", str(appex_binary),
             ],
-            input=b"extern int NSExtensionMain(void);\n"
-                  b"int main(void) { return NSExtensionMain(); }\n",
+            input=appex_source,
             check=True, capture_output=True, timeout=30,
         )
         cls.stub_binaries["appex"] = appex_binary
+        appex_with_sparkle = Path(binaries.name) / "appex-with-sparkle"
+        subprocess.run(
+            [
+                "clang", "-arch", "arm64", "-x", "c", "-", "-x", "none",
+                str(sparkle_dylib),
+                "-Wl,-undefined,dynamic_lookup", "-o", str(appex_with_sparkle),
+            ],
+            input=(
+                b"extern int NSExtensionMain(void);\n"
+                b"extern void sparkle_stub(void);\n"
+                b"int main(void) { sparkle_stub(); return NSExtensionMain(); }\n"
+            ),
+            check=True, capture_output=True, timeout=30,
+        )
+        cls.stub_binaries["appex-with-sparkle"] = appex_with_sparkle
+        appex_with_rpath = Path(binaries.name) / "appex-with-rpath"
+        subprocess.run(
+            [
+                "clang", "-arch", "arm64", "-x", "c", "-",
+                "-Wl,-rpath,@executable_path/../Frameworks",
+                "-Wl,-undefined,dynamic_lookup", "-o", str(appex_with_rpath),
+            ],
+            input=appex_source,
+            check=True, capture_output=True, timeout=30,
+        )
+        cls.stub_binaries["appex-with-rpath"] = appex_with_rpath
+        appex_with_system_rpath = Path(binaries.name) / "appex-with-system-rpath"
+        subprocess.run(
+            [
+                "clang", "-arch", "arm64", "-x", "c", "-",
+                "-Wl,-rpath,/usr/lib/swift",
+                "-Wl,-undefined,dynamic_lookup", "-o", str(appex_with_system_rpath),
+            ],
+            input=appex_source,
+            check=True, capture_output=True, timeout=30,
+        )
+        cls.stub_binaries["appex-with-system-rpath"] = appex_with_system_rpath
+        appex_with_applescript = Path(binaries.name) / "appex-with-applescript"
+        subprocess.run(
+            [
+                "clang", "-arch", "arm64", "-x", "c", "-",
+                "-Wl,-undefined,dynamic_lookup", "-o", str(appex_with_applescript),
+            ],
+            input=(
+                b"extern int NSExtensionMain(void);\n"
+                b'extern void *applescript_cls __asm("_OBJC_CLASS_$_NSAppleScript");\n'
+                b"int main(void) { return applescript_cls ? NSExtensionMain() : 0; }\n"
+            ),
+            check=True, capture_output=True, timeout=30,
+        )
+        cls.stub_binaries["appex-with-applescript"] = appex_with_applescript
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="kontext-release-tests-")
@@ -182,7 +284,7 @@ class ReleaseScriptTests(unittest.TestCase):
         (contents / "Resources").mkdir()
         (framework / "Versions/B/Resources").mkdir(parents=True)
         values = plistlib.loads(self.info_plist.read_bytes())
-        shutil.copyfile(self.stub_binaries["arm64"], contents / "MacOS/Kontext")
+        shutil.copyfile(self.stub_binaries["host"], contents / "MacOS/Kontext")
         (contents / "MacOS/Kontext").chmod(0o755)
         nested = framework / "Versions/B/Sparkle"
         shutil.copyfile(self.stub_binaries["arm64"], nested)
@@ -225,11 +327,9 @@ class ReleaseScriptTests(unittest.TestCase):
         self.sign(app)
         return app
 
-    def run_static_smoke(self, app):
-        return self.run_script(
-            "smoke-test-app.sh", app,
-            env=dict(os.environ, KONTEXT_SMOKE_STATIC_ONLY="1"),
-        )
+    def run_static_smoke(self, app, env=None):
+        run_env = dict(os.environ if env is None else env, KONTEXT_SMOKE_STATIC_ONLY="1")
+        return self.run_script("smoke-test-app.sh", app, env=run_env)
 
     def update_info(self, app, **changes):
         info = app / "Contents/Info.plist"
@@ -1003,6 +1103,72 @@ print -r -- fixture-disk-image > "$dmg_path"
         self.assertNotIn("Static checks passed", result.stdout)
         self.assertIn("_NSExtensionMain", result.stderr)
 
+    def test_bundle_rejects_host_missing_rpath_or_sparkle_linkage(self):
+        cases = (
+            ("missing-rpath", "host-no-rpath", ("LC_RPATH", "@executable_path/../Frameworks")),
+            ("missing-sparkle", "host-no-sparkle", ("Sparkle.framework",)),
+        )
+        for name, binary_key, messages in cases:
+            with self.subTest(case=name):
+                app = self.new_bundle(f"host-linkage-{name}")
+                host_exec = app / "Contents/MacOS/Kontext"
+                shutil.copyfile(self.stub_binaries[binary_key], host_exec)
+                host_exec.chmod(0o755)
+                self.sign(app)
+                result = self.run_static_smoke(app)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("Static checks passed", result.stdout)
+                for message in messages:
+                    self.assertIn(message, result.stderr)
+
+    def test_bundle_enforces_extension_linkage_rpath_and_symbol_isolation(self):
+        with self.subTest(case="system-rpath-allowed"):
+            app = self.new_bundle("appex-system-rpath")
+            executable = app / "Contents/PlugIns/KontextFinderSync.appex/Contents/MacOS/KontextFinderSync"
+            shutil.copyfile(self.stub_binaries["appex-with-system-rpath"], executable)
+            executable.chmod(0o755)
+            self.sign(app)
+            result = self.run_static_smoke(app)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Static checks passed", result.stdout)
+
+        cases = (
+            ("links-sparkle", "appex-with-sparkle", ("FinderSync", "Sparkle.framework")),
+            ("forbidden-rpath", "appex-with-rpath", ("forbidden rpath", "@executable_path/../Frameworks")),
+            ("applescript-symbol", "appex-with-applescript", ("NSAppleScript",)),
+        )
+        for name, binary_key, messages in cases:
+            with self.subTest(case=name):
+                app = self.new_bundle(f"appex-isolation-{name}")
+                executable = app / "Contents/PlugIns/KontextFinderSync.appex/Contents/MacOS/KontextFinderSync"
+                shutil.copyfile(self.stub_binaries[binary_key], executable)
+                executable.chmod(0o755)
+                self.sign(app)
+                result = self.run_static_smoke(app)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("Static checks passed", result.stdout)
+                for message in messages:
+                    self.assertIn(message, result.stderr)
+
+    def test_bundle_fails_closed_when_otool_or_nm_fails(self):
+        app = self.new_bundle("tool-failure")
+        for tool in ("otool", "nm"):
+            with self.subTest(tool=tool):
+                fake_bin = self.root / f"failing-{tool}-bin"
+                fake_bin.mkdir()
+                self.write_executable(
+                    fake_bin / tool,
+                    f"#!/bin/sh\necho 'simulated {tool} error' >&2\nexit 1\n",
+                )
+                env = dict(
+                    os.environ,
+                    PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+                )
+                result = self.run_static_smoke(app, env=env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("Static checks passed", result.stdout)
+                self.assertIn("Could not inspect", result.stderr)
+
     def test_bundle_rejects_missing_or_incomplete_entitlements(self):
         with self.subTest(case="missing-entitlements"):
             app = self.new_bundle("entitlements-missing")
@@ -1500,6 +1666,37 @@ exit 0
 ''')
         self.write_executable(self.bin / "lipo", "#!/bin/sh\necho arm64\n")
         self.write_executable(self.bin / "nm", "#!/bin/sh\necho _NSExtensionMain\n")
+        self.write_executable(self.bin / "otool", '''#!/bin/sh
+flag="$1"
+target="$2"
+case "$flag:$target" in
+  -l:*Contents/MacOS/Kontext)
+    cat <<'EOF'
+Load command 0
+          cmd LC_RPATH
+      cmdsize 40
+         path @executable_path/../Frameworks (offset 12)
+EOF
+    ;;
+  -L:*Contents/MacOS/Kontext)
+    printf '%s:\n\t@rpath/Sparkle.framework/Versions/B/Sparkle (compatibility version 2.9.0, current version 2094.0.0)\n' "$target"
+    ;;
+  -l:*KontextFinderSync)
+    cat <<'EOF'
+Load command 0
+          cmd LC_RPATH
+      cmdsize 32
+         path /usr/lib/swift (offset 12)
+EOF
+    ;;
+  -L:*KontextFinderSync)
+    printf '%s:\n\t/System/Library/Frameworks/FinderSync.framework/Versions/A/FinderSync (compatibility version 1.0.0, current version 1.0.0)\n' "$target"
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+''')
         self.write_executable(self.bin / "open", FAKE_OPEN_SCRIPT)
         self.write_executable(self.bin / "pluginkit", FAKE_PLUGINKIT_SCRIPT)
         self.write_executable(self.bin / "lsregister", '''#!/bin/sh
