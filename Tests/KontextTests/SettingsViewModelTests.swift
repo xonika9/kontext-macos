@@ -269,6 +269,32 @@ final class SettingsViewModelTests: XCTestCase {
         )
     }
 
+    func testExtensionRegistrationTimeoutReleasesInProgressGuardAndAllowsImmediateRetry() async throws {
+        let fixture = try makeFixture()
+        fixture.extensionManager.status = .unknown
+        fixture.extensionManager.registerError = SystemProcessRunnerError.timedOut
+        let model = fixture.makeModel()
+        await model.waitForExtensionStatusRefresh()
+
+        model.reloadExtension()
+        await model.waitForExtensionStatusRefresh()
+
+        XCTAssertEqual(fixture.extensionManager.registerCallCount, 1)
+        XCTAssertEqual(model.extensionStatus, .unknown)
+        XCTAssertEqual(model.extensionErrorMessage, SystemProcessRunnerError.timedOut.localizedDescription)
+        XCTAssertFalse(try XCTUnwrap(model.extensionErrorMessage).contains("/usr/bin/pluginkit"))
+        XCTAssertFalse(try XCTUnwrap(model.extensionErrorMessage).contains("lsregister"))
+
+        fixture.extensionManager.registerError = nil
+        fixture.extensionManager.statusAfterRegister = .enabled
+        model.reloadExtension()
+        await model.waitForExtensionStatusRefresh()
+
+        XCTAssertEqual(fixture.extensionManager.registerCallCount, 2)
+        XCTAssertEqual(model.extensionStatus, .enabled)
+        XCTAssertNil(model.extensionErrorMessage)
+    }
+
     func testOpenExtensionSettingsDelegatesToManager() throws {
         let fixture = try makeFixture()
         let model = fixture.makeModel()

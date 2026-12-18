@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import KontextCore
 
@@ -18,21 +19,185 @@ protocol ProcessRunning: Sendable {
     func run(executablePath: String, arguments: [String]) throws -> ProcessResult
 }
 
+enum SystemProcessRunnerError: Error, Equatable, Sendable, LocalizedError {
+    case timedOut
+
+    var errorDescription: String? {
+        appLocalized(
+            "finderExtension.error.registrationFailed",
+            fallback: "Couldn't register the Finder extension."
+        )
+    }
+}
+
+private final class PipeDrainState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var buffer = Data()
+    private var cancelled = false
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func markCancelled() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    func append(_ bytes: UnsafeRawBufferPointer) {
+        guard !bytes.isEmpty else {
+            return
+        }
+        lock.lock()
+        buffer.append(bytes.bindMemory(to: UInt8.self))
+        lock.unlock()
+    }
+
+    func snapshotData() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return buffer
+    }
+}
+
 struct SystemProcessRunner: ProcessRunning {
+    static let defaultTimeout: TimeInterval = 15
+    static let defaultTerminationGracePeriod: TimeInterval = 0.25
+
+    let timeout: TimeInterval
+    let terminationGracePeriod: TimeInterval
+
+    init(
+        timeout: TimeInterval = SystemProcessRunner.defaultTimeout,
+        terminationGracePeriod: TimeInterval = SystemProcessRunner.defaultTerminationGracePeriod
+    ) {
+        self.timeout = max(0.01, timeout)
+        self.terminationGracePeriod = max(0.01, terminationGracePeriod)
+    }
+
     func run(executablePath: String, arguments: [String]) throws -> ProcessResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executablePath)
         process.arguments = arguments
+
         let outputPipe = Pipe()
+        let readHandle = outputPipe.fileHandleForReading
+        let writeHandle = outputPipe.fileHandleForWriting
         process.standardOutput = outputPipe
         process.standardError = FileHandle.nullDevice
-        try process.run()
-        let data = outputPipe.fileHandleForReading.readDataToEndOfFile()
+        process.standardInput = FileHandle.nullDevice
+
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            exitSemaphore.signal()
+        }
+
+        do {
+            try process.run()
+        } catch {
+            process.terminationHandler = nil
+            try? writeHandle.close()
+            try? readHandle.close()
+            throw error
+        }
+
+        // Close the parent's write end immediately so EOF arrives as soon as the child closes stdout.
+        try? writeHandle.close()
+
+        let readFD = readHandle.fileDescriptor
+        let currentFlags = Darwin.fcntl(readFD, F_GETFL)
+        if currentFlags >= 0 {
+            _ = Darwin.fcntl(readFD, F_SETFL, currentFlags | O_NONBLOCK)
+        }
+
+        let drainState = PipeDrainState()
+        let readFinishedSemaphore = DispatchSemaphore(value: 0)
+        let ioQueue = DispatchQueue(
+            label: "dev.gotacat.Kontext.process-pipe-drain",
+            qos: .utility
+        )
+        let readSource = DispatchSource.makeReadSource(fileDescriptor: readFD, queue: ioQueue)
+
+        readSource.setEventHandler {
+            var chunk = [UInt8](repeating: 0, count: 65_536)
+            while !drainState.isCancelled {
+                let bytesRead = chunk.withUnsafeMutableBytes { rawBuffer -> Int in
+                    guard let baseAddress = rawBuffer.baseAddress else {
+                        return 0
+                    }
+                    return Darwin.read(readFD, baseAddress, rawBuffer.count)
+                }
+                if bytesRead > 0 {
+                    chunk.withUnsafeBytes { rawBuffer in
+                        drainState.append(UnsafeRawBufferPointer(rebasing: rawBuffer.prefix(bytesRead)))
+                    }
+                    continue
+                }
+                if bytesRead == 0 {
+                    readSource.cancel()
+                    return
+                }
+                if errno == EINTR {
+                    continue
+                }
+                if errno == EAGAIN || errno == EWOULDBLOCK {
+                    return
+                }
+                readSource.cancel()
+                return
+            }
+        }
+
+        readSource.setCancelHandler {
+            try? readHandle.close()
+            readFinishedSemaphore.signal()
+        }
+
+        readSource.resume()
+
+        let deadline = DispatchTime.now() + timeout
+        if exitSemaphore.wait(timeout: deadline) == .timedOut {
+            terminateChildProcess(process, exitSemaphore: exitSemaphore)
+            drainState.markCancelled()
+            readSource.cancel()
+            readFinishedSemaphore.wait()
+            throw SystemProcessRunnerError.timedOut
+        }
+
+        if readFinishedSemaphore.wait(timeout: deadline) == .timedOut {
+            drainState.markCancelled()
+            readSource.cancel()
+            readFinishedSemaphore.wait()
+            throw SystemProcessRunnerError.timedOut
+        }
+
         process.waitUntilExit()
+        let data = drainState.snapshotData()
         return ProcessResult(
             exitCode: process.terminationStatus,
             standardOutput: String(decoding: data, as: UTF8.self)
         )
+    }
+
+    private func terminateChildProcess(_ process: Process, exitSemaphore: DispatchSemaphore) {
+        let pid = process.processIdentifier
+        guard pid > 0 else {
+            return
+        }
+
+        // Terminate only the exact child process spawned by this invocation.
+        process.terminate()
+        if exitSemaphore.wait(timeout: .now() + terminationGracePeriod) == .success {
+            return
+        }
+
+        if process.isRunning {
+            _ = Darwin.kill(pid, SIGKILL)
+            _ = exitSemaphore.wait(timeout: .now() + terminationGracePeriod)
+        }
     }
 }
 
