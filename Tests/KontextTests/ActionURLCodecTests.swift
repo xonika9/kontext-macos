@@ -238,7 +238,232 @@ final class ActionURLCodecTests: XCTestCase {
         XCTAssertEqual(decoded.targets.first?.path, base)
     }
 
+    func testRejectsDuplicateActionTokenAndTemplateParametersInAnyOrder() {
+        let duplicateActionCases: [[URLQueryItem]] = [
+            [
+                URLQueryItem(name: "action", value: "copyPath"),
+                URLQueryItem(name: "action", value: "openInVSCode"),
+                URLQueryItem(name: "token", value: token),
+                URLQueryItem(name: "target", value: "/tmp")
+            ],
+            [
+                URLQueryItem(name: "action", value: "openInVSCode"),
+                URLQueryItem(name: "action", value: "copyPath"),
+                URLQueryItem(name: "token", value: token),
+                URLQueryItem(name: "target", value: "/tmp")
+            ],
+            [
+                URLQueryItem(name: "action", value: "copyPath"),
+                URLQueryItem(name: "action", value: nil),
+                URLQueryItem(name: "token", value: token),
+                URLQueryItem(name: "target", value: "/tmp")
+            ],
+            [
+                URLQueryItem(name: "action", value: nil),
+                URLQueryItem(name: "action", value: "copyPath"),
+                URLQueryItem(name: "token", value: token),
+                URLQueryItem(name: "target", value: "/tmp")
+            ],
+            [
+                URLQueryItem(name: "action", value: ""),
+                URLQueryItem(name: "action", value: "copyPath"),
+                URLQueryItem(name: "token", value: token),
+                URLQueryItem(name: "target", value: "/tmp")
+            ]
+        ]
+
+        for items in duplicateActionCases {
+            let url = makeRawURL(queryItems: items)
+            XCTAssertThrowsError(try ActionURLCodec.decode(url, expectedToken: token)) { error in
+                XCTAssertEqual(error as? ActionURLCodecError, .duplicateParameter("action"))
+            }
+        }
+
+        let otherToken = String(repeating: "f", count: 64)
+        let duplicateTokenCases: [[URLQueryItem]] = [
+            [
+                URLQueryItem(name: "action", value: "copyPath"),
+                URLQueryItem(name: "token", value: token),
+                URLQueryItem(name: "token", value: otherToken),
+                URLQueryItem(name: "target", value: "/tmp")
+            ],
+            [
+                URLQueryItem(name: "action", value: "copyPath"),
+                URLQueryItem(name: "token", value: otherToken),
+                URLQueryItem(name: "token", value: token),
+                URLQueryItem(name: "target", value: "/tmp")
+            ],
+            [
+                URLQueryItem(name: "action", value: "copyPath"),
+                URLQueryItem(name: "token", value: token),
+                URLQueryItem(name: "token", value: nil),
+                URLQueryItem(name: "target", value: "/tmp")
+            ],
+            [
+                URLQueryItem(name: "action", value: "copyPath"),
+                URLQueryItem(name: "token", value: nil),
+                URLQueryItem(name: "token", value: token),
+                URLQueryItem(name: "target", value: "/tmp")
+            ],
+            [
+                URLQueryItem(name: "action", value: "copyPath"),
+                URLQueryItem(name: "token", value: ""),
+                URLQueryItem(name: "token", value: token),
+                URLQueryItem(name: "target", value: "/tmp")
+            ]
+        ]
+
+        for items in duplicateTokenCases {
+            let url = makeRawURL(queryItems: items)
+            XCTAssertThrowsError(try ActionURLCodec.decode(url, expectedToken: token)) { error in
+                XCTAssertEqual(error as? ActionURLCodecError, .duplicateParameter("token"))
+            }
+        }
+
+        let duplicateTemplateCases: [[URLQueryItem]] = [
+            [
+                URLQueryItem(name: "action", value: "createFile"),
+                URLQueryItem(name: "token", value: token),
+                URLQueryItem(name: "template", value: "md"),
+                URLQueryItem(name: "template", value: "txt"),
+                URLQueryItem(name: "target", value: "/tmp")
+            ],
+            [
+                URLQueryItem(name: "action", value: "createFile"),
+                URLQueryItem(name: "token", value: token),
+                URLQueryItem(name: "template", value: "txt"),
+                URLQueryItem(name: "template", value: "md"),
+                URLQueryItem(name: "target", value: "/tmp")
+            ],
+            [
+                URLQueryItem(name: "action", value: "createFile"),
+                URLQueryItem(name: "token", value: token),
+                URLQueryItem(name: "template", value: "md"),
+                URLQueryItem(name: "template", value: nil),
+                URLQueryItem(name: "target", value: "/tmp")
+            ],
+            [
+                URLQueryItem(name: "action", value: "createFile"),
+                URLQueryItem(name: "token", value: token),
+                URLQueryItem(name: "template", value: nil),
+                URLQueryItem(name: "template", value: "md"),
+                URLQueryItem(name: "target", value: "/tmp")
+            ],
+            [
+                URLQueryItem(name: "action", value: "createFile"),
+                URLQueryItem(name: "token", value: token),
+                URLQueryItem(name: "template", value: ""),
+                URLQueryItem(name: "template", value: "md"),
+                URLQueryItem(name: "target", value: "/tmp")
+            ]
+        ]
+
+        for items in duplicateTemplateCases {
+            let url = makeRawURL(queryItems: items)
+            XCTAssertThrowsError(try ActionURLCodec.decode(url, expectedToken: token)) { error in
+                XCTAssertEqual(error as? ActionURLCodecError, .duplicateParameter("template"))
+            }
+        }
+    }
+
+    func testRejectsNulByteInTargetPathAndTemplateID() {
+        let nulTargetURL = URL(string: "kontext://run?action=openInVSCode&token=\(token)&target=/tmp/file%00.txt")!
+        XCTAssertThrowsError(try ActionURLCodec.decode(nulTargetURL, expectedToken: token)) { error in
+            XCTAssertEqual(error as? ActionURLCodecError, .invalidTarget("/tmp/file\0.txt"))
+        }
+
+        let nulTargetCommand = KontextCommand(
+            action: .openInVSCode,
+            targets: [URL(fileURLWithPath: "/tmp/file\0.txt")],
+            token: token
+        )
+        XCTAssertThrowsError(try ActionURLCodec.encode(nulTargetCommand)) { error in
+            XCTAssertEqual(error as? ActionURLCodecError, .invalidTarget("/tmp/file\0.txt"))
+        }
+
+        let nulTemplateURL = URL(string: "kontext://run?action=createFile&token=\(token)&template=md%00evil&target=/tmp")!
+        XCTAssertThrowsError(try ActionURLCodec.decode(nulTemplateURL, expectedToken: token)) { error in
+            XCTAssertEqual(error as? ActionURLCodecError, .invalidTemplate)
+        }
+
+        let nulTemplateCommand = KontextCommand(
+            action: .createFile,
+            targets: [URL(fileURLWithPath: "/tmp")],
+            templateID: "md\0evil",
+            token: token
+        )
+        XCTAssertThrowsError(try ActionURLCodec.encode(nulTemplateCommand)) { error in
+            XCTAssertEqual(error as? ActionURLCodecError, .invalidTemplate)
+        }
+    }
+
+    func testRejectsNonFileTargetURLAtEncodeTime() {
+        let remoteURL = URL(string: "https://example.com/tmp/file.txt")!
+        let command = KontextCommand(
+            action: .openInVSCode,
+            targets: [remoteURL],
+            token: token
+        )
+
+        XCTAssertThrowsError(try ActionURLCodec.encode(command)) { error in
+            XCTAssertEqual(error as? ActionURLCodecError, .invalidTarget(remoteURL.absoluteString))
+        }
+    }
+
+    func testRoundTripPreservesOrderAndSpecialCharactersInMultipleTargets() throws {
+        let targets = [
+            URL(fileURLWithPath: "/tmp/отчёт 100% + черновик & правки.md"),
+            URL(fileURLWithPath: "/tmp/папка/a&b+c%20d — финал.txt")
+        ]
+        let command = KontextCommand(
+            action: .openInVSCode,
+            targets: targets,
+            templateID: nil,
+            token: token
+        )
+
+        let url = try ActionURLCodec.encode(command)
+        let decoded = try ActionURLCodec.decode(url, expectedToken: token)
+
+        XCTAssertEqual(decoded.targets.map(\.path), targets.map(\.path))
+        XCTAssertEqual(decoded, command)
+    }
+
+    func testToleratesUnknownQueryKeysWhileStillRejectingInvalidToken() throws {
+        let validURL = makeRawURL(queryItems: [
+            URLQueryItem(name: "unknown", value: "1"),
+            URLQueryItem(name: "action", value: "copyPath"),
+            URLQueryItem(name: "extra", value: nil),
+            URLQueryItem(name: "unknown", value: "2"),
+            URLQueryItem(name: "token", value: token),
+            URLQueryItem(name: "target", value: "/tmp/first"),
+            URLQueryItem(name: "target", value: "/tmp/second")
+        ])
+
+        let decoded = try ActionURLCodec.decode(validURL, expectedToken: token)
+        XCTAssertEqual(decoded.action, .copyPath)
+        XCTAssertEqual(decoded.targets.map(\.path), ["/tmp/first", "/tmp/second"])
+        XCTAssertEqual(decoded.token, token)
+
+        let wrongToken = String(repeating: "f", count: 64)
+        XCTAssertThrowsError(try ActionURLCodec.decode(validURL, expectedToken: wrongToken)) { error in
+            XCTAssertEqual(error as? ActionURLCodecError, .tokenMismatch)
+        }
+    }
+
     // MARK: - Helpers
+
+    private func makeRawURL(
+        scheme: String = "kontext",
+        host: String = "run",
+        queryItems: [URLQueryItem]
+    ) -> URL {
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = host
+        components.queryItems = queryItems
+        return components.url!
+    }
 
     private func makeURL(
         scheme: String = "kontext",
