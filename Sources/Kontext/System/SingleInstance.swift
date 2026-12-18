@@ -158,30 +158,38 @@ final class ForwardedURLQueue: @unchecked Sendable {
     private let fileManager: FileManager
     private let maxAge: TimeInterval
     private let now: @Sendable () -> Date
+    private let onDirectoryOpened: @Sendable () -> Void
     private let lock = NSLock()
 
     init(
         directoryURL: URL = KontextConstants.pendingURLsDirectoryURL(),
         fileManager: FileManager = .default,
         maxAge: TimeInterval = ForwardedURLQueue.defaultMaxAge,
-        now: @escaping @Sendable () -> Date = Date.init
+        now: @escaping @Sendable () -> Date = Date.init,
+        onDirectoryOpened: @escaping @Sendable () -> Void = {}
     ) {
         self.directoryURL = directoryURL
         self.fileManager = fileManager
         self.maxAge = maxAge
         self.now = now
+        self.onDirectoryOpened = onDirectoryOpened
     }
 
     func enqueue(_ url: URL) throws {
         try lock.withLock {
-            try prepareDirectory()
+            let dirDescriptor = try openPinnedQueueDirectory()
+            defer {
+                close(dirDescriptor)
+            }
+
             let identifier = UUID().uuidString
-            let tempURL = directoryURL.appendingPathComponent(".\(identifier).tmp", isDirectory: false)
-            let finalURL = directoryURL.appendingPathComponent("\(identifier).url", isDirectory: false)
+            let tempName = ".\(identifier).tmp"
+            let finalName = "\(identifier).url"
             let data = Data(url.absoluteString.utf8)
 
-            let descriptor = open(
-                tempURL.path,
+            let descriptor = openat(
+                dirDescriptor,
+                tempName,
                 O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
                 0o600
             )
@@ -191,7 +199,7 @@ final class ForwardedURLQueue: @unchecked Sendable {
             var shouldRemoveTemp = true
             defer {
                 if shouldRemoveTemp {
-                    unlink(tempURL.path)
+                    unlinkat(dirDescriptor, tempName, 0)
                 }
             }
 
@@ -199,9 +207,11 @@ final class ForwardedURLQueue: @unchecked Sendable {
                 close(descriptor)
                 throw QueueError.writeFailed
             }
-            close(descriptor)
+            guard close(descriptor) == 0 else {
+                throw QueueError.writeFailed
+            }
 
-            guard rename(tempURL.path, finalURL.path) == 0 else {
+            guard renameat(dirDescriptor, tempName, dirDescriptor, finalName) == 0 else {
                 throw QueueError.writeFailed
             }
             shouldRemoveTemp = false
@@ -343,34 +353,56 @@ final class ForwardedURLQueue: @unchecked Sendable {
         }
     }
 
-    private func prepareDirectory() throws {
-        do {
-            try fileManager.createDirectory(
-                at: directoryURL,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-        } catch {
-            throw QueueError.unavailableQueueDirectory
-        }
-        let values = try? directoryURL.resourceValues(
-            forKeys: [.isDirectoryKey, .isSymbolicLinkKey]
+    private func openPinnedQueueDirectory() throws -> Int32 {
+        let dirDescriptor: Int32
+        let existingDescriptor = open(
+            directoryURL.path,
+            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
         )
-        guard values?.isDirectory == true, values?.isSymbolicLink != true else {
-            throw QueueError.unavailableQueueDirectory
-        }
-        let attributes = try? fileManager.attributesOfItem(atPath: directoryURL.path)
-        let currentMode = (attributes?[.posixPermissions] as? NSNumber)?.intValue
-        if currentMode != 0o700 {
+        if existingDescriptor >= 0 {
+            dirDescriptor = existingDescriptor
+        } else if errno == ENOENT {
             do {
-                try fileManager.setAttributes(
-                    [.posixPermissions: 0o700],
-                    ofItemAtPath: directoryURL.path
+                try fileManager.createDirectory(
+                    at: directoryURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
                 )
             } catch {
                 throw QueueError.unavailableQueueDirectory
             }
+            if mkdir(directoryURL.path, 0o700) != 0 && errno != EEXIST {
+                throw QueueError.unavailableQueueDirectory
+            }
+            let createdDescriptor = open(
+                directoryURL.path,
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+            )
+            guard createdDescriptor >= 0 else {
+                throw QueueError.unavailableQueueDirectory
+            }
+            dirDescriptor = createdDescriptor
+        } else {
+            throw QueueError.unavailableQueueDirectory
         }
+
+        var dirStat = stat()
+        guard fstat(dirDescriptor, &dirStat) == 0,
+              (dirStat.st_mode & S_IFMT) == S_IFDIR,
+              dirStat.st_uid == getuid() else {
+            close(dirDescriptor)
+            throw QueueError.unavailableQueueDirectory
+        }
+
+        onDirectoryOpened()
+
+        if (dirStat.st_mode & 0o7777) != 0o700 {
+            guard fchmod(dirDescriptor, 0o700) == 0 else {
+                close(dirDescriptor)
+                throw QueueError.unavailableQueueDirectory
+            }
+        }
+
+        return dirDescriptor
     }
 
     private static func writeAll(_ data: Data, to descriptor: Int32) -> Bool {

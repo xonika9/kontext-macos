@@ -684,6 +684,176 @@ final class DistributedActivationChannelTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: nonUUIDFile.path))
     }
 
+    func testEnqueuePinsDirectoryDescriptorAcrossPathSwap() throws {
+        let root = try makeTempDirectory(prefix: "kontext-pin")
+        let queuePath = root.appendingPathComponent("pending-urls", isDirectory: true)
+        let relocatedOriginal = root.appendingPathComponent("pending-urls-original", isDirectory: true)
+        let replacementDirectory = root.appendingPathComponent("replacement", isDirectory: true)
+
+        try FileManager.default.createDirectory(at: queuePath, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: queuePath.path)
+        try FileManager.default.createDirectory(at: replacementDirectory, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: replacementDirectory.path)
+
+        let swapError = LockedErrorBox()
+        let queue = ForwardedURLQueue(
+            directoryURL: queuePath,
+            onDirectoryOpened: {
+                do {
+                    try FileManager.default.moveItem(at: queuePath, to: relocatedOriginal)
+                    try FileManager.default.moveItem(at: replacementDirectory, to: queuePath)
+                } catch {
+                    swapError.store(error)
+                }
+            }
+        )
+
+        let url = URL(string: "kontext://run?action=createFile&token=abc&target=%2Ftmp")!
+        try queue.enqueue(url)
+        XCTAssertNil(swapError.error)
+
+        let swappedAttributes = try FileManager.default.attributesOfItem(atPath: queuePath.path)
+        XCTAssertEqual(
+            (swappedAttributes[.posixPermissions] as? NSNumber)?.uint16Value,
+            0o755,
+            "Swapped directory at queue path must not be chmodded"
+        )
+        XCTAssertTrue(
+            try FileManager.default.contentsOfDirectory(atPath: queuePath.path).isEmpty,
+            "Swapped directory at queue path must not receive any files"
+        )
+
+        let originalAttributes = try FileManager.default.attributesOfItem(atPath: relocatedOriginal.path)
+        XCTAssertEqual(
+            (originalAttributes[.posixPermissions] as? NSNumber)?.uint16Value,
+            0o700,
+            "Pinned original directory must be chmodded to 0700"
+        )
+        let originalEntries = try FileManager.default.contentsOfDirectory(
+            at: relocatedOriginal,
+            includingPropertiesForKeys: nil
+        )
+        XCTAssertEqual(originalEntries.count, 1)
+        let publishedFile = try XCTUnwrap(originalEntries.first)
+        XCTAssertEqual(publishedFile.pathExtension, "url")
+        let fileAttributes = try FileManager.default.attributesOfItem(atPath: publishedFile.path)
+        XCTAssertEqual((fileAttributes[.posixPermissions] as? NSNumber)?.uint16Value, 0o600)
+        XCTAssertEqual(try String(contentsOf: publishedFile, encoding: .utf8), url.absoluteString)
+
+        let originalQueue = ForwardedURLQueue(directoryURL: relocatedOriginal)
+        XCTAssertEqual(originalQueue.drain(), [url])
+    }
+
+    func testEnqueueRejectsSymlinkedQueueDirectoryWithoutModifyingTarget() throws {
+        let root = try makeTempDirectory(prefix: "kontext-symlink-enqueue")
+        let victimDirectory = root.appendingPathComponent("victim", isDirectory: true)
+        try FileManager.default.createDirectory(at: victimDirectory, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: victimDirectory.path)
+
+        let symlinkQueue = root.appendingPathComponent("pending-urls", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: symlinkQueue, withDestinationURL: victimDirectory)
+
+        let url = URL(string: "kontext://run?action=createFile&token=abc&target=%2Ftmp")!
+        let queue = ForwardedURLQueue(directoryURL: symlinkQueue)
+        XCTAssertThrowsError(try queue.enqueue(url)) { error in
+            guard case ForwardedURLQueue.QueueError.unavailableQueueDirectory = error else {
+                XCTFail("Expected unavailableQueueDirectory, got \(error)")
+                return
+            }
+        }
+
+        let victimAttributes = try FileManager.default.attributesOfItem(atPath: victimDirectory.path)
+        XCTAssertEqual(
+            (victimAttributes[.posixPermissions] as? NSNumber)?.uint16Value,
+            0o755,
+            "enqueue() must never chmod a symlink target directory"
+        )
+        XCTAssertTrue(
+            try FileManager.default.contentsOfDirectory(atPath: victimDirectory.path).isEmpty,
+            "enqueue() must never write files into a symlink target directory"
+        )
+
+        let danglingTarget = root.appendingPathComponent("dangling-target", isDirectory: true)
+        let danglingSymlink = root.appendingPathComponent("dangling-pending-urls", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: danglingSymlink, withDestinationURL: danglingTarget)
+
+        let danglingQueue = ForwardedURLQueue(directoryURL: danglingSymlink)
+        XCTAssertThrowsError(try danglingQueue.enqueue(url)) { error in
+            guard case ForwardedURLQueue.QueueError.unavailableQueueDirectory = error else {
+                XCTFail("Expected unavailableQueueDirectory, got \(error)")
+                return
+            }
+        }
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: danglingTarget.path),
+            "enqueue() must never create a dangling symlink target"
+        )
+    }
+
+    func testConcurrentWritersAndSingleDrainerDeliverEveryWriteOnceWithoutTempFiles() throws {
+        let pendingDirectory = makePendingDirectory()
+        let writerCount = 6
+        let urlsPerWriter = 25
+
+        let enqueuedRecorder = URLRecorder()
+        let drainedRecorder = URLRecorder()
+        let writeErrors = LockedErrorBox()
+        let writersDone = LockedFlag()
+
+        let writersGroup = DispatchGroup()
+        let drainerGroup = DispatchGroup()
+
+        drainerGroup.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let drainer = ForwardedURLQueue(directoryURL: pendingDirectory)
+            while !writersDone.value {
+                for url in drainer.drain() {
+                    drainedRecorder.append(url)
+                }
+            }
+            for url in drainer.drain() {
+                drainedRecorder.append(url)
+            }
+            drainerGroup.leave()
+        }
+
+        for writerIndex in 0..<writerCount {
+            writersGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                let writer = ForwardedURLQueue(directoryURL: pendingDirectory)
+                for itemIndex in 0..<urlsPerWriter {
+                    let url = URL(
+                        string: "kontext://run?action=copyPath&token=abc&target=%2Ftmp%2Fw\(writerIndex)-i\(itemIndex)"
+                    )!
+                    do {
+                        try writer.enqueue(url)
+                        enqueuedRecorder.append(url)
+                    } catch {
+                        writeErrors.store(error)
+                    }
+                }
+                writersGroup.leave()
+            }
+        }
+
+        writersGroup.wait()
+        writersDone.setTrue()
+        drainerGroup.wait()
+
+        XCTAssertNil(writeErrors.error)
+        let enqueued = enqueuedRecorder.urls
+        let drained = drainedRecorder.urls
+        XCTAssertEqual(enqueued.count, writerCount * urlsPerWriter)
+        XCTAssertEqual(drained.count, enqueued.count, "Every successful write must be delivered exactly once")
+        XCTAssertEqual(Set(drained), Set(enqueued))
+
+        let remainingEntries = try FileManager.default.contentsOfDirectory(atPath: pendingDirectory.path)
+        XCTAssertTrue(
+            remainingEntries.isEmpty,
+            "No .tmp or .url files should remain after final drain, found: \(remainingEntries)"
+        )
+    }
+
     private func makePendingDirectory() -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("kontext-pending-\(UUID().uuidString)", isDirectory: true)
@@ -727,6 +897,42 @@ private final class URLRecorder: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return recorded
+    }
+}
+
+private final class LockedErrorBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Error?
+
+    func store(_ error: Error) {
+        lock.lock()
+        if stored == nil {
+            stored = error
+        }
+        lock.unlock()
+    }
+
+    var error: Error? {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+
+    func setTrue() {
+        lock.lock()
+        flag = true
+        lock.unlock()
+    }
+
+    var value: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return flag
     }
 }
 
