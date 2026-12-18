@@ -111,8 +111,8 @@ pluginkit -e use -i dev.gotacat.Kontext.FinderSync
 `pluginkit -r <path>` removes its extension registration. Run both against the
 copy you want Finder to forget. LaunchServices and PlugInKit ignore bundles
 inside dot-prefixed directories, so keep a development copy in a normal
-directory such as `dist/`, not under a hidden folder. The Settings window can
-also re-register the running copy («Включить / переустановить») and reports the
+directory such as `dist/`, not under a hidden folder. The Settings popover can
+also re-register the running copy ("Reload" / «Переустановить») and reports the
 extension status.
 
 ## Cutting a version
