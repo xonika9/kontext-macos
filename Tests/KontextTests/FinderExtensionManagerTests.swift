@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import Kontext
@@ -355,6 +356,123 @@ final class FinderExtensionManagerTests: XCTestCase {
         )
     }
 
+    func testAutoRegistrationTimeoutDoesNotPersistMarkerAndAllowsRetry() throws {
+        let runner = ProcessRunnerSpy()
+        runner.setErrorOnRun(SystemProcessRunnerError.timedOut)
+        let manager = makeManager(runner: runner)
+        let appBundleURL = URL(fileURLWithPath: "/Applications/Kontext.app", isDirectory: true)
+
+        XCTAssertEqual(manager.currentStatus(), .unknown)
+        XCTAssertThrowsError(try manager.ensureRegisteredIfNeeded(
+            currentVersion: "26.12.18.1",
+            appBundleURL: appBundleURL
+        )) { error in
+            XCTAssertEqual(error as? SystemProcessRunnerError, .timedOut)
+            XCTAssertFalse(error.localizedDescription.isEmpty)
+            XCTAssertFalse(error.localizedDescription.contains("lsregister"))
+            XCTAssertFalse(error.localizedDescription.contains("pluginkit"))
+        }
+        XCTAssertNil(defaults.string(forKey: FinderExtensionManager.lastRegisteredVersionKey))
+
+        runner.setErrorOnRun(nil)
+        XCTAssertTrue(try manager.ensureRegisteredIfNeeded(
+            currentVersion: "26.12.18.1",
+            appBundleURL: appBundleURL
+        ))
+        XCTAssertEqual(
+            defaults.string(forKey: FinderExtensionManager.lastRegisteredVersionKey),
+            "26.12.18.1|/Applications/Kontext.app"
+        )
+    }
+
+    // MARK: - SystemProcessRunner
+
+    func testSystemProcessRunnerTimesOutHangingSubprocessAndRecoversOnNextCall() throws {
+        let runner = SystemProcessRunner(timeout: 0.25, terminationGracePeriod: 0.1)
+        let start = Date()
+
+        XCTAssertThrowsError(try runner.run(executablePath: "/bin/sleep", arguments: ["30"])) { error in
+            XCTAssertEqual(error as? SystemProcessRunnerError, .timedOut)
+            let message = error.localizedDescription
+            XCTAssertFalse(message.isEmpty)
+            XCTAssertFalse(message.contains("/bin/sleep"))
+            XCTAssertFalse(message.contains("30"))
+        }
+
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertLessThan(elapsed, 2.0, "Timed-out subprocess must not block for the child's full sleep")
+
+        let recovered = try runner.run(executablePath: "/bin/echo", arguments: ["recovered"])
+        XCTAssertEqual(recovered, ProcessResult(exitCode: 0, standardOutput: "recovered\n"))
+    }
+
+    func testSystemProcessRunnerEscalatesToSIGKILLWhenChildIgnoresSIGTERM() throws {
+        let tempDir = try makeTempDirectory(prefix: "kontext-sigkill")
+        let pidFileURL = tempDir.appendingPathComponent("child.pid")
+        let runner = SystemProcessRunner(timeout: 0.3, terminationGracePeriod: 0.1)
+        let start = Date()
+
+        XCTAssertThrowsError(
+            try runner.run(
+                executablePath: "/bin/sh",
+                arguments: ["-c", "echo $$ > \"$1\"; trap '' TERM; exec /bin/sleep 30", "_", pidFileURL.path]
+            )
+        ) { error in
+            XCTAssertEqual(error as? SystemProcessRunnerError, .timedOut)
+        }
+
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertLessThan(elapsed, 2.0)
+
+        let pidText = try String(contentsOf: pidFileURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let childPID = try XCTUnwrap(pid_t(pidText))
+        XCTAssertEqual(Darwin.kill(childPID, 0), -1)
+        XCTAssertEqual(errno, ESRCH, "Child process ignoring SIGTERM must be terminated via SIGKILL")
+    }
+
+    func testSystemProcessRunnerBoundsPipeDrainWhenDescendantHoldsStdoutOpen() throws {
+        let tempDir = try makeTempDirectory(prefix: "kontext-held-pipe")
+        let pidFileURL = tempDir.appendingPathComponent("descendant.pid")
+        addTeardownBlock {
+            if let text = try? String(contentsOf: pidFileURL, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               let bgPID = pid_t(text),
+               bgPID > 0
+            {
+                _ = Darwin.kill(bgPID, SIGKILL)
+            }
+        }
+
+        let runner = SystemProcessRunner(timeout: 0.25, terminationGracePeriod: 0.1)
+        let start = Date()
+
+        XCTAssertThrowsError(
+            try runner.run(
+                executablePath: "/bin/sh",
+                arguments: ["-c", "printf partial; /bin/sleep 5 & echo $! > \"$1\"", "_", pidFileURL.path]
+            )
+        ) { error in
+            XCTAssertEqual(error as? SystemProcessRunnerError, .timedOut)
+        }
+
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertLessThan(elapsed, 2.0, "Pipe draining must stay bounded when a descendant holds stdout open")
+    }
+
+    func testSystemProcessRunnerCapturesLargeStdoutWithoutPipeDeadlock() throws {
+        let runner = SystemProcessRunner(timeout: 5.0, terminationGracePeriod: 0.1)
+        let expectedByteCount = 200 * 1024
+
+        let result = try runner.run(
+            executablePath: "/bin/sh",
+            arguments: ["-c", "dd if=/dev/zero bs=1024 count=200 2>/dev/null | tr '\\0' 'A'"]
+        )
+
+        XCTAssertEqual(result.exitCode, 0)
+        XCTAssertEqual(result.standardOutput.utf8.count, expectedByteCount)
+        XCTAssertEqual(result.standardOutput, String(repeating: "A", count: expectedByteCount))
+    }
+
     // MARK: - Helpers
 
     private func makeManager(
@@ -384,7 +502,7 @@ private final class ProcessRunnerSpy: ProcessRunning, @unchecked Sendable {
     private var recordedInvocations: [ProcessInvocation] = []
     private var queuedResults: [ProcessResult] = []
     private var defaultResult = ProcessResult(exitCode: 0)
-    private var shouldThrow = false
+    private var errorToThrow: Error?
 
     var invocations: [ProcessInvocation] {
         mutex.lock()
@@ -399,8 +517,12 @@ private final class ProcessRunnerSpy: ProcessRunning, @unchecked Sendable {
     }
 
     func setThrowOnRun(_ value: Bool) {
+        setErrorOnRun(value ? ProcessRunnerSpyError.launchFailed : nil)
+    }
+
+    func setErrorOnRun(_ error: Error?) {
         mutex.lock()
-        shouldThrow = value
+        errorToThrow = error
         mutex.unlock()
     }
 
@@ -409,7 +531,7 @@ private final class ProcessRunnerSpy: ProcessRunning, @unchecked Sendable {
         recordedInvocations.append(
             ProcessInvocation(executablePath: executablePath, arguments: arguments)
         )
-        let throwNow = shouldThrow
+        let error = errorToThrow
         let result: ProcessResult
         if queuedResults.isEmpty {
             result = defaultResult
@@ -418,8 +540,8 @@ private final class ProcessRunnerSpy: ProcessRunning, @unchecked Sendable {
         }
         mutex.unlock()
 
-        if throwNow {
-            throw ProcessRunnerSpyError.launchFailed
+        if let error {
+            throw error
         }
         return result
     }
