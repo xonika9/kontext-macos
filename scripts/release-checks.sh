@@ -51,7 +51,7 @@ step "package"
 "$release_repo_root/scripts/package-app.sh"
 
 step "smoke test"
-"$release_repo_root/scripts/smoke-test-app.sh" "$app_path"
+KONTEXT_SMOKE_STATIC_ONLY=0 "$release_repo_root/scripts/smoke-test-app.sh" "$app_path"
 
 step "release artifacts"
 "$release_repo_root/scripts/build-release-artifacts.sh"
