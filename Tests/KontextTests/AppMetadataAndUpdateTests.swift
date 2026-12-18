@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Observation
 import Sparkle
@@ -487,5 +488,115 @@ final class UpdateViewModelTests: XCTestCase {
         )
         model.attach(checker)
         return model
+    }
+}
+
+@MainActor
+final class UpdaterConfigurationValidationTests: XCTestCase {
+    private let validFeedURL = "https://example.com/releases/latest/download/appcast.xml"
+    private let validKey32Bytes = Data(repeating: 0x2A, count: 32).base64EncodedString()
+
+    func testAbsentFeedAndKeyIsUnconfigured() {
+        let info: [String: Any] = [:]
+
+        XCTAssertEqual(AppDelegate.updaterConfigurationStatus(info: info), .unconfigured)
+        XCTAssertFalse(AppDelegate.isUpdaterConfigured(info: info))
+
+        let delegate = AppDelegate()
+        delegate.scheduleUpdaterStartup(info: info)
+        XCTAssertEqual(delegate.updates.state, .idle)
+        XCTAssertFalse(delegate.updates.isAvailable)
+        XCTAssertFalse(delegate.updates.canCheck)
+    }
+
+    func testPartialConfigurationIsRejectedAsInvalid() {
+        let cases: [[String: Any]] = [
+            ["SUFeedURL": validFeedURL],
+            ["SUPublicEDKey": validKey32Bytes],
+            ["SUFeedURL": "", "SUPublicEDKey": ""]
+        ]
+
+        for info in cases {
+            XCTAssertEqual(AppDelegate.updaterConfigurationStatus(info: info), .invalid)
+            XCTAssertFalse(AppDelegate.isUpdaterConfigured(info: info))
+
+            let delegate = AppDelegate()
+            delegate.scheduleUpdaterStartup(info: info)
+            XCTAssertEqual(
+                delegate.updates.state,
+                .failed("Couldn't prepare updates. Restart the app.")
+            )
+            XCTAssertFalse(delegate.updates.isAvailable)
+            XCTAssertFalse(delegate.updates.canCheck)
+        }
+    }
+
+    func testMalformedOrInsecureFeedURLsAreRejected() {
+        let badURLs = [
+            "http://example.com/appcast.xml",
+            " https://example.com/appcast.xml",
+            "https://example.com/appcast.xml ",
+            "https://example.com/appcast.xml\n",
+            "https://example.com/\u{0000}appcast.xml",
+            "https:///appcast.xml",
+            "https://"
+        ]
+
+        for feedURL in badURLs {
+            let info: [String: Any] = [
+                "SUFeedURL": feedURL,
+                "SUPublicEDKey": validKey32Bytes
+            ]
+            XCTAssertEqual(
+                AppDelegate.updaterConfigurationStatus(info: info),
+                .invalid,
+                "Expected invalid status for feed URL: \(feedURL.debugDescription)"
+            )
+            XCTAssertFalse(AppDelegate.isUpdaterConfigured(info: info))
+        }
+    }
+
+    func testMalformedOrWrongLengthEdDSAKeysAreRejected() {
+        let key31Bytes = Data(repeating: 0x2A, count: 31).base64EncodedString()
+        let key33Bytes = Data(repeating: 0x2A, count: 33).base64EncodedString()
+        let badKeys = [
+            "not-valid-base64!!!",
+            " \(validKey32Bytes)",
+            "\(validKey32Bytes)\n",
+            key31Bytes,
+            key33Bytes
+        ]
+
+        for publicKey in badKeys {
+            let info: [String: Any] = [
+                "SUFeedURL": validFeedURL,
+                "SUPublicEDKey": publicKey
+            ]
+            XCTAssertEqual(
+                AppDelegate.updaterConfigurationStatus(info: info),
+                .invalid,
+                "Expected invalid status for key: \(publicKey.debugDescription)"
+            )
+            XCTAssertFalse(AppDelegate.isUpdaterConfigured(info: info))
+        }
+    }
+
+    func testValidHTTPSFeedAnd32ByteKeyPermitsStartup() {
+        let info: [String: Any] = [
+            "SUFeedURL": validFeedURL,
+            "SUPublicEDKey": validKey32Bytes
+        ]
+
+        XCTAssertEqual(AppDelegate.updaterConfigurationStatus(info: info), .valid)
+        XCTAssertTrue(AppDelegate.isUpdaterConfigured(info: info))
+
+        let delegate = AppDelegate()
+        defer {
+            delegate.applicationWillTerminate(
+                Notification(name: NSApplication.willTerminateNotification)
+            )
+        }
+        delegate.scheduleUpdaterStartup(info: info)
+        XCTAssertEqual(delegate.updates.state, .preparing)
     }
 }
