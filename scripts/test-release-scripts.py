@@ -282,9 +282,19 @@ class ReleaseScriptTests(unittest.TestCase):
         )
 
     def sign_framework(self, framework):
+        xpc_dir = framework / "Versions/B/XPCServices"
+        if xpc_dir.exists():
+            for xpc in sorted(xpc_dir.glob("*.xpc")):
+                self.run_codesign(
+                    "--force", "--sign", "-", "--timestamp=none",
+                    "--options", "runtime", xpc,
+                )
         autoupdate = framework / "Versions/B/Autoupdate"
         if autoupdate.exists():
-            self.run_codesign("--force", "--sign", "-", "--timestamp=none", autoupdate)
+            self.run_codesign(
+                "--force", "--sign", "-", "--timestamp=none",
+                "--options", "runtime", autoupdate,
+            )
         self.run_codesign("--force", "--sign", "-", "--timestamp=none", framework)
 
     def sign(self, app):
@@ -296,6 +306,20 @@ class ReleaseScriptTests(unittest.TestCase):
             self.sign_appex(app)
         self.run_codesign("--force", "--sign", "-", "--timestamp=none", app)
 
+    def add_sparkle_xpc_helpers(self, framework):
+        for exec_name in ("Downloader", "Installer"):
+            xpc = framework / "Versions/B/XPCServices" / f"{exec_name}.xpc"
+            (xpc / "Contents/MacOS").mkdir(parents=True)
+            shutil.copyfile(self.stub_binaries["arm64"], xpc / "Contents/MacOS" / exec_name)
+            (xpc / "Contents/MacOS" / exec_name).chmod(0o755)
+            (xpc / "Contents/Info.plist").write_bytes(plistlib.dumps({
+                "CFBundleIdentifier": f"fixture.Sparkle.{exec_name}",
+                "CFBundleExecutable": exec_name,
+                "CFBundlePackageType": "XPC!",
+                "CFBundleShortVersionString": "1.0",
+                "CFBundleVersion": "1",
+            }))
+
     def new_bundle(self, name="Kontext"):
         app = self.root / "bundles" / f"{name}.app"
         app.parent.mkdir(parents=True, exist_ok=True)
@@ -304,6 +328,7 @@ class ReleaseScriptTests(unittest.TestCase):
         (contents / "MacOS").mkdir(parents=True)
         (contents / "Resources").mkdir()
         (framework / "Versions/B/Resources").mkdir(parents=True)
+        self.add_sparkle_xpc_helpers(framework)
         values = plistlib.loads(self.info_plist.read_bytes())
         shutil.copyfile(self.stub_binaries["host"], contents / "MacOS/Kontext")
         (contents / "MacOS/Kontext").chmod(0o755)
@@ -1602,6 +1627,7 @@ exec /bin/mv "$@"
 
         framework = fake_bin_path / "Sparkle.framework"
         (framework / "Versions/B/Resources").mkdir(parents=True)
+        self.add_sparkle_xpc_helpers(framework)
         shutil.copyfile(self.stub_binaries["arm64"], framework / "Versions/B/Sparkle")
         (framework / "Versions/B/Sparkle").chmod(0o755)
         shutil.copyfile(self.stub_binaries["arm64"], framework / "Versions/B/Autoupdate")
@@ -1948,6 +1974,7 @@ exec /usr/bin/lipo "$@"
 
         framework = bin_dir / "Sparkle.framework"
         (framework / "Versions/B/Resources").mkdir(parents=True)
+        self.add_sparkle_xpc_helpers(framework)
         sparkle_bin = framework / "Versions/B/Sparkle"
         if universal_sparkle:
             subprocess.run(
@@ -2310,6 +2337,33 @@ exec /usr/bin/lipo "$@"
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn("Static checks passed", result.stdout)
                 self.assertIn("Could not inspect", result.stderr)
+
+    def test_bundle_rejects_sparkle_xpc_helper_without_runtime_flag(self):
+        for xpc_name in ("Downloader.xpc", "Installer.xpc"):
+            with self.subTest(helper=xpc_name):
+                app = self.new_bundle(f"xpc-no-runtime-{xpc_name}")
+                framework = app / "Contents/Frameworks/Sparkle.framework"
+                xpc = framework / "Versions/B/XPCServices" / xpc_name
+                self.run_codesign("--force", "--sign", "-", "--timestamp=none", xpc)
+                self.run_codesign("--force", "--sign", "-", "--timestamp=none", framework)
+                self.run_codesign("--force", "--sign", "-", "--timestamp=none", app)
+                result = self.run_static_smoke(app)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("Static checks passed", result.stdout)
+                self.assertIn("hardened runtime", result.stderr)
+                self.assertIn(xpc_name, result.stderr)
+
+        with self.subTest(case="missing-xpc-helper"):
+            app = self.new_bundle("xpc-missing")
+            framework = app / "Contents/Frameworks/Sparkle.framework"
+            shutil.rmtree(framework / "Versions/B/XPCServices/Downloader.xpc")
+            self.run_codesign("--force", "--sign", "-", "--timestamp=none", framework)
+            self.run_codesign("--force", "--sign", "-", "--timestamp=none", app)
+            result = self.run_static_smoke(app)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("Static checks passed", result.stdout)
+            self.assertIn("Sparkle XPC helper is missing", result.stderr)
+            self.assertIn("Downloader.xpc", result.stderr)
 
     def test_bundle_rejects_missing_or_incomplete_entitlements(self):
         with self.subTest(case="missing-entitlements"):
@@ -3091,6 +3145,7 @@ class SmokeTestScriptTests(unittest.TestCase):
         self.write_executable(self.bin / "codesign", '''#!/bin/sh
 case " $* " in
   *" --entitlements "*) cat "$FAKE_ENTITLEMENTS_FILE" ;;
+  *" -dv "*) echo "CodeDirectory v=20500 size=518 flags=0x10002(adhoc,runtime) hashes=5+7 location=embedded" >&2 ;;
 esac
 exit 0
 ''')
@@ -3146,7 +3201,8 @@ exit 0
         contents = self.app / "Contents"
         (contents / "MacOS").mkdir(parents=True)
         (contents / "Resources").mkdir()
-        (contents / "Frameworks/Sparkle.framework").mkdir(parents=True)
+        (contents / "Frameworks/Sparkle.framework/Versions/B/XPCServices/Downloader.xpc").mkdir(parents=True)
+        (contents / "Frameworks/Sparkle.framework/Versions/B/XPCServices/Installer.xpc").mkdir(parents=True)
         (contents / "Resources/Kontext.icns").write_bytes(b"fixture icon")
         for language in ("ru", "en"):
             language_dir = contents / f"Resources/{language}.lproj"

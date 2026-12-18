@@ -193,14 +193,15 @@ done
 
 # Sign inner-to-outer and never pass --deep: a deep sign of the outer bundle
 # would re-sign the extension and overwrite its sandbox entitlements.
+# Preserve the hardened runtime flag shipped by upstream Sparkle helpers.
 while IFS= read -r -d '' nested_bundle; do
-  codesign --force --sign - --timestamp=none "$nested_bundle"
+  codesign --force --sign - --timestamp=none --options runtime "$nested_bundle"
 done < <(find "$staged_sparkle/Versions/B/XPCServices" -mindepth 1 -maxdepth 1 -type d -name '*.xpc' -print0 2>/dev/null)
 if [[ -d "$staged_sparkle/Versions/B/Updater.app" ]]; then
-  codesign --force --sign - --timestamp=none "$staged_sparkle/Versions/B/Updater.app"
+  codesign --force --sign - --timestamp=none --options runtime "$staged_sparkle/Versions/B/Updater.app"
 fi
 if [[ -f "$staged_sparkle/Versions/B/Autoupdate" ]]; then
-  codesign --force --sign - --timestamp=none "$staged_sparkle/Versions/B/Autoupdate"
+  codesign --force --sign - --timestamp=none --options runtime "$staged_sparkle/Versions/B/Autoupdate"
 fi
 codesign --force --sign - --timestamp=none "$staged_sparkle"
 
