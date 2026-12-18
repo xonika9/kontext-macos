@@ -347,7 +347,7 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
     }
 }
 
-enum LoginItemError: LocalizedError, Equatable {
+enum LoginItemError: Error, Equatable, Sendable, LocalizedError {
     case applicationMustBeInstalled
     case foreignLaunchAgent
 

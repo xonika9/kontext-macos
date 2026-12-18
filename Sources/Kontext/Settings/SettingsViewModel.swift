@@ -326,21 +326,21 @@ final class SettingsViewModel {
         let manager = extensionManager
         let bundleURL = appBundleURL
         let task = Task { [weak self] in
-            let result = await Task.detached(priority: .utility) { () -> (String?, FinderExtensionManager.Status) in
-                let errorMessage: String?
+            let result = await Task.detached(priority: .utility) { () -> (Bool, FinderExtensionManager.Status) in
+                let didFail: Bool
                 do {
                     try manager.registerAndEnable(appBundleURL: bundleURL)
-                    errorMessage = nil
+                    didFail = false
                 } catch {
-                    errorMessage = error.localizedDescription
+                    didFail = true
                 }
-                return (errorMessage, manager.currentStatus())
+                return (didFail, manager.currentStatus())
             }.value
             guard let self else {
                 return
             }
             self.extensionReloadTask = nil
-            self.extensionErrorMessage = result.0
+            self.extensionErrorMessage = result.0 ? self.extensionRegistrationErrorMessage() : nil
             if self.extensionStatus != result.1 {
                 self.extensionStatus = result.1
             }
@@ -359,7 +359,7 @@ final class SettingsViewModel {
         do {
             try loginItem.setEnabled(enabled)
         } catch {
-            loginItemErrorMessage = error.localizedDescription
+            loginItemErrorMessage = loginItemErrorMessage(for: error, enabling: enabled)
         }
         refreshLoginItemStatus()
     }
@@ -380,6 +380,39 @@ final class SettingsViewModel {
 
     func checkForUpdates() {
         updates.checkForUpdates()
+    }
+
+    private func extensionRegistrationErrorMessage() -> String {
+        localized(
+            "finderExtension.error.registrationFailed",
+            fallback: "Couldn't register the Finder extension."
+        )
+    }
+
+    private func loginItemErrorMessage(for error: Error, enabling: Bool) -> String {
+        switch error as? LoginItemError {
+        case .applicationMustBeInstalled:
+            return localized(
+                "loginItem.error.applicationMustBeInstalled",
+                fallback: "Move Kontext to the Applications folder and open it from there."
+            )
+        case .foreignLaunchAgent:
+            return localized(
+                "loginItem.error.foreignLaunchAgent",
+                fallback: "The login item file is already owned by another application."
+            )
+        case nil:
+            if enabling {
+                return localized(
+                    "loginItem.error.enableFailed",
+                    fallback: "Couldn't enable launch at login."
+                )
+            }
+            return localized(
+                "loginItem.error.disableFailed",
+                fallback: "Couldn't disable launch at login."
+            )
+        }
     }
 
     private func localized(_ key: String, fallback: String) -> String {

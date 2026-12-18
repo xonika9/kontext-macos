@@ -26,7 +26,7 @@ final class AppDelegateIncomingURLTests: XCTestCase {
         let secretTemplateName = "SECRET_TEMPLATE_MARKER_7733"
         let secretLaunchDetail = "SECRET_LAUNCH_DETAIL_8844"
 
-        let launcher = StubAppLauncher(error: ActionExecutorError.launchFailed(secretLaunchDetail))
+        let launcher = StubAppLauncher(error: ActionExecutorError.launchFailed)
         let executor = ActionExecutor(
             vsCodeLocator: FakeVSCodeLocator(
                 url: URL(fileURLWithPath: "/Applications/Visual Studio Code.app", isDirectory: true)
