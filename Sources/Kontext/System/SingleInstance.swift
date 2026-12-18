@@ -9,18 +9,21 @@ final class InstanceLock {
 
     private let url: URL
     private let fileManager: FileManager
+    private let expectedOwnerUID: uid_t
     private let flockOperation: @Sendable (Int32, Int32) -> Int32
     private var descriptor: Int32 = -1
 
     init(
         url: URL,
         fileManager: FileManager = .default,
+        expectedOwnerUID: uid_t = getuid(),
         flockOperation: @escaping @Sendable (Int32, Int32) -> Int32 = { descriptor, operation in
             flock(descriptor, operation)
         }
     ) {
         self.url = url
         self.fileManager = fileManager
+        self.expectedOwnerUID = expectedOwnerUID
         self.flockOperation = flockOperation
     }
 
@@ -48,13 +51,32 @@ final class InstanceLock {
             throw Failure.unavailableLockFile
         }
 
-        let opened = open(
-            url.path,
-            O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW,
-            0o600
-        )
+        var opened: Int32
+        repeat {
+            opened = open(
+                url.path,
+                O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                0o600
+            )
+        } while opened < 0 && errno == EINTR
+
         guard opened >= 0 else {
             throw Failure.unavailableLockFile
+        }
+
+        var fileStat = stat()
+        guard fstat(opened, &fileStat) == 0,
+              (fileStat.st_mode & S_IFMT) == S_IFREG,
+              fileStat.st_uid == expectedOwnerUID else {
+            close(opened)
+            throw Failure.unavailableLockFile
+        }
+
+        if (fileStat.st_mode & 0o7777) != 0o600 {
+            guard fchmod(opened, 0o600) == 0 else {
+                close(opened)
+                throw Failure.unavailableLockFile
+            }
         }
 
         var locked: Int32
