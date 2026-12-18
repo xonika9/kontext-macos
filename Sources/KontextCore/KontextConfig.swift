@@ -27,23 +27,35 @@ public struct KontextConfig: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.schemaVersion = (try? container.decode(Int.self, forKey: .schemaVersion)) ?? Self.currentSchemaVersion
-        let rawEntries = (try? container.decode([RawActionEntry].self, forKey: .actions)) ?? []
-        self.actions = Self.normalizedActions(from: rawEntries)
+        let rawEntries = try container.decode([RawActionEntry].self, forKey: .actions)
+        let decodedEntries: [ActionEntry] = rawEntries.compactMap { rawEntry in
+            guard let idString = rawEntry.id,
+                  let id = ActionID(rawValue: idString),
+                  let descriptor = KontextAction.descriptor(for: id) else {
+                return nil
+            }
+            return ActionEntry(id: id, isEnabled: rawEntry.isEnabled ?? descriptor.defaultEnabled)
+        }
+        self.actions = Self.normalizedActions(from: decodedEntries)
     }
 
-    private static func normalizedActions(from rawEntries: [RawActionEntry]) -> [ActionEntry] {
+    public func normalized() -> KontextConfig {
+        KontextConfig(
+            schemaVersion: schemaVersion,
+            actions: Self.normalizedActions(from: actions)
+        )
+    }
+
+    private static func normalizedActions(from entries: [ActionEntry]) -> [ActionEntry] {
         var result: [ActionEntry] = []
         var seen: Set<ActionID> = []
 
-        for rawEntry in rawEntries {
-            guard let idString = rawEntry.id,
-                  let id = ActionID(rawValue: idString),
-                  let descriptor = KontextAction.descriptor(for: id),
-                  !seen.contains(id) else {
+        for entry in entries {
+            guard !seen.contains(entry.id) else {
                 continue
             }
-            result.append(ActionEntry(id: id, isEnabled: rawEntry.isEnabled ?? descriptor.defaultEnabled))
-            seen.insert(id)
+            result.append(entry)
+            seen.insert(entry.id)
         }
 
         for descriptor in KontextAction.defaultDescriptors where !seen.contains(descriptor.id) {
@@ -144,15 +156,16 @@ public final class KontextConfigStore: @unchecked Sendable {
         }
     }
 
-    /// Writes the config atomically via a temp file in the same directory and a POSIX rename.
+    /// Writes the normalized config atomically via a temp file in the same directory and a POSIX rename.
     public func save(_ config: KontextConfig) throws {
         try lock.withLock {
+            let normalizedConfig = config.normalized()
             let directory = fileURL.deletingLastPathComponent()
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
 
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = try encoder.encode(config)
+            let data = try encoder.encode(normalizedConfig)
 
             let tempURL = directory.appendingPathComponent(
                 ".\(fileURL.lastPathComponent).\(UUID().uuidString).tmp",
@@ -168,7 +181,7 @@ public final class KontextConfigStore: @unchecked Sendable {
                 throw error
             }
 
-            cachedConfig = config
+            cachedConfig = normalizedConfig
             cachedStamp = fileStamp()
         }
     }
