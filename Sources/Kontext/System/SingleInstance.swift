@@ -123,8 +123,9 @@ protocol InstanceNotificationCenter: AnyObject {
 extension DistributedNotificationCenter: InstanceNotificationCenter {}
 
 final class ForwardedURLQueue: @unchecked Sendable {
-    enum QueueError: Error {
+    enum QueueError: Error, Equatable {
         case unavailableQueueDirectory
+        case urlTooLarge
         case writeFailed
     }
 
@@ -149,6 +150,9 @@ final class ForwardedURLQueue: @unchecked Sendable {
     }
 
     func enqueue(_ url: URL) throws {
+        guard ActionURLCodec.isWithinSizeLimit(url) else {
+            throw QueueError.urlTooLarge
+        }
         try lock.withLock {
             try prepareDirectory()
             let identifier = UUID().uuidString
@@ -272,7 +276,9 @@ final class ForwardedURLQueue: @unchecked Sendable {
                    fileStat.st_size <= ActionURLCodec.maxEncodedURLBytes,
                    let data = Self.readAll(from: fileDescriptor, maxBytes: ActionURLCodec.maxEncodedURLBytes),
                    let string = String(data: data, encoding: .utf8),
+                   ActionURLCodec.isWithinSizeLimit(string),
                    let url = URL(string: string),
+                   ActionURLCodec.isWithinSizeLimit(url),
                    url.scheme?.lowercased() == KontextConstants.urlScheme {
                     decodedURL = url
                 }
@@ -449,7 +455,8 @@ final class DistributedActivationChannel: InstanceActivationChannel {
     }
 
     func postForwardedURL(_ url: URL) {
-        guard (try? pendingURLs.enqueue(url)) != nil else {
+        guard ActionURLCodec.isWithinSizeLimit(url),
+              (try? pendingURLs.enqueue(url)) != nil else {
             return
         }
         center.postNotificationName(
@@ -577,6 +584,9 @@ final class SingleInstanceGate {
     }
 
     func forwardURLToPrimary(_ url: URL) {
+        guard ActionURLCodec.isWithinSizeLimit(url) else {
+            return
+        }
         channel.postForwardedURL(url)
     }
 
@@ -589,6 +599,9 @@ final class SingleInstanceGate {
     }
 
     private func handleForwardedURL(_ url: URL) {
+        guard ActionURLCodec.isWithinSizeLimit(url) else {
+            return
+        }
         guard let onForwardedURL else {
             pendingForwardedURLs.append(url)
             return

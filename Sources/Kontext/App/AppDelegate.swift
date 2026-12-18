@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private let tokenStore: IPCTokenStore
+    private let tokenReader: () -> String?
     private let extensionManager: FinderExtensionManager
     private let executor: ActionExecutor
     private let earlyURLInterceptor: EarlyURLInterceptor
@@ -44,9 +45,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         loginItem: LoginItemController,
         updates: UpdateViewModel,
         executor: ActionExecutor,
-        earlyURLInterceptor: EarlyURLInterceptor = .shared
+        earlyURLInterceptor: EarlyURLInterceptor = .shared,
+        tokenReader: (() -> String?)? = nil
     ) {
         self.tokenStore = tokenStore
+        self.tokenReader = tokenReader ?? { tokenStore.readToken() }
         self.extensionManager = extensionManager
         self.executor = executor
         self.earlyURLInterceptor = earlyURLInterceptor
@@ -395,7 +398,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // MARK: - Incoming URLs
 
     func handleIncomingURL(_ url: URL) {
-        guard let token = tokenStore.readToken(),
+        guard ActionURLCodec.isWithinSizeLimit(url),
+              let token = tokenReader(),
               let command = try? ActionURLCodec.decode(url, expectedToken: token) else {
             return
         }

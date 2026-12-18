@@ -222,6 +222,32 @@ final class SingleInstanceGateTests: XCTestCase {
         XCTAssertEqual(receivedURLs, [url])
     }
 
+    func testOversizedURLIsNotForwardedOrBufferedBySingleInstanceGate() throws {
+        let lockURL = try makeTempDirectory(prefix: "kontext-gate").appendingPathComponent("instance.lock")
+        let channel = ActivationChannelSpy()
+        let primary = makeGate(channel: channel, lockURL: lockURL)
+        XCTAssertEqual(primary.claimSession(), .primary)
+
+        let secondary = makeGate(channel: channel, lockURL: lockURL)
+        XCTAssertEqual(secondary.claimSession(), .secondary)
+
+        let exactURL = makeSizedKontextURL(byteCount: ActionURLCodec.maxEncodedURLBytes)
+        let oversizedURL = makeSizedKontextURL(byteCount: ActionURLCodec.maxEncodedURLBytes + 1)
+
+        secondary.forwardURLToPrimary(oversizedURL)
+        XCTAssertTrue(channel.postedURLs.isEmpty)
+
+        secondary.forwardURLToPrimary(exactURL)
+        XCTAssertEqual(channel.postedURLs, [exactURL])
+
+        channel.deliverForwardedURL(oversizedURL)
+        channel.deliverForwardedURL(exactURL)
+
+        var receivedURLs: [URL] = []
+        primary.onForwardedURL = { receivedURLs.append($0) }
+        XCTAssertEqual(receivedURLs, [exactURL])
+    }
+
     func testLockFailureDoesNotNotifyOrFallBack() throws {
         let directory = try makeTempDirectory(prefix: "kontext-gate")
         let blocker = directory.appendingPathComponent("blocker")
@@ -442,6 +468,63 @@ final class DistributedActivationChannelTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: nestedFile.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: uuidDirectory.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: nonUUIDFile.path))
+    }
+
+    func testForwardedURLAtExact256KiBEnqueuesNotifiesAndDrains() throws {
+        let pendingDirectory = makePendingDirectory()
+        let spy = NotificationCenterSpy()
+        let primaryChannel = DistributedActivationChannel(
+            name: Notification.Name("test.activate"),
+            forwardedURLName: KontextConstants.forwardedURLNotification,
+            center: spy,
+            pendingURLsDirectory: pendingDirectory
+        )
+        let recorder = URLRecorder()
+        primaryChannel.observeForwardedURLs { url in
+            recorder.append(url)
+        }
+
+        let secondaryChannel = DistributedActivationChannel(
+            name: Notification.Name("test.activate"),
+            forwardedURLName: KontextConstants.forwardedURLNotification,
+            center: spy,
+            pendingURLsDirectory: pendingDirectory
+        )
+        let exactURL = makeSizedKontextURL(byteCount: ActionURLCodec.maxEncodedURLBytes)
+        secondaryChannel.postForwardedURL(exactURL)
+
+        XCTAssertEqual(spy.postedNotifications.count, 1)
+        spy.deliver(KontextConstants.forwardedURLNotification)
+        XCTAssertEqual(recorder.urls, [exactURL])
+        XCTAssertTrue(
+            try FileManager.default.contentsOfDirectory(atPath: pendingDirectory.path).isEmpty
+        )
+    }
+
+    func testOversizedForwardedURLIsRejectedBeforeQueueingOrPostingNotification() throws {
+        let pendingDirectory = makePendingDirectory()
+        let spy = NotificationCenterSpy()
+        let secondaryChannel = DistributedActivationChannel(
+            name: Notification.Name("test.activate"),
+            forwardedURLName: KontextConstants.forwardedURLNotification,
+            center: spy,
+            pendingURLsDirectory: pendingDirectory
+        )
+
+        let oversizedURL = makeSizedKontextURL(byteCount: ActionURLCodec.maxEncodedURLBytes + 1)
+        secondaryChannel.postForwardedURL(oversizedURL)
+
+        XCTAssertTrue(spy.postedNotifications.isEmpty)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: pendingDirectory.path),
+            "Oversized URLs must be rejected before creating pending-urls/ or writing queue files"
+        )
+
+        let queue = ForwardedURLQueue(directoryURL: pendingDirectory)
+        XCTAssertThrowsError(try queue.enqueue(oversizedURL)) { error in
+            XCTAssertEqual(error as? ForwardedURLQueue.QueueError, .urlTooLarge)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pendingDirectory.path))
     }
 
     private func makePendingDirectory() -> URL {
