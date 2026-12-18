@@ -4,10 +4,12 @@ set -euo pipefail
 
 source "${0:A:h}/release-metadata.sh"
 
-[[ -d "$app_path" ]] || {
-  print -u2 "Application bundle is missing. Run scripts/package-app.sh first."
-  exit 1
-}
+require_command ditto
+require_command hdiutil
+require_calendar_version
+require_matching_extension_version
+require_packaged_app_version "$app_path"
+KONTEXT_SMOKE_STATIC_ONLY=1 "$release_repo_root/scripts/smoke-test-app.sh" "$app_path"
 
 staging_root=$(mktemp -d "${TMPDIR:-/tmp}/kontext-dmg.XXXXXX")
 cleanup() {
@@ -15,23 +17,28 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# ditto keeps symlinks and code signatures inside the bundle intact.
-ditto "$app_path" "$staging_root/Kontext.app"
-ln -s /Applications "$staging_root/Applications"
+content_dir="$staging_root/content"
+staged_dmg="$staging_root/$dmg_name"
+install -d "$content_dir"
 
-install -d "$release_dir"
-rm -f "$dmg_path"
+# ditto keeps symlinks and code signatures inside the bundle intact.
+ditto "$app_path" "$content_dir/Kontext.app"
+ln -s /Applications "$content_dir/Applications"
+
 # ULMO is the LZMA-compressed UDIF format: the image stays a plain mountable
 # volume, but compresses noticeably better than UDZO's zlib. LZMA images mount
 # on macOS 10.15 and newer; the application itself already requires macOS 26.
 hdiutil create \
   -volname "Kontext $display_version" \
-  -srcfolder "$staging_root" \
+  -srcfolder "$content_dir" \
   -fs HFS+ \
   -format ULMO \
   -quiet \
-  "$dmg_path"
+  "$staged_dmg"
 
-hdiutil verify -quiet "$dmg_path"
+hdiutil verify -quiet "$staged_dmg"
+
+install -d "$release_dir"
+mv -f "$staged_dmg" "$dmg_path"
 
 print "Built $dmg_path"
