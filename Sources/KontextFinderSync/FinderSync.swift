@@ -5,11 +5,6 @@ import KontextCore
 
 @objc(KontextFinderSync)
 final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
-    private enum DirectoryStamp: Equatable {
-        case missing
-        case present(modificationDate: Date?, inode: UInt64)
-    }
-
     private static let templateSymbolName = "doc.text"
     private static let toolbarSymbolName = "ellipsis.rectangle"
     private static let toolbarFallbackSymbolName = "doc.on.clipboard"
@@ -18,10 +13,9 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
     // the main queue, so guard mutable state with a lock instead of @MainActor.
     private let stateLock = NSLock()
     private let configStore = KontextConfigStore()
+    private let templateCache = TemplateCache()
     private var lastMenuKind: MenuKind = .items
     private var lastTemplatesSnapshot: [FileTemplate] = []
-    private var cachedTemplatesStamp: DirectoryStamp?
-    private var cachedTemplates: [FileTemplate] = []
     private var cachedVSCodeIconPath: String?
     private var cachedVSCodeIcon: NSImage?
     private var configObserver: NSObjectProtocol?
@@ -47,10 +41,9 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
 
     private func invalidateCachedState() {
         configStore.invalidateCacheStamp()
+        templateCache.invalidate()
         stateLock.withLock {
             lastTemplatesSnapshot = []
-            cachedTemplatesStamp = nil
-            cachedTemplates = []
             cachedVSCodeIconPath = nil
             cachedVSCodeIcon = nil
         }
@@ -85,7 +78,7 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
         let createFileEnabled = config.actions.contains { entry in
             entry.id == .createFile && entry.isEnabled
         }
-        let templates = createFileEnabled ? loadCachedTemplates() : []
+        let templates = createFileEnabled ? templateCache.loadTemplates() : []
 
         stateLock.withLock {
             lastMenuKind = mappedKind
@@ -275,31 +268,6 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
         @unknown default:
             return nil
         }
-    }
-
-    private func loadCachedTemplates() -> [FileTemplate] {
-        let directory = KontextConstants.templatesDirectoryURL()
-        let stamp = Self.directoryStamp(for: directory)
-        if let cached = stateLock.withLock({
-            cachedTemplatesStamp == stamp ? cachedTemplates : nil
-        }) {
-            return cached
-        }
-        let loaded = FileTemplateCatalog.loadTemplates(templatesDirectory: directory)
-        stateLock.withLock {
-            cachedTemplatesStamp = stamp
-            cachedTemplates = loaded
-        }
-        return loaded
-    }
-
-    private static func directoryStamp(for directory: URL) -> DirectoryStamp {
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: directory.path) else {
-            return .missing
-        }
-        let modificationDate = attributes[.modificationDate] as? Date
-        let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
-        return .present(modificationDate: modificationDate, inode: inode)
     }
 
     private static func vsCodeApplicationURL() -> URL? {
