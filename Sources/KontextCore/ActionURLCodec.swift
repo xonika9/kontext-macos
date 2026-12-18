@@ -20,12 +20,14 @@ public enum ActionURLCodecError: Error, Equatable, Sendable {
     case invalidScheme
     case invalidHost
     case urlTooLarge(Int)
+    case duplicateParameter(String)
     case invalidAction
     case missingToken
     case tokenMismatch
     case missingTargets
     case invalidTarget
     case pathTraversal
+    case invalidTemplate
 }
 
 public enum ActionURLCodec {
@@ -50,6 +52,7 @@ public enum ActionURLCodec {
 
         var queryItems = [URLQueryItem(name: QueryKey.action, value: command.action.rawValue)]
         if let templateID = command.templateID, !templateID.isEmpty {
+            try validateTemplateID(templateID)
             queryItems.append(URLQueryItem(name: QueryKey.template, value: templateID))
         }
         queryItems.append(URLQueryItem(name: QueryKey.token, value: command.token))
@@ -80,18 +83,33 @@ public enum ActionURLCodec {
         try validateURLSize(url)
 
         let queryItems = components.queryItems ?? []
+        var hasAction = false
         var actionRaw: String?
+        var hasToken = false
         var tokenValue: String?
+        var hasTemplate = false
         var templateValue: String?
         var targetValues: [String] = []
 
         for item in queryItems {
             switch item.name {
-            case QueryKey.action where actionRaw == nil:
+            case QueryKey.action:
+                guard !hasAction else {
+                    throw ActionURLCodecError.duplicateParameter(QueryKey.action)
+                }
+                hasAction = true
                 actionRaw = item.value
-            case QueryKey.token where tokenValue == nil:
+            case QueryKey.token:
+                guard !hasToken else {
+                    throw ActionURLCodecError.duplicateParameter(QueryKey.token)
+                }
+                hasToken = true
                 tokenValue = item.value
-            case QueryKey.template where templateValue == nil:
+            case QueryKey.template:
+                guard !hasTemplate else {
+                    throw ActionURLCodecError.duplicateParameter(QueryKey.template)
+                }
+                hasTemplate = true
                 templateValue = item.value
             case QueryKey.target:
                 targetValues.append(item.value ?? "")
@@ -126,6 +144,9 @@ public enum ActionURLCodec {
         }
 
         let templateID = (templateValue?.isEmpty == false) ? templateValue : nil
+        if let templateID {
+            try validateTemplateID(templateID)
+        }
 
         return KontextCommand(action: action, targets: targets, templateID: templateID, token: token)
     }
@@ -142,16 +163,26 @@ public enum ActionURLCodec {
             throw ActionURLCodecError.missingTargets
         }
         for target in targets {
-            try validateTargetPath(target.path)
+            guard target.isFileURL else {
+                throw ActionURLCodecError.invalidTarget
+            }
+            // Use `path(percentEncoded: false)` because `URL.path` rewrites NUL bytes to "%00".
+            try validateTargetPath(target.path(percentEncoded: false))
         }
     }
 
     private static func validateTargetPath(_ path: String) throws {
-        guard path.hasPrefix("/") else {
+        guard path.hasPrefix("/"), !path.utf8.contains(0) else {
             throw ActionURLCodecError.invalidTarget
         }
         if path.split(separator: "/", omittingEmptySubsequences: true).contains("..") {
             throw ActionURLCodecError.pathTraversal
+        }
+    }
+
+    private static func validateTemplateID(_ templateID: String) throws {
+        guard !templateID.utf8.contains(0) else {
+            throw ActionURLCodecError.invalidTemplate
         }
     }
 }
