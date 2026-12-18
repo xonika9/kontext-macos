@@ -403,6 +403,105 @@ class ReleaseScriptTests(unittest.TestCase):
                 self.assertNotIn(marker, result.stdout + result.stderr)
                 self.assertFalse(build_marker.exists())
 
+    def test_hygiene_scan_rejects_private_key_exports_and_local_paths_without_disclosure(self):
+        build_marker = self.root / "build-ran"
+        fake_bin = self.prepare_release_check_repo(
+            swift_script='#!/bin/sh\ntouch "$BUILD_MARKER"\nexit 0\n'
+        )
+        env = dict(
+            os.environ,
+            PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+            BUILD_MARKER=str(build_marker),
+        )
+        key_32 = base64.b64encode(bytes(range(32))).decode()
+        key_96 = base64.b64encode(bytes(range(96))).decode()
+        local_user = "al" + "ice"
+        local_path = f"/Users/{local_user}/Documents/notes.md"
+
+        cases = (
+            ("32-byte-key", key_32, "private-key-export", key_32),
+            ("96-byte-key", key_96, "private-key-export", key_96),
+            ("local-home-path", f"path = {local_path}", "local-home-path", local_user),
+        )
+        for tracked in (True, False):
+            rel_path = "tracked-hygiene.txt" if tracked else "docs/untracked-hygiene.md"
+            target = self.root / rel_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if tracked:
+                target.write_text("clean\n")
+                subprocess.run(["git", "add", rel_path], cwd=self.root, check=True)
+            for label, payload, category, secret_fragment in cases:
+                with self.subTest(tracked=tracked, label=label):
+                    build_marker.unlink(missing_ok=True)
+                    target.write_text(f"header\n{payload}\n")
+                    result = self.run_script("release-checks.sh", env=env)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"{rel_path}:2: {category}", result.stderr)
+                    self.assertNotIn(secret_fragment, result.stdout + result.stderr)
+                    self.assertFalse(build_marker.exists())
+            if tracked:
+                target.write_text("clean\n")
+            else:
+                target.unlink()
+
+    def test_hygiene_scan_skips_gitignored_files_and_directories(self):
+        (self.root / ".gitignore").write_text(".build/\ndist/\n*.local\n")
+        build_marker = self.root / "build-ran"
+        fake_bin = self.prepare_release_check_repo(
+            swift_script='#!/bin/sh\ntouch "$BUILD_MARKER"\nexit 0\n'
+        )
+        env = dict(
+            os.environ,
+            PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+            BUILD_MARKER=str(build_marker),
+        )
+        (self.root / ".build").mkdir(exist_ok=True)
+        (self.root / ".build/exported.key").write_text(
+            base64.b64encode(bytes(range(32))).decode() + "\n"
+        )
+        (self.root / "dist").mkdir(exist_ok=True)
+        (self.root / "dist/legacy.key").write_text(
+            base64.b64encode(bytes(range(96))).decode() + "\n"
+        )
+        local_user = "al" + "ice"
+        (self.root / "scratch.local").write_text(
+            f"/Users/{local_user}/Documents/private.txt\n"
+        )
+
+        result = self.run_script("release-checks.sh", env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(build_marker.exists())
+
+    def test_hygiene_scan_allows_public_key_placeholders_and_long_swift_identifiers(self):
+        build_marker = self.root / "build-ran"
+        fake_bin = self.prepare_release_check_repo(
+            swift_script='#!/bin/sh\ntouch "$BUILD_MARKER"\nexit 0\n'
+        )
+        env = dict(
+            os.environ,
+            PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+            BUILD_MARKER=str(build_marker),
+        )
+        swift_name_43 = "testSecondaryInstanceForwardsURLToPrimaryXX"
+        self.assertEqual(len(swift_name_43), 43)
+        swift_name_128 = "test" + "LongSwiftIdentifier" * 6 + "EndPadding"
+        self.assertEqual(len(swift_name_128), 128)
+
+        sample = self.root / "Tests/SampleTests.swift"
+        sample.parent.mkdir(parents=True, exist_ok=True)
+        sample.write_text(
+            f'let publicKey = "{TEST_PUBLIC_KEY}"\n'
+            'let examplePath = "/Users/example/Documents/projects/agent-skills"\n'
+            'let placeholderPath = "/Users/<user>/Documents/notes.md"\n'
+            f"func {swift_name_43}() {{}}\n"
+            f"func {swift_name_128}() {{}}\n"
+        )
+        subprocess.run(["git", "add", "Tests/SampleTests.swift"], cwd=self.root, check=True)
+
+        result = self.run_script("release-checks.sh", env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(build_marker.exists())
+
     def test_release_script_test_failure_blocks_continuation(self):
         build_marker = self.root / "build-ran"
         fake_bin = self.prepare_release_check_repo(
