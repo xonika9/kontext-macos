@@ -160,8 +160,78 @@ final class SettingsViewModelTests: XCTestCase {
 
         model.openTemplatesFolder()
 
-        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.templatesURL.path))
+        var isDirectory: ObjCBool = false
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.templatesURL.path, isDirectory: &isDirectory))
+        XCTAssertTrue(isDirectory.boolValue)
         XCTAssertEqual(fixture.workspaceOpener.openedURLs, [fixture.templatesURL])
+        XCTAssertNil(model.templatesErrorMessage)
+    }
+
+    func testOpenTemplatesFolderRefusesRegularFileAtPathWithoutOpeningOrModifyingIt() throws {
+        let fixture = try makeFixture()
+        let regularFileURL = URL(fileURLWithPath: fixture.templatesURL.path)
+        let payload = Data("user-file-bytes".utf8)
+        try payload.write(to: regularFileURL)
+        let model = fixture.makeModel()
+
+        model.openTemplatesFolder()
+
+        XCTAssertTrue(fixture.workspaceOpener.openedURLs.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: regularFileURL), payload)
+        let errorMessage = try XCTUnwrap(model.templatesErrorMessage)
+        XCTAssertFalse(errorMessage.isEmpty)
+        XCTAssertFalse(errorMessage.contains(fixture.templatesURL.path))
+        XCTAssertFalse(errorMessage.contains(fixture.directory.path))
+
+        try FileManager.default.removeItem(at: regularFileURL)
+        model.openTemplatesFolder()
+
+        XCTAssertEqual(fixture.workspaceOpener.openedURLs, [fixture.templatesURL])
+        XCTAssertNil(model.templatesErrorMessage)
+    }
+
+    func testOpenTemplatesFolderRefusesSymlinkToRegularFileAtPath() throws {
+        let fixture = try makeFixture()
+        let targetFileURL = fixture.directory.appendingPathComponent("target.txt")
+        let payload = Data("symlink-target-bytes".utf8)
+        try payload.write(to: targetFileURL)
+        try FileManager.default.createSymbolicLink(
+            atPath: fixture.templatesURL.path,
+            withDestinationPath: targetFileURL.path
+        )
+        let model = fixture.makeModel()
+
+        model.openTemplatesFolder()
+
+        XCTAssertTrue(fixture.workspaceOpener.openedURLs.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: targetFileURL), payload)
+        let errorMessage = try XCTUnwrap(model.templatesErrorMessage)
+        XCTAssertFalse(errorMessage.isEmpty)
+        XCTAssertFalse(errorMessage.contains(fixture.templatesURL.path))
+        XCTAssertFalse(errorMessage.contains(targetFileURL.path))
+    }
+
+    func testOpenTemplatesFolderReportsOpenerFailureAndClearsOnRetry() throws {
+        let fixture = try makeFixture()
+        fixture.workspaceOpener.shouldSucceed = false
+        let model = fixture.makeModel()
+
+        model.openTemplatesFolder()
+
+        var isDirectory: ObjCBool = false
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.templatesURL.path, isDirectory: &isDirectory))
+        XCTAssertTrue(isDirectory.boolValue)
+        XCTAssertEqual(fixture.workspaceOpener.openedURLs, [fixture.templatesURL])
+        let errorMessage = try XCTUnwrap(model.templatesErrorMessage)
+        XCTAssertFalse(errorMessage.isEmpty)
+        XCTAssertFalse(errorMessage.contains(fixture.templatesURL.path))
+        XCTAssertFalse(errorMessage.contains(fixture.directory.path))
+
+        fixture.workspaceOpener.shouldSucceed = true
+        model.openTemplatesFolder()
+
+        XCTAssertEqual(fixture.workspaceOpener.openedURLs, [fixture.templatesURL, fixture.templatesURL])
+        XCTAssertNil(model.templatesErrorMessage)
     }
 
     // MARK: - Finder extension
@@ -581,12 +651,12 @@ private final class NotificationPosterSpy: NotificationPosting, @unchecked Senda
 }
 
 private final class WorkspaceOpenerSpy: WorkspaceOpening {
+    var shouldSucceed = true
     private(set) var openedURLs: [URL] = []
 
-    @discardableResult
     func open(_ url: URL) -> Bool {
         openedURLs.append(url)
-        return true
+        return shouldSucceed
     }
 }
 

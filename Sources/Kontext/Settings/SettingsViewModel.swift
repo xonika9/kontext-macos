@@ -12,12 +12,10 @@ protocol FinderExtensionManaging: AnyObject, Sendable {
 extension FinderExtensionManager: FinderExtensionManaging {}
 
 protocol WorkspaceOpening: AnyObject {
-    @discardableResult
     func open(_ url: URL) -> Bool
 }
 
 final class SystemWorkspaceOpener: WorkspaceOpening {
-    @discardableResult
     func open(_ url: URL) -> Bool {
         NSWorkspace.shared.open(url)
     }
@@ -49,6 +47,7 @@ final class SettingsViewModel {
     private(set) var loginItemErrorMessage: String?
     private(set) var configErrorMessage: String?
     private(set) var actionErrorMessage: String?
+    private(set) var templatesErrorMessage: String?
 
     let updates: UpdateViewModel
     let templatesDirectoryURL: URL
@@ -369,11 +368,32 @@ final class SettingsViewModel {
     }
 
     func openTemplatesFolder() {
-        try? fileManager.createDirectory(
-            at: templatesDirectoryURL,
-            withIntermediateDirectories: true
-        )
-        workspaceOpener.open(templatesDirectoryURL)
+        do {
+            try fileManager.createDirectory(
+                at: templatesDirectoryURL,
+                withIntermediateDirectories: true
+            )
+        } catch {
+            templatesErrorMessage = templatesOpenErrorMessage
+            return
+        }
+
+        var isDirectory: ObjCBool = false
+        guard fileManager.fileExists(atPath: templatesDirectoryURL.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            templatesErrorMessage = templatesOpenErrorMessage
+            return
+        }
+
+        if workspaceOpener.open(templatesDirectoryURL) {
+            templatesErrorMessage = nil
+        } else {
+            templatesErrorMessage = templatesOpenErrorMessage
+        }
+    }
+
+    private var templatesOpenErrorMessage: String {
+        localized("settings.templates.openError", fallback: "Couldn't open the Templates folder.")
     }
 
     // MARK: - Updates

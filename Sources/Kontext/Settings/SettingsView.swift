@@ -184,22 +184,31 @@ struct SettingsView: View {
     }
 
     private var templatesRow: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "folder")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(AppTheme.textSoft)
-                .frame(width: 18)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Image(systemName: "folder")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(AppTheme.textSoft)
+                    .frame(width: 18)
 
-            Text(text("settings.templates.title", "Custom Templates"))
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(AppTheme.text)
+                Text(text("settings.templates.title", "Custom Templates"))
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(AppTheme.text)
 
-            Spacer(minLength: 8)
+                Spacer(minLength: 8)
 
-            Button(text("settings.templates.open", "Open Folder")) {
-                model.openTemplatesFolder()
+                Button(text("settings.templates.open", "Open Folder")) {
+                    model.openTemplatesFolder()
+                }
+                .buttonStyle(PopoverSecondaryButtonStyle())
             }
-            .buttonStyle(PopoverSecondaryButtonStyle())
+
+            if let message = model.templatesErrorMessage {
+                Text(message)
+                    .font(.system(size: 10))
+                    .foregroundStyle(AppTheme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
