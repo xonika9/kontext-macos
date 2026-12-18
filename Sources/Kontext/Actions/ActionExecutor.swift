@@ -14,6 +14,21 @@ enum ActionExecutorError: Error, Equatable, Sendable {
     case launchFailed(String)
 }
 
+enum ActionExecutionFailure: Equatable, Sendable {
+    case vsCodeNotInstalled
+    case vsCodeLaunchFailed
+    case targetUnavailable
+    case destinationUnavailable
+    case templateNotFound
+    case fileCreationFailed
+}
+
+enum ActionExecutionOutcome: Equatable, Sendable {
+    case ignored
+    case succeeded
+    case failed(ActionExecutionFailure)
+}
+
 protocol ExternalAppLaunching: Sendable {
     func launchVSCode(
         bundleIdentifier: String,
@@ -233,21 +248,53 @@ final class ActionExecutor: @unchecked Sendable {
         return false
     }
 
-    func execute(_ command: KontextCommand) async {
+    @discardableResult
+    func execute(_ command: KontextCommand) async -> ActionExecutionOutcome {
         switch command.action {
         case .copyPath:
             // Copy Path executes directly inside the Finder extension on explicit user action.
-            return
+            return .ignored
         case .openInVSCode:
-            try? await openInVSCode(targets: command.targets)
+            do {
+                try await openInVSCode(targets: command.targets)
+                return .succeeded
+            } catch let error as ActionExecutorError {
+                return .failed(Self.failure(for: error))
+            } catch {
+                return .failed(.vsCodeLaunchFailed)
+            }
         case .createFile:
             guard command.targets.count == 1, let destination = command.targets.first else {
-                return
+                return .ignored
             }
             let templateID = command.templateID
                 ?? FileTemplateCatalog.builtInTemplates.first?.id
                 ?? "txt"
-            _ = try? createFile(destination: destination, templateID: templateID)
+            do {
+                _ = try createFile(destination: destination, templateID: templateID)
+                return .succeeded
+            } catch let error as ActionExecutorError {
+                return .failed(Self.failure(for: error))
+            } catch {
+                return .failed(.fileCreationFailed)
+            }
+        }
+    }
+
+    private static func failure(for error: ActionExecutorError) -> ActionExecutionFailure {
+        switch error {
+        case .vsCodeNotInstalled:
+            return .vsCodeNotInstalled
+        case .launchFailed:
+            return .vsCodeLaunchFailed
+        case .noTargets, .targetNotFound:
+            return .targetUnavailable
+        case .destinationNotFound, .destinationNotDirectory:
+            return .destinationUnavailable
+        case .templateNotFound:
+            return .templateNotFound
+        case .creationFailed:
+            return .fileCreationFailed
         }
     }
 

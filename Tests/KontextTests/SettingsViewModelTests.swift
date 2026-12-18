@@ -98,6 +98,42 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertFalse(model.isEnabled(.openInVSCode))
     }
 
+    func testActionOutcomeUpdatesAndClearsActionErrorMessage() throws {
+        let fixture = try makeFixture()
+        let model = fixture.makeModel()
+        XCTAssertNil(model.actionErrorMessage)
+
+        model.recordActionOutcome(.ignored)
+        XCTAssertNil(model.actionErrorMessage)
+
+        let failures: [ActionExecutionFailure] = [
+            .vsCodeNotInstalled,
+            .vsCodeLaunchFailed,
+            .targetUnavailable,
+            .destinationUnavailable,
+            .templateNotFound,
+            .fileCreationFailed
+        ]
+        var messages: [String] = []
+        for failure in failures {
+            model.recordActionOutcome(.failed(failure))
+            let message = try XCTUnwrap(model.actionErrorMessage)
+            XCTAssertFalse(message.isEmpty)
+            messages.append(message)
+        }
+        XCTAssertEqual(Set(messages).count, failures.count, "Each action failure kind should surface a distinct message")
+
+        let retainedMessage = model.actionErrorMessage
+        model.recordActionOutcome(.ignored)
+        XCTAssertEqual(model.actionErrorMessage, retainedMessage, "Ignored commands must not clear or alter existing action errors")
+
+        model.refresh()
+        XCTAssertEqual(model.actionErrorMessage, retainedMessage, "Opening or refreshing Settings must preserve the last action error")
+
+        model.recordActionOutcome(.succeeded)
+        XCTAssertNil(model.actionErrorMessage)
+    }
+
     // MARK: - VS Code detection
 
     func testReportsVSCodeAvailability() throws {

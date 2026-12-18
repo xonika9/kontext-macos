@@ -91,6 +91,14 @@ struct SettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 4)
             }
+
+            if let message = model.actionErrorMessage {
+                Text(message)
+                    .font(.system(size: 10))
+                    .foregroundStyle(AppTheme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 4)
+            }
         }
         .padding(.bottom, 12)
     }

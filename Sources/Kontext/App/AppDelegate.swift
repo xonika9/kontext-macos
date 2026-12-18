@@ -394,14 +394,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     // MARK: - Incoming URLs
 
-    func handleIncomingURL(_ url: URL) {
+    @discardableResult
+    func handleIncomingURL(_ url: URL) -> Task<Void, Never>? {
         guard let token = tokenStore.readToken(),
               let command = try? ActionURLCodec.decode(url, expectedToken: token) else {
-            return
+            return nil
         }
         let executor = self.executor
-        Task {
-            await executor.execute(command)
+        return Task { @MainActor [weak self] in
+            let outcome = await executor.execute(command)
+            guard let self, !self.isTerminating else {
+                return
+            }
+            self.settings.recordActionOutcome(outcome)
         }
     }
 
