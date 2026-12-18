@@ -399,15 +399,8 @@ struct SettingsView: View {
             model.updates.isAvailable
                 ? text("settings.updates.section", "Updates")
                 : text("settings.updates.unavailableTitle", "Updates Unavailable")
-        case .checking:
-            text("settings.updates.checking", "Checking for updates…")
-        case .upToDate:
-            text("settings.updates.upToDate", "Kontext is up to date.")
-        case let .available(version):
-            String(
-                format: text("settings.updates.available", "Version %@ is available."),
-                version
-            )
+        case .checking, .upToDate, .available:
+            model.updateStatusMessage ?? ""
         case .failed:
             text("settings.updates.failedTitle", "Couldn't check for updates")
         }
@@ -473,7 +466,7 @@ struct SettingsView: View {
     // MARK: - Helpers
 
     private func text(_ key: String, _ fallback: String) -> String {
-        KontextLocalization.localized(key, bundle: .main, value: fallback)
+        appLocalized(key, fallback: fallback)
     }
 
     private func fallbackTitle(for id: ActionID) -> String {

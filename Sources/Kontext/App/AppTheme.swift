@@ -10,8 +10,6 @@ enum AppTheme {
     static let line = Color(red: 0.851, green: 0.867, blue: 0.851)
     static let lineStrong = Color(red: 0.776, green: 0.796, blue: 0.780)
     static let accent = Color(red: 0.157, green: 0.443, blue: 0.353)
-    static let accentHover = Color(red: 0.129, green: 0.373, blue: 0.298)
-    static let accentSoft = Color(red: 0.890, green: 0.941, blue: 0.918)
     static let hoverTint = text.opacity(0.06)
     static let pressedTint = text.opacity(0.10)
     static let danger = Color(red: 0.663, green: 0.247, blue: 0.220)

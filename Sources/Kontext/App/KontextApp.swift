@@ -3,11 +3,10 @@ import Carbon
 import Foundation
 import KontextCore
 
-/// Captures `kontext://` URLs delivered through Apple Events before the
-/// application has finished launching. The instance that owns the session
-/// attaches an observer and processes any buffered URLs; a short-lived
-/// secondary copy drains the buffer and forwards what it received to the
-/// running copy before exiting.
+func appLocalized(_ key: String, fallback: String) -> String {
+    KontextLocalization.localized(key, bundle: .main, value: fallback)
+}
+
 final class EarlyURLInterceptor: NSObject, @unchecked Sendable {
     static let shared = EarlyURLInterceptor()
 
@@ -17,10 +16,11 @@ final class EarlyURLInterceptor: NSObject, @unchecked Sendable {
     private var isInstalled = false
 
     func install() {
-        lock.lock()
-        let alreadyInstalled = isInstalled
-        isInstalled = true
-        lock.unlock()
+        let alreadyInstalled = lock.withLock {
+            let previous = isInstalled
+            isInstalled = true
+            return previous
+        }
         guard !alreadyInstalled else { return }
 
         NSAppleEventManager.shared().setEventHandler(
@@ -47,40 +47,35 @@ final class EarlyURLInterceptor: NSObject, @unchecked Sendable {
         guard url.scheme?.lowercased() == KontextConstants.urlScheme else {
             return
         }
-        let callback: (@Sendable (URL) -> Void)?
-        lock.lock()
-        if let observer {
-            callback = observer
-        } else {
+        let callback: (@Sendable (URL) -> Void)? = lock.withLock {
+            if let observer {
+                return observer
+            }
             bufferedURLs.append(url)
-            callback = nil
+            return nil
         }
-        lock.unlock()
         callback?(url)
     }
 
-    /// Attaches the session owner's handler and returns any URLs captured before it was ready.
     func installObserver(_ observer: @escaping @Sendable (URL) -> Void) -> [URL] {
-        lock.lock()
-        let buffered = bufferedURLs
-        bufferedURLs.removeAll()
-        self.observer = observer
-        lock.unlock()
-        return buffered
+        lock.withLock {
+            let buffered = bufferedURLs
+            bufferedURLs.removeAll()
+            self.observer = observer
+            return buffered
+        }
     }
 
     var hasBufferedURLs: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return !bufferedURLs.isEmpty
+        lock.withLock { !bufferedURLs.isEmpty }
     }
 
     func drainBufferedURLs() -> [URL] {
-        lock.lock()
-        defer { lock.unlock() }
-        let buffered = bufferedURLs
-        bufferedURLs.removeAll()
-        return buffered
+        lock.withLock {
+            let buffered = bufferedURLs
+            bufferedURLs.removeAll()
+            return buffered
+        }
     }
 }
 

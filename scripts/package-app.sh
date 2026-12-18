@@ -55,7 +55,6 @@ app_architectures=$(lipo -archs "$staging_app/Contents/MacOS/Kontext")
 if [[ "$app_architectures" != *" "* ]]; then
   while IFS= read -r -d '' binary; do
     binary_architectures=$(lipo -archs "$binary" 2>/dev/null) || continue
-    # Only fat binaries need work; a thin binary is already at its final size.
     [[ "$binary_architectures" == *" "* ]] || continue
     [[ "$binary_architectures" == *"$app_architectures"* ]] || {
       print -u2 "No $app_architectures slice in $binary"
@@ -64,23 +63,39 @@ if [[ "$app_architectures" != *" "* ]]; then
     lipo "$binary" -thin "$app_architectures" -output "$binary.thin"
     install -m 755 "$binary.thin" "$binary"
     rm -f "$binary.thin"
-  done < <(find "$staged_sparkle" -type f -print0)
+  done < <(python3 - "$staged_sparkle" <<'PY'
+import os
+import sys
+
+FAT_MAGICS = {
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+    b"\xca\xfe\xba\xbf",
+    b"\xbf\xba\xfe\xca",
+}
+
+for root, _, files in os.walk(sys.argv[1]):
+    for name in files:
+        path = os.path.join(root, name)
+        if os.path.islink(path):
+            continue
+        try:
+            with open(path, "rb") as handle:
+                magic = handle.read(4)
+        except OSError:
+            continue
+        if magic in FAT_MAGICS:
+            sys.stdout.buffer.write(path.encode("utf-8") + b"\0")
+PY
+  )
 fi
 
-# Headers and module maps are develop-time material for code that links against
-# Sparkle. This bundle is the finished application, which links against the
-# build artifacts rather than this copy, so the shipped framework does not need
-# them. The symlinks point at the removed versioned directories.
 rm -rf "$staged_sparkle/Versions/B/Headers" \
   "$staged_sparkle/Versions/B/PrivateHeaders" \
   "$staged_sparkle/Versions/B/Modules"
 rm -f "$staged_sparkle/Headers" "$staged_sparkle/PrivateHeaders" \
   "$staged_sparkle/Modules"
 
-# The release build keeps every local symbol in the symbol table, which nothing
-# reads at run time. Debugging information is not part of the shipped bundle, so
-# removing local symbols shrinks the executables without touching exported
-# names, Swift metadata, or the sections the runtime loads.
 strip -x "$staging_app/Contents/MacOS/Kontext"
 strip -x "$staging_appex/Contents/MacOS/KontextFinderSync"
 

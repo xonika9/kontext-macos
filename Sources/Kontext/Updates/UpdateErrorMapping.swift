@@ -1,18 +1,14 @@
 import Foundation
-import KontextCore
+import Sparkle
 
-/// Turns an update-mechanism error code into a report the settings screen can
-/// show. Messages are fixed strings: raw error details never reach this path.
 enum UpdateErrorMapping {
-    // Codes come from Sparkle's `SUError` enumeration. They are spelled out
-    // here so the mapping can be tested on its own.
-    static let sparkleErrorDomain = "SUSparkleErrorDomain"
-    static let noUpdateCode = 1001
-    static let installationCanceledCode = 4007
-    static let installationAuthorizeLaterCode = 4008
-    static let runningFromDiskImageCode = 1003
-    static let runningTranslocatedCode = 1005
-    static let insecureFeedURLCode = 3
+    private static let sparkleErrorDomain = SUSparkleErrorDomain
+    private static let noUpdateCode = Int(SUError.noUpdateError.rawValue)
+    private static let installationCanceledCode = Int(SUError.installationCanceledError.rawValue)
+    private static let installationAuthorizeLaterCode = Int(SUError.installationAuthorizeLaterError.rawValue)
+    private static let runningFromDiskImageCode = Int(SUError.runningFromDiskImageError.rawValue)
+    private static let runningTranslocatedCode = Int(SUError.runningTranslocated.rawValue)
+    private static let insecureFeedURLCode = Int(SUError.insecureFeedURLError.rawValue)
 
     static func report(forError error: NSError) -> UpdateReport {
         report(forErrorCode: error.code, domain: error.domain)
@@ -20,7 +16,7 @@ enum UpdateErrorMapping {
 
     static func report(forErrorCode code: Int, domain: String) -> UpdateReport {
         guard domain == sparkleErrorDomain else {
-            return .failed(message: localized("update.error.generic", fallback: "Couldn't check for updates. Try again later."))
+            return .failed(message: appLocalized("update.error.generic", fallback: "Couldn't check for updates. Try again later."))
         }
 
         switch code {
@@ -31,53 +27,52 @@ enum UpdateErrorMapping {
             return .cancelledByUser
 
         case runningFromDiskImageCode:
-            return .failed(message: localized(
+            return .failed(message: appLocalized(
                 "update.error.diskImage",
                 fallback: "Copy the app to Applications — updates can't be installed from a disk image."
             ))
 
         case runningTranslocatedCode:
-            return .failed(message: localized(
+            return .failed(message: appLocalized(
                 "update.error.translocated",
                 fallback: "Copy the app to Applications and launch it from there, otherwise updates can't be installed."
             ))
 
         case insecureFeedURLCode:
-            return .failed(message: localized(
+            return .failed(message: appLocalized(
                 "update.error.insecureFeed",
                 fallback: "The update feed URL must use HTTPS."
             ))
 
-        case 1000, 1002, 1004:
-            return .failed(message: localized(
+        case Int(SUError.appcastParseError.rawValue),
+             Int(SUError.appcastError.rawValue),
+             Int(SUError.resumeAppcastError.rawValue):
+            return .failed(message: appLocalized(
                 "update.error.readData",
                 fallback: "Couldn't read the update information."
             ))
 
-        case 2000, 2001:
-            return .failed(message: localized(
+        case Int(SUError.temporaryDirectoryError.rawValue),
+             Int(SUError.downloadError.rawValue):
+            return .failed(message: appLocalized(
                 "update.error.download",
                 fallback: "Couldn't download the update. Check your connection."
             ))
 
         case 3000...3999:
-            return .failed(message: localized(
+            return .failed(message: appLocalized(
                 "update.error.authenticity",
                 fallback: "Couldn't verify the update's authenticity."
             ))
 
         case 4000...4999:
-            return .failed(message: localized(
+            return .failed(message: appLocalized(
                 "update.error.install",
                 fallback: "Couldn't install the update."
             ))
 
         default:
-            return .failed(message: localized("update.error.generic", fallback: "Couldn't check for updates. Try again later."))
+            return .failed(message: appLocalized("update.error.generic", fallback: "Couldn't check for updates. Try again later."))
         }
-    }
-
-    private static func localized(_ key: String, fallback: String) -> String {
-        KontextLocalization.localized(key, bundle: .main, value: fallback)
     }
 }

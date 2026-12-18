@@ -1,4 +1,5 @@
 import Foundation
+import KontextCore
 import XCTest
 @testable import Kontext
 
@@ -315,41 +316,47 @@ final class ActionExecutorTests: XCTestCase {
         XCTAssertTrue(revealer.revealedBatches.isEmpty)
     }
 
-    // MARK: - copyPath
+    // MARK: - execute IPC boundaries
 
-    func testCopyPathFormatsTargetsJoinedByNewlinesAndWritesToPasteboard() throws {
-        let pasteboard = FakePasteboard()
-        let executor = makeExecutor(pasteboard: pasteboard)
+    func testExecuteIgnoresCopyPathCommand() async throws {
+        let root = try makeTempDirectory()
+        let launcher = FakeAppLauncher()
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(launcher: launcher, revealer: revealer, root: root)
 
-        let folder = URL(fileURLWithPath: "/Users/example/Documents/project", isDirectory: true)
-        let file = URL(fileURLWithPath: "/Users/example/Documents/project/README.md")
-        try executor.copyPath(targets: [folder, file])
-
-        XCTAssertEqual(
-            pasteboard.writtenStrings,
-            ["/Users/example/Documents/project\n/Users/example/Documents/project/README.md"]
+        let command = KontextCommand(
+            action: .copyPath,
+            targets: [URL(fileURLWithPath: "/nonexistent/path/ignored.txt")],
+            token: String(repeating: "a", count: 64)
         )
+        await executor.execute(command)
+
+        XCTAssertTrue(launcher.calls.isEmpty)
+        XCTAssertTrue(revealer.revealedBatches.isEmpty)
     }
 
-    func testCopyPathThrowsOnEmptyTargetsAndPasteboardFailure() {
-        let pasteboard = FakePasteboard()
-        pasteboard.writeSucceeds = false
-        let executor = makeExecutor(pasteboard: pasteboard)
-        let target = URL(fileURLWithPath: "/tmp/example")
+    func testExecuteCreateFileRejectsMultipleTargetsWithoutCreatingFile() async throws {
+        let root = try makeTempDirectory()
+        let destination = root.appendingPathComponent("Destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
 
-        do {
-            try executor.copyPath(targets: [])
-            XCTFail("Expected noTargets")
-        } catch {
-            XCTAssertEqual(error as? ActionExecutorError, .noTargets)
-        }
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(revealer: revealer, root: root)
 
-        do {
-            try executor.copyPath(targets: [target])
-            XCTFail("Expected pasteboardWriteFailed")
-        } catch {
-            XCTAssertEqual(error as? ActionExecutorError, .pasteboardWriteFailed)
-        }
+        let command = KontextCommand(
+            action: .createFile,
+            targets: [
+                destination,
+                root.appendingPathComponent("NonExistentExtraTarget")
+            ],
+            templateID: "md",
+            token: String(repeating: "a", count: 64)
+        )
+        await executor.execute(command)
+
+        let contents = try FileManager.default.contentsOfDirectory(atPath: destination.path)
+        XCTAssertTrue(contents.isEmpty, "createFile IPC must reject commands with more than one target")
+        XCTAssertTrue(revealer.revealedBatches.isEmpty)
     }
 
     // MARK: - Helpers
@@ -359,7 +366,6 @@ final class ActionExecutorTests: XCTestCase {
             url: URL(fileURLWithPath: "/Applications/Visual Studio Code.app", isDirectory: true)
         ),
         launcher: FakeAppLauncher = FakeAppLauncher(),
-        pasteboard: FakePasteboard = FakePasteboard(),
         revealer: FakeFileRevealer = FakeFileRevealer(),
         root: URL? = nil,
         templatesDirectory: URL? = nil,
@@ -370,30 +376,11 @@ final class ActionExecutorTests: XCTestCase {
         return ActionExecutor(
             vsCodeLocator: locator,
             launcher: launcher,
-            pasteboard: pasteboard,
             fileRevealer: revealer,
             fileManager: fileManager,
             templateCatalog: SystemTemplateCatalog(fileManager: fileManager),
             templatesDirectoryURL: templatesURL
         )
-    }
-
-    private func makeTempDirectory() throws -> URL {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("KontextActionExecutorTests-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        addTeardownBlock {
-            try? FileManager.default.removeItem(at: directory)
-        }
-        return directory
-    }
-}
-
-private struct FakeVSCodeLocator: VSCodeLocating {
-    let url: URL?
-
-    func locateVSCode() -> URL? {
-        url
     }
 }
 
@@ -431,41 +418,6 @@ private final class FakeAppLauncher: ExternalAppLaunching, @unchecked Sendable {
         mutex.lock()
         recordedCalls.append(call)
         mutex.unlock()
-    }
-}
-
-private final class FakePasteboard: PasteboardWriting, @unchecked Sendable {
-    private let mutex = NSLock()
-    private var recordedStrings: [String] = []
-    private var _writeSucceeds = true
-
-    var writeSucceeds: Bool {
-        get {
-            mutex.lock()
-            defer { mutex.unlock() }
-            return _writeSucceeds
-        }
-        set {
-            mutex.lock()
-            _writeSucceeds = newValue
-            mutex.unlock()
-        }
-    }
-
-    var writtenStrings: [String] {
-        mutex.lock()
-        defer { mutex.unlock() }
-        return recordedStrings
-    }
-
-    func writeString(_ string: String) -> Bool {
-        mutex.lock()
-        defer { mutex.unlock() }
-        guard _writeSucceeds else {
-            return false
-        }
-        recordedStrings.append(string)
-        return true
     }
 }
 

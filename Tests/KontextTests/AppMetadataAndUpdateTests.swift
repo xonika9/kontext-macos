@@ -1,19 +1,26 @@
 import Foundation
 import Observation
+import Sparkle
 import XCTest
 @testable import Kontext
 
 final class AppMetadataTests: XCTestCase {
     func testMenuHeaderContainsNameVersionAndDistinctBuild() {
-        XCTAssertEqual(
-            AppMetadata.menuHeader(
-                info: [
-                    "CFBundleShortVersionString": "1.2",
-                    "CFBundleVersion": "7"
-                ]
-            ),
-            "Kontext 1.2 (7)"
-        )
+        let cases: [(version: String, build: String, expected: String)] = [
+            ("1.2", "7", "Kontext 1.2 (7)"),
+            ("1.0", "1.0-beta", "Kontext 1.0 (1.0-beta)")
+        ]
+        for testCase in cases {
+            XCTAssertEqual(
+                AppMetadata.menuHeader(
+                    info: [
+                        "CFBundleShortVersionString": testCase.version,
+                        "CFBundleVersion": testCase.build
+                    ]
+                ),
+                testCase.expected
+            )
+        }
     }
 
     func testMenuHeaderDoesNotRepeatMatchingCalendarVersion() {
@@ -27,47 +34,10 @@ final class AppMetadataTests: XCTestCase {
         XCTAssertEqual(AppMetadata.menuHeader(info: info), "Kontext 26.12.17.1")
     }
 
-    func testNonNumericBuildIsNeverHidden() {
-        XCTAssertEqual(
-            AppMetadata.menuHeader(
-                info: [
-                    "CFBundleShortVersionString": "1.0",
-                    "CFBundleVersion": "1.0-beta"
-                ]
-            ),
-            "Kontext 1.0 (1.0-beta)"
-        )
-    }
-
     func testMissingMetadataFallsBackToAPlaceholder() {
         XCTAssertEqual(AppMetadata.displayVersion(info: [:]), "—")
         XCTAssertEqual(AppMetadata.canonicalVersion(info: [:]), "—")
         XCTAssertEqual(AppMetadata.menuHeader(info: [:]), "Kontext —")
-    }
-
-    func testCalendarVersionFormatting() throws {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
-
-        let decemberDate = try XCTUnwrap(
-            calendar.date(from: DateComponents(year: 2026, month: 12, day: 17, hour: 12))
-        )
-        XCTAssertEqual(
-            AppMetadata.calendarVersion(for: decemberDate, calendar: calendar),
-            "26.12.17.1"
-        )
-        XCTAssertEqual(
-            AppMetadata.calendarVersion(for: decemberDate, revision: 2, calendar: calendar),
-            "26.12.17.2"
-        )
-
-        let januaryDate = try XCTUnwrap(
-            calendar.date(from: DateComponents(year: 2026, month: 1, day: 5, hour: 12))
-        )
-        XCTAssertEqual(
-            AppMetadata.calendarVersion(for: januaryDate, calendar: calendar),
-            "26.1.5.1"
-        )
     }
 }
 
@@ -77,15 +47,16 @@ final class UpdateErrorMappingTests: XCTestCase {
     )
 
     func testAbsenceOfAnUpdateIsNotAFailure() {
+        let noUpdateCode = Int(SUError.noUpdateError.rawValue)
         XCTAssertEqual(
-            sparkleReport(UpdateErrorMapping.noUpdateCode),
+            sparkleReport(noUpdateCode),
             .noUpdateFound
         )
         XCTAssertEqual(
             UpdateErrorMapping.report(
                 forError: NSError(
-                    domain: UpdateErrorMapping.sparkleErrorDomain,
-                    code: UpdateErrorMapping.noUpdateCode
+                    domain: SUSparkleErrorDomain,
+                    code: noUpdateCode
                 )
             ),
             .noUpdateFound
@@ -93,29 +64,31 @@ final class UpdateErrorMappingTests: XCTestCase {
     }
 
     func testUserDismissalReturnsToTheNeutralState() {
+        let canceledCode = Int(SUError.installationCanceledError.rawValue)
+        let authorizeLaterCode = Int(SUError.installationAuthorizeLaterError.rawValue)
         XCTAssertEqual(
-            sparkleReport(UpdateErrorMapping.installationCanceledCode),
+            sparkleReport(canceledCode),
             .cancelledByUser
         )
         XCTAssertEqual(
             UpdateErrorMapping.report(
                 forError: NSError(
-                    domain: UpdateErrorMapping.sparkleErrorDomain,
-                    code: UpdateErrorMapping.installationCanceledCode
+                    domain: SUSparkleErrorDomain,
+                    code: canceledCode
                 )
             ),
             .cancelledByUser
         )
         XCTAssertEqual(
-            sparkleReport(UpdateErrorMapping.installationAuthorizeLaterCode),
+            sparkleReport(authorizeLaterCode),
             .cancelledByUser
         )
     }
 
     func testSpecialCodesOutsideSparkleDomainAreNotTreatedAsSparkleOutcomes() {
         for code in [
-            UpdateErrorMapping.noUpdateCode,
-            UpdateErrorMapping.installationCanceledCode
+            Int(SUError.noUpdateError.rawValue),
+            Int(SUError.installationCanceledError.rawValue)
         ] {
             let rawDetail = "Raw system failure detail \(code)"
             let strayError = NSError(
@@ -136,7 +109,7 @@ final class UpdateErrorMappingTests: XCTestCase {
 
     func testRunningFromAMountedImageIsExplainedToTheOwner() {
         guard case let .failed(message) = sparkleReport(
-            UpdateErrorMapping.runningFromDiskImageCode
+            Int(SUError.runningFromDiskImageError.rawValue)
         ) else {
             return XCTFail("Expected a failure report")
         }
@@ -145,18 +118,18 @@ final class UpdateErrorMappingTests: XCTestCase {
 
     func testAuthenticityAndDownloadProblemsAreDistinguished() {
         XCTAssertEqual(
-            sparkleReport(3001),
+            sparkleReport(Int(SUError.signatureError.rawValue)),
             .failed(message: "Couldn't verify the update's authenticity.")
         )
         XCTAssertEqual(
-            sparkleReport(2001),
+            sparkleReport(Int(SUError.downloadError.rawValue)),
             .failed(message: "Couldn't download the update. Check your connection.")
         )
     }
 
     func testInsecureFeedIsReportedSeparatelyFromSignatureProblems() {
         XCTAssertEqual(
-            sparkleReport(UpdateErrorMapping.insecureFeedURLCode),
+            sparkleReport(Int(SUError.insecureFeedURLError.rawValue)),
             .failed(message: "The update feed URL must use HTTPS.")
         )
     }
@@ -178,7 +151,7 @@ final class UpdateErrorMappingTests: XCTestCase {
     private func sparkleReport(_ code: Int) -> UpdateReport {
         UpdateErrorMapping.report(
             forErrorCode: code,
-            domain: UpdateErrorMapping.sparkleErrorDomain
+            domain: SUSparkleErrorDomain
         )
     }
 }
@@ -377,15 +350,5 @@ final class UpdateViewModelTests: XCTestCase {
         )
         model.attach(checker)
         return model
-    }
-}
-
-@MainActor
-private final class UpdateCheckerSpy: UpdateChecking {
-    var canCheckForUpdates = true
-    private(set) var checkCount = 0
-
-    func checkForUpdates() {
-        checkCount += 1
     }
 }

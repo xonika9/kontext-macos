@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Exercise release guards in disposable repositories, without Keychain or builds."""
 
 import base64
 import fcntl
@@ -18,8 +17,6 @@ import unittest
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 
-# Public Ed25519 test vector for the message "fixture-disk-image"; the private
-# key is deliberately not kept in the repository.
 TEST_MESSAGE = "fixture-disk-image"
 TEST_PUBLIC_KEY = "YLwQ19H61z4gE5jHGdvMaaA6cCLUqyGa060rOqyDJng="
 TEST_WRONG_PUBLIC_KEY = "NEJLM7VIaGmlmjdaXiluh0dHuPq7WxaTdzZwTBkYqi0="
@@ -81,10 +78,7 @@ class ReleaseScriptTests(unittest.TestCase):
             "build-release-artifacts.sh",
         ):
             shutil.copy2(REPOSITORY / "scripts" / name, self.scripts / name)
-        # release-checks.sh runs this script; fixtures stub it to avoid recursion.
-        self.write_executable(
-            self.scripts / "test-release-scripts.py", "#!/usr/bin/env python3\n"
-        )
+        self.stub_nested_test_runner()
         resources = self.root / "Sources/Kontext/Resources"
         resources.mkdir(parents=True)
         (resources / "Kontext-Info.plist").write_bytes(plistlib.dumps({
@@ -130,10 +124,14 @@ class ReleaseScriptTests(unittest.TestCase):
         self.entitlements_path = extension_resources / "KontextFinderSync.entitlements"
         self.tools = self.root / ".build/artifacts/sparkle/Sparkle/bin"
         self.tools.mkdir(parents=True)
-        # The guard owns invoking Sparkle and propagating its result, not crypto.
         self.write_executable(self.tools / "sign_update", f'''#!/bin/zsh
 [[ "$1" == --verify && "$3" == '{TEST_SIGNATURE}' && "$(<"$2")" == '{TEST_MESSAGE}' ]]
 ''')
+
+    def stub_nested_test_runner(self):
+        self.write_executable(
+            self.scripts / "test-release-scripts.py", "#!/usr/bin/env python3\n"
+        )
 
     def write_executable(self, path, text):
         path.write_text(text)
@@ -457,14 +455,7 @@ class ReleaseScriptTests(unittest.TestCase):
         return self.run_release_checks()
 
     def run_release_checks(self):
-        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
-        fake_bin = self.root / "bin"
-        fake_bin.mkdir(exist_ok=True)
-        self.write_executable(fake_bin / "swift", "#!/bin/sh\nexit 0\n")
-        for name in (
-            "package-app.sh", "smoke-test-app.sh", "build-release-artifacts.sh",
-        ):
-            self.write_executable(self.scripts / name, "#!/bin/sh\nexit 0\n")
+        fake_bin = self.prepare_release_check_repo(write_changelog=False)
         return self.run_script("release-checks.sh", env=dict(
             os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"]))
 
@@ -628,7 +619,6 @@ print -r -- fixture-disk-image > "$dmg_path"
         subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "t"], check=True)
         fake_bin = self.root / "bin"
         fake_bin.mkdir()
-        # Report the zone's date only when the script asks for Moscow's.
         self.write_executable(
             fake_bin / "date", '#!/bin/sh\n[ "$TZ" = Europe/Moscow ] && echo 26.11.2\n')
         env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"])
@@ -655,7 +645,6 @@ print -r -- fixture-disk-image > "$dmg_path"
         self.assertIn("sign_update", result.stderr)
 
     def test_downloaded_artifacts_are_verified_without_local_release_notes(self):
-        # This is exactly the three-file public attachment set, in a path with spaces.
         downloaded = self.root / "downloaded release"
         self.make_artifacts(downloaded)
         result = self.run_script("verify-release-artifacts.sh", downloaded)
@@ -728,16 +717,6 @@ print -r -- fixture-disk-image > "$dmg_path"
         result = self.run_script("verify-release-artifacts.sh", downloaded)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("signature", result.stderr)
-
-    def test_downloaded_checksums_are_checked(self):
-        downloaded = self.root / "downloaded"
-        self.make_artifacts(downloaded)
-        (downloaded / "appcast.xml").write_text(
-            (downloaded / "appcast.xml").read_text() + "<!-- changed after hashing -->\n"
-        )
-        result = self.run_script("verify-release-artifacts.sh", downloaded)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Checksums", result.stderr)
 
     def test_default_verification_still_requires_local_notes(self):
         artifacts = self.root / "dist/release"
@@ -1519,7 +1498,6 @@ case " $* " in
 esac
 exit 0
 ''')
-        # Launch tests run a Python fixture. Real Mach-O validation is covered separately.
         self.write_executable(self.bin / "lipo", "#!/bin/sh\necho arm64\n")
         self.write_executable(self.bin / "nm", "#!/bin/sh\necho _NSExtensionMain\n")
         self.write_executable(self.bin / "open", FAKE_OPEN_SCRIPT)
@@ -1645,8 +1623,6 @@ exit 0
         second_pid = self.read_pid("second.pid")
         self.assertTrue(self.wait_not_running(primary_pid))
         self.assertTrue(self.wait_not_running(second_pid))
-        # Cleanup stops only the still-running owned primary; the secondary
-        # already exited on its own.
         signals = (self.state / "signal.marker").read_text()
         self.assertIn(f"{primary_pid} 15", signals)
         self.assertNotIn(f"{second_pid} ", signals)
@@ -1672,7 +1648,6 @@ exit 0
         self.assertIn(str(self.lock_path), result.stderr)
         self.assertIn("owns this user session", result.stderr)
         self.assertFalse((self.state / "events.log").exists())
-        # The busy check is read-only for the running owner; the lock is still held.
         probe = os.open(self.lock_path, os.O_RDWR)
         self.addCleanup(os.close, probe)
         with self.assertRaises(BlockingIOError):

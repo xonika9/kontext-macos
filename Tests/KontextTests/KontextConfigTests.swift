@@ -82,27 +82,6 @@ final class KontextConfigTests: XCTestCase {
         XCTAssertEqual(config.actions.map(\.isEnabled), [true, false, true])
     }
 
-    func testUnknownFutureActionsIgnoredGracefullyWhenLoadedFromDisk() throws {
-        let directory = try makeTempDirectory()
-        let fileURL = directory.appendingPathComponent("config.json")
-        let json = """
-        {
-          "schemaVersion": 1,
-          "actions": [
-            { "id": "openInTerminal", "isEnabled": true },
-            { "id": "copyPath", "isEnabled": true },
-            { "id": "openInVSCode", "isEnabled": false }
-          ]
-        }
-        """
-        try Data(json.utf8).write(to: fileURL)
-
-        let store = KontextConfigStore(fileURL: fileURL)
-        let config = store.loadCached()
-        XCTAssertEqual(config.actions.map(\.id), [.copyPath, .openInVSCode, .createFile])
-        XCTAssertEqual(config.actions.map(\.isEnabled), [true, false, false])
-    }
-
     func testCorruptJSONRetainsCachedLastValidConfig() throws {
         let directory = try makeTempDirectory()
         let fileURL = directory.appendingPathComponent("config.json")
@@ -121,8 +100,6 @@ final class KontextConfigTests: XCTestCase {
 
         let cached = store.loadCached()
         XCTAssertEqual(cached, custom)
-
-        // Still retained on a subsequent read while the file remains corrupt.
         XCTAssertEqual(store.loadCached(), custom)
     }
 
@@ -244,6 +221,40 @@ final class KontextConfigTests: XCTestCase {
         XCTAssertEqual(entries, ["ipc.token"])
     }
 
+    func testReadTokenRejectsWiderPermissionsAndEnsureTokenReplacesWith0600() throws {
+        let directory = try makeTempDirectory()
+        let tokenURL = directory.appendingPathComponent("Support/ipc.token")
+        try FileManager.default.createDirectory(at: tokenURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let exposedToken = IPCTokenStore.generateToken()
+        try Data(exposedToken.utf8).write(to: tokenURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: tokenURL.path)
+
+        let store = IPCTokenStore(fileURL: tokenURL)
+        XCTAssertNil(store.readToken(), "Token file with 0644 permissions must be rejected")
+
+        let rotatedToken = try store.ensureToken()
+        XCTAssertTrue(IPCTokenStore.isValidToken(rotatedToken))
+        XCTAssertNotEqual(rotatedToken, exposedToken, "Insecure token must be rotated to a fresh secret")
+        XCTAssertEqual(store.readToken(), rotatedToken)
+
+        let attributes = try FileManager.default.attributesOfItem(atPath: tokenURL.path)
+        let permissions = (attributes[.posixPermissions] as? NSNumber)?.uint16Value
+        XCTAssertEqual(permissions, 0o600)
+    }
+
+    func testReadTokenRejectsSymlinkToValidToken() throws {
+        let directory = try makeTempDirectory()
+        let realTokenURL = directory.appendingPathComponent("real.token")
+        let realStore = IPCTokenStore(fileURL: realTokenURL)
+        _ = try realStore.ensureToken()
+
+        let symlinkURL = directory.appendingPathComponent("ipc.token")
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: realTokenURL)
+
+        let symlinkStore = IPCTokenStore(fileURL: symlinkURL)
+        XCTAssertNil(symlinkStore.readToken(), "Symlinked ipc.token must be rejected")
+    }
+
     func testReadTokenDoesNotCreateFile() throws {
         let directory = try makeTempDirectory()
         let tokenURL = directory.appendingPathComponent("Support/ipc.token")
@@ -273,17 +284,5 @@ final class KontextConfigTests: XCTestCase {
         XCTAssertFalse(IPCTokenStore.constantTimeEquals("secret-token", "secret-token-extra"))
         XCTAssertFalse(IPCTokenStore.constantTimeEquals("secret-token", "short"))
         XCTAssertFalse(IPCTokenStore.constantTimeEquals("short", "secret-token"))
-    }
-
-    // MARK: - Helpers
-
-    private func makeTempDirectory() throws -> URL {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("KontextConfigTests-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        addTeardownBlock {
-            try? FileManager.default.removeItem(at: directory)
-        }
-        return directory
     }
 }

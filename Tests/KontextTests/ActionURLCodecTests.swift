@@ -7,9 +7,9 @@ final class ActionURLCodecTests: XCTestCase {
 
     func testRoundTripOpenInVSCodeWithUnicodeSpacesQuotesAndMultipleTargets() throws {
         let targets = [
-            URL(fileURLWithPath: "/Users/xonika/Documents/Мои документы/отчёт \"финал\".pdf"),
-            URL(fileURLWithPath: "/Users/xonika/Documents/projects/agent-skills/README.md"),
-            URL(fileURLWithPath: "/Users/xonika/Desktop/space folder/quote's file.txt")
+            URL(fileURLWithPath: "/Users/example/Documents/Мои документы/отчёт \"финал\".pdf"),
+            URL(fileURLWithPath: "/Users/example/Documents/projects/agent-skills/README.md"),
+            URL(fileURLWithPath: "/Users/example/Desktop/space folder/quote's file.txt")
         ]
         let command = KontextCommand(
             action: .openInVSCode,
@@ -56,7 +56,7 @@ final class ActionURLCodecTests: XCTestCase {
     }
 
     func testRoundTripCreateFileWithBuiltInTemplate() throws {
-        let target = URL(fileURLWithPath: "/Users/xonika/Documents/projects/kontext-macos", isDirectory: true)
+        let target = URL(fileURLWithPath: "/Users/example/Documents/projects/kontext-macos", isDirectory: true)
         let command = KontextCommand(
             action: .createFile,
             targets: [target],
@@ -74,7 +74,7 @@ final class ActionURLCodecTests: XCTestCase {
     }
 
     func testRoundTripCreateFileWithCustomTemplateIdentifier() throws {
-        let target = URL(fileURLWithPath: "/Users/xonika/Documents/Мои документы", isDirectory: true)
+        let target = URL(fileURLWithPath: "/Users/example/Documents/Мои документы", isDirectory: true)
         let templateID = "Встреча — заметки.md"
         let command = KontextCommand(
             action: .createFile,
@@ -93,7 +93,7 @@ final class ActionURLCodecTests: XCTestCase {
     }
 
     func testRoundTripCopyPathWithoutTemplate() throws {
-        let target = URL(fileURLWithPath: "/Users/xonika/Documents/projects", isDirectory: true)
+        let target = URL(fileURLWithPath: "/Users/example/Documents/projects", isDirectory: true)
         let command = KontextCommand(action: .copyPath, targets: [target], templateID: nil, token: token)
 
         let url = try ActionURLCodec.encode(command)
@@ -106,31 +106,17 @@ final class ActionURLCodecTests: XCTestCase {
     }
 
     func testRejectsWrongScheme() {
-        var components = URLComponents()
-        components.scheme = "https"
-        components.host = "run"
-        components.queryItems = [
-            URLQueryItem(name: "action", value: "copyPath"),
-            URLQueryItem(name: "token", value: token),
-            URLQueryItem(name: "target", value: "/tmp")
-        ]
+        let url = makeURL(scheme: "https", action: "copyPath", token: token, targets: ["/tmp"])
 
-        XCTAssertThrowsError(try ActionURLCodec.decode(components.url!)) { error in
+        XCTAssertThrowsError(try ActionURLCodec.decode(url)) { error in
             XCTAssertEqual(error as? ActionURLCodecError, .invalidScheme("https"))
         }
     }
 
     func testRejectsWrongHost() {
-        var components = URLComponents()
-        components.scheme = "kontext"
-        components.host = "other"
-        components.queryItems = [
-            URLQueryItem(name: "action", value: "copyPath"),
-            URLQueryItem(name: "token", value: token),
-            URLQueryItem(name: "target", value: "/tmp")
-        ]
+        let url = makeURL(host: "other", action: "copyPath", token: token, targets: ["/tmp"])
 
-        XCTAssertThrowsError(try ActionURLCodec.decode(components.url!)) { error in
+        XCTAssertThrowsError(try ActionURLCodec.decode(url)) { error in
             XCTAssertEqual(error as? ActionURLCodecError, .invalidHost("other"))
         }
     }
@@ -203,7 +189,7 @@ final class ActionURLCodecTests: XCTestCase {
     }
 
     func testRejectsDotDotTraversal() {
-        let traversal = "/Users/xonika/Documents/../../etc/passwd"
+        let traversal = "/Users/example/Documents/../../etc/passwd"
         let url = makeURL(action: "openInVSCode", token: token, targets: [traversal])
         XCTAssertThrowsError(try ActionURLCodec.decode(url, expectedToken: token)) { error in
             XCTAssertEqual(error as? ActionURLCodecError, .pathTraversal(traversal))
@@ -228,15 +214,7 @@ final class ActionURLCodecTests: XCTestCase {
             XCTAssertGreaterThan(byteCount, ActionURLCodec.maxEncodedURLBytes)
         }
 
-        var components = URLComponents()
-        components.scheme = "kontext"
-        components.host = "run"
-        components.queryItems = [
-            URLQueryItem(name: "action", value: "openInVSCode"),
-            URLQueryItem(name: "token", value: token),
-            URLQueryItem(name: "target", value: hugePath)
-        ]
-        let oversizedURL = try XCTUnwrap(components.url)
+        let oversizedURL = makeURL(action: "openInVSCode", token: token, targets: [hugePath])
         XCTAssertGreaterThan(oversizedURL.absoluteString.utf8.count, ActionURLCodec.maxEncodedURLBytes)
 
         XCTAssertThrowsError(try ActionURLCodec.decode(oversizedURL, expectedToken: token)) { error in
@@ -262,10 +240,16 @@ final class ActionURLCodecTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func makeURL(action: String?, token: String?, targets: [String]) -> URL {
+    private func makeURL(
+        scheme: String = "kontext",
+        host: String = "run",
+        action: String?,
+        token: String?,
+        targets: [String]
+    ) -> URL {
         var components = URLComponents()
-        components.scheme = "kontext"
-        components.host = "run"
+        components.scheme = scheme
+        components.host = host
         var items: [URLQueryItem] = []
         if let action {
             items.append(URLQueryItem(name: "action", value: action))

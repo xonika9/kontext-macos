@@ -84,8 +84,6 @@ final class InstanceLockTests: XCTestCase {
         let follower = InstanceLock(url: lockURL)
         XCTAssertFalse(try follower.acquire())
 
-        // Dropping the owner without releasing models a process that died
-        // without cleaning up: the kernel drops the lock with the descriptor.
         crashed = nil
 
         XCTAssertTrue(try follower.acquire())
@@ -174,8 +172,8 @@ final class SingleInstanceGateTests: XCTestCase {
         XCTAssertEqual(receivedURLs, [first, second, third])
     }
 
-    func testSecondCopyAsksTheRunningOneToComeForwardAndGivesUp() {
-        let lockURL = makeTempDirectory().appendingPathComponent("instance.lock")
+    func testSecondCopyAsksTheRunningOneToComeForwardAndGivesUp() throws {
+        let lockURL = try makeTempDirectory(prefix: "kontext-gate").appendingPathComponent("instance.lock")
         let primaryChannel = ActivationChannelSpy()
         let primary = makeGate(channel: primaryChannel, lockURL: lockURL)
         XCTAssertEqual(primary.claimSession(), .primary)
@@ -202,8 +200,8 @@ final class SingleInstanceGateTests: XCTestCase {
         )
     }
 
-    func testSecondaryForwardsPendingURLToThePrimary() {
-        let lockURL = makeTempDirectory().appendingPathComponent("instance.lock")
+    func testSecondaryForwardsPendingURLToThePrimary() throws {
+        let lockURL = try makeTempDirectory(prefix: "kontext-gate").appendingPathComponent("instance.lock")
         let channel = ActivationChannelSpy()
         let primary = makeGate(channel: channel, lockURL: lockURL)
         XCTAssertEqual(primary.claimSession(), .primary)
@@ -220,13 +218,12 @@ final class SingleInstanceGateTests: XCTestCase {
         XCTAssertEqual(channel.postedURLs, [url])
         XCTAssertTrue(receivedURLs.isEmpty)
 
-        // Simulate the distributed notification bus delivering the forwarded URL.
         channel.deliverForwardedURL(url)
         XCTAssertEqual(receivedURLs, [url])
     }
 
     func testLockFailureDoesNotNotifyOrFallBack() throws {
-        let directory = makeTempDirectory()
+        let directory = try makeTempDirectory(prefix: "kontext-gate")
         let blocker = directory.appendingPathComponent("blocker")
         try Data("not a directory".utf8).write(to: blocker)
         let channel = ActivationChannelSpy()
@@ -281,7 +278,7 @@ final class SingleInstanceGateTests: XCTestCase {
         lockURL: URL? = nil,
         sleep: @escaping @Sendable (Duration) -> Void = { _ in }
     ) -> SingleInstanceGate {
-        let url = lockURL ?? makeTempDirectory().appendingPathComponent("instance.lock")
+        let url = lockURL ?? makeGateTempDirectory().appendingPathComponent("instance.lock")
         return SingleInstanceGate(
             lock: InstanceLock(url: url),
             channel: channel,
@@ -289,14 +286,9 @@ final class SingleInstanceGateTests: XCTestCase {
         )
     }
 
-    private func makeTempDirectory() -> URL {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("kontext-gate-\(UUID().uuidString)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        addTeardownBlock {
-            try? FileManager.default.removeItem(at: directory)
-        }
-        return directory
+    private func makeGateTempDirectory() -> URL {
+        (try? makeTempDirectory(prefix: "kontext-gate"))
+            ?? FileManager.default.temporaryDirectory
     }
 }
 
@@ -407,6 +399,49 @@ final class DistributedActivationChannelTests: XCTestCase {
             try FileManager.default.contentsOfDirectory(atPath: pendingDirectory.path).isEmpty,
             "Stale queued URL files must still be removed"
         )
+    }
+
+    func testDrainIgnoresSymlinkedQueueDirectoryWithoutTouchingTarget() throws {
+        let root = try makeTempDirectory()
+        let victimDirectory = root.appendingPathComponent("victim", isDirectory: true)
+        try FileManager.default.createDirectory(at: victimDirectory, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: victimDirectory.path)
+        let victimFile = victimDirectory.appendingPathComponent("\(UUID().uuidString).url")
+        try Data("kontext://run?action=createFile&token=abc&target=%2Ftmp".utf8).write(to: victimFile)
+
+        let symlinkQueue = root.appendingPathComponent("pending-urls", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: symlinkQueue, withDestinationURL: victimDirectory)
+
+        let queue = ForwardedURLQueue(directoryURL: symlinkQueue)
+        XCTAssertTrue(queue.drain().isEmpty)
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: victimFile.path),
+            "drain() must never follow a symlinked pending-urls directory or delete files behind it"
+        )
+    }
+
+    func testDrainPreservesForeignURLDirectoriesAndNonUUIDFiles() throws {
+        let pendingDirectory = makePendingDirectory()
+        let queue = ForwardedURLQueue(directoryURL: pendingDirectory)
+        let validURL = URL(string: "kontext://run?action=createFile&token=abc&target=%2Ftmp")!
+        try queue.enqueue(validURL)
+
+        let foreignDirectory = pendingDirectory.appendingPathComponent("keep.url", isDirectory: true)
+        try FileManager.default.createDirectory(at: foreignDirectory, withIntermediateDirectories: true)
+        let nestedFile = foreignDirectory.appendingPathComponent("important.txt")
+        try Data("keep".utf8).write(to: nestedFile)
+
+        let uuidDirectory = pendingDirectory.appendingPathComponent("\(UUID().uuidString).url", isDirectory: true)
+        try FileManager.default.createDirectory(at: uuidDirectory, withIntermediateDirectories: true)
+
+        let nonUUIDFile = pendingDirectory.appendingPathComponent("notes.url")
+        try Data("kontext://run?action=createFile&token=abc&target=%2Ftmp".utf8).write(to: nonUUIDFile)
+
+        let drained = queue.drain()
+        XCTAssertEqual(drained, [validURL])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: nestedFile.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: uuidDirectory.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: nonUUIDFile.path))
     }
 
     private func makePendingDirectory() -> URL {

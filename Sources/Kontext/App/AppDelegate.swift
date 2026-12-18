@@ -20,8 +20,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private let popover = NSPopover()
     private var statusItem: NSStatusItem?
-    private var updater: (any UpdateStarting)?
+    private var updater: SparkleUpdaterService?
     private var updaterStartup: Task<Void, Never>?
+    private var extensionRegistrationTask: Task<Void, Never>?
     private var isTerminating = false
 
     override convenience init() {
@@ -55,7 +56,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             vsCodeLocator: VSCodeLocator(),
             extensionManager: extensionManager,
             loginItem: loginItem,
-            updates: updates
+            updates: updates,
+            refreshExtensionOnInit: false
         )
         super.init()
     }
@@ -91,6 +93,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         _ = notification
         cancelUpdaterStartup()
+        extensionRegistrationTask?.cancel()
+        extensionRegistrationTask = nil
         popover.performClose(nil)
         statusItem = nil
     }
@@ -132,7 +136,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return
         }
         guard Self.isUpdaterConfigured(info: Bundle.main.infoDictionary ?? [:]) else {
-            // Unbundled development builds have no feed or key configured.
             return
         }
         updates.beginPreparing()
@@ -165,25 +168,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let mainMenu = NSMenu()
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu(title: "Kontext")
-
-        let settingsItem = NSMenuItem(
-            title: Self.localized("menu.settings", fallback: "Settings…"),
-            action: #selector(openSettingsFromMenu),
-            keyEquivalent: ","
-        )
-        settingsItem.target = self
-        appMenu.addItem(settingsItem)
-
-        appMenu.addItem(.separator())
-
-        let quitItem = NSMenuItem(
-            title: Self.localized("menu.quit", fallback: "Quit"),
-            action: #selector(quitFromMenu),
-            keyEquivalent: "q"
-        )
-        quitItem.target = self
-        appMenu.addItem(quitItem)
-
+        appendStandardMenuItems(to: appMenu)
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
         return mainMenu
@@ -202,30 +187,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func registerExtensionIfNeeded() {
-        let appexURL = Bundle.main.bundleURL.appendingPathComponent(
+        let bundleURL = Bundle.main.bundleURL
+        let appexURL = bundleURL.appendingPathComponent(
             FinderExtensionManager.appExtensionRelativePath,
             isDirectory: true
         )
-        defer { settings.refreshExtensionStatus() }
         guard FileManager.default.fileExists(atPath: appexURL.path) else {
+            settings.refreshExtensionStatus()
             return
         }
-        do {
-            try extensionManager.ensureRegisteredIfNeeded(
-                currentVersion: AppMetadata.canonicalVersion,
-                appBundleURL: Bundle.main.bundleURL,
-                environment: ProcessInfo.processInfo.environment
-            )
-        } catch {
-            // Registration problems are surfaced in Settings; launch continues.
+        let manager = extensionManager
+        let version = AppMetadata.canonicalVersion
+        extensionRegistrationTask?.cancel()
+        extensionRegistrationTask = Task { @MainActor [weak self] in
+            await Task.detached(priority: .utility) {
+                _ = try? manager.ensureRegisteredIfNeeded(
+                    currentVersion: version,
+                    appBundleURL: bundleURL
+                )
+            }.value
+            guard let self, !Task.isCancelled, !self.isTerminating else {
+                return
+            }
+            self.extensionRegistrationTask = nil
+            self.settings.refreshExtensionStatus()
         }
     }
 
     // MARK: - Popover
 
     private func configurePopover() {
-        // The popover draws fixed light surfaces, so its controls must resolve
-        // native colors against Aqua even when the system uses Dark Mode.
         popover.appearance = NSAppearance(named: .aqua)
         popover.behavior = .transient
         popover.animates = true
@@ -312,7 +303,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         image?.isTemplate = true
         button.image = image
         button.imagePosition = .imageOnly
-        button.toolTip = Self.localized("menuBar.tooltip", fallback: "Kontext — Finder actions")
+        button.toolTip = appLocalized("menuBar.tooltip", fallback: "Kontext — Finder actions")
         button.target = self
         button.action = #selector(statusItemClicked(_:))
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -368,9 +359,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         header.isEnabled = false
         menu.addItem(header)
         menu.addItem(.separator())
+        appendStandardMenuItems(to: menu)
 
+        return menu
+    }
+
+    private func appendStandardMenuItems(to menu: NSMenu) {
         let settingsItem = NSMenuItem(
-            title: Self.localized("menu.settings", fallback: "Settings…"),
+            title: appLocalized("menu.settings", fallback: "Settings…"),
             action: #selector(openSettingsFromMenu),
             keyEquivalent: ","
         )
@@ -380,14 +376,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(
-            title: Self.localized("menu.quit", fallback: "Quit"),
+            title: appLocalized("menu.quit", fallback: "Quit"),
             action: #selector(quitFromMenu),
             keyEquivalent: "q"
         )
         quitItem.target = self
         menu.addItem(quitItem)
-
-        return menu
     }
 
     @objc private func openSettingsFromMenu() {
@@ -421,9 +415,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 work()
             }
         }
-    }
-
-    private static func localized(_ key: String, fallback: String) -> String {
-        KontextLocalization.localized(key, bundle: .main, value: fallback)
     }
 }

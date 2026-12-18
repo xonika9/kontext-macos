@@ -36,8 +36,6 @@ let package = Package(
                 .swiftLanguageMode(.v6)
             ],
             linkerSettings: [
-                // The bundle is assembled by scripts/package-app.sh, which places
-                // Sparkle.framework in Contents/Frameworks.
                 .unsafeFlags([
                     "-Xlinker", "-rpath",
                     "-Xlinker", "@executable_path/../Frameworks"
@@ -53,7 +51,6 @@ let package = Package(
             exclude: ["Resources"],
             swiftSettings: [
                 .swiftLanguageMode(.v6),
-                // The Finder Sync appex is an application extension.
                 .unsafeFlags(["-application-extension"])
             ],
             linkerSettings: [

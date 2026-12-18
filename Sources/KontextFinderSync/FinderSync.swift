@@ -5,10 +5,11 @@ import KontextCore
 
 @objc(KontextFinderSync)
 final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
-    private static let vsCodeFallbackPath = "/Applications/Visual Studio Code.app"
-    private static let copyPathSymbolName = "doc.on.doc"
-    private static let openInVSCodeSymbolName = "chevron.left.forwardslash.chevron.right"
-    private static let createFileSymbolName = "doc.badge.plus"
+    private enum DirectoryStamp: Equatable {
+        case missing
+        case present(modificationDate: Date?, inode: UInt64)
+    }
+
     private static let templateSymbolName = "doc.text"
     private static let toolbarSymbolName = "ellipsis.rectangle"
     private static let toolbarFallbackSymbolName = "doc.on.clipboard"
@@ -16,9 +17,13 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
     // FIFinderSync instantiates and invokes extensions on XPC queues rather than
     // the main queue, so guard mutable state with a lock instead of @MainActor.
     private let stateLock = NSLock()
-    private var configStore = KontextConfigStore()
+    private let configStore = KontextConfigStore()
     private var lastMenuKind: MenuKind = .items
     private var lastTemplatesSnapshot: [FileTemplate] = []
+    private var cachedTemplatesStamp: DirectoryStamp?
+    private var cachedTemplates: [FileTemplate] = []
+    private var cachedVSCodeIconPath: String?
+    private var cachedVSCodeIcon: NSImage?
     private var configObserver: NSObjectProtocol?
 
     override init() {
@@ -41,10 +46,14 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
     }
 
     private func invalidateCachedState() {
-        stateLock.lock()
-        defer { stateLock.unlock() }
         configStore.invalidateCacheStamp()
-        lastTemplatesSnapshot = []
+        stateLock.withLock {
+            lastTemplatesSnapshot = []
+            cachedTemplatesStamp = nil
+            cachedTemplates = []
+            cachedVSCodeIconPath = nil
+            cachedVSCodeIcon = nil
+        }
     }
 
     // MARK: - Toolbar item
@@ -72,23 +81,16 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
             return nil
         }
 
-        let config: KontextConfig
-        let templates: [FileTemplate]
-        stateLock.lock()
-        lastMenuKind = mappedKind
-        config = configStore.loadCached()
+        let config = configStore.loadCached()
         let createFileEnabled = config.actions.contains { entry in
             entry.id == .createFile && entry.isEnabled
         }
-        if createFileEnabled {
-            templates = FileTemplateCatalog.loadTemplates(
-                templatesDirectory: KontextConstants.templatesDirectoryURL()
-            )
-        } else {
-            templates = []
+        let templates = createFileEnabled ? loadCachedTemplates() : []
+
+        stateLock.withLock {
+            lastMenuKind = mappedKind
+            lastTemplatesSnapshot = templates
         }
-        lastTemplatesSnapshot = templates
-        stateLock.unlock()
 
         let bundle = Bundle(for: KontextFinderSync.self)
         let menu = NSMenu(title: "Kontext")
@@ -104,19 +106,19 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
                 let title = localized(descriptor.localizationKey, bundle: bundle)
                 let item = makeItem(
                     title: title,
-                    image: symbolImage(named: Self.copyPathSymbolName),
+                    image: symbolImage(named: descriptor.symbolName),
                     action: #selector(copyPathAction(_:))
                 )
                 menu.addItem(item)
 
             case .openInVSCode:
-                guard Self.isVSCodeInstalled() else {
+                guard let appURL = Self.vsCodeApplicationURL() else {
                     continue
                 }
                 let title = localized(descriptor.localizationKey, bundle: bundle)
                 let item = makeItem(
                     title: title,
-                    image: vsCodeMenuImage(),
+                    image: vsCodeMenuImage(for: appURL),
                     action: #selector(openInVSCodeAction(_:))
                 )
                 menu.addItem(item)
@@ -128,15 +130,16 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
                 let title = localized(descriptor.localizationKey, bundle: bundle)
                 let parentItem = makeItem(
                     title: title,
-                    image: symbolImage(named: Self.createFileSymbolName),
+                    image: symbolImage(named: descriptor.symbolName),
                     action: nil
                 )
                 let submenu = NSMenu(title: title)
+                let templateImage = symbolImage(named: Self.templateSymbolName)
                 for (index, template) in templates.enumerated() {
                     let templateTitle = localizedTemplateTitle(template, bundle: bundle)
                     let subItem = makeItem(
                         title: templateTitle,
-                        image: symbolImage(named: Self.templateSymbolName),
+                        image: templateImage,
                         action: #selector(createFileAction(_:)),
                         tag: index
                     )
@@ -184,16 +187,15 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
         guard let menuItem = sender as? NSMenuItem else {
             return
         }
-        let menuKind: MenuKind
-        let template: FileTemplate
-        stateLock.lock()
-        guard lastTemplatesSnapshot.indices.contains(menuItem.tag) else {
-            stateLock.unlock()
+        let selection: (MenuKind, FileTemplate)? = stateLock.withLock {
+            guard lastTemplatesSnapshot.indices.contains(menuItem.tag) else {
+                return nil
+            }
+            return (lastMenuKind, lastTemplatesSnapshot[menuItem.tag])
+        }
+        guard let (menuKind, template) = selection else {
             return
         }
-        template = lastTemplatesSnapshot[menuItem.tag]
-        menuKind = lastMenuKind
-        stateLock.unlock()
 
         let controller = FIFinderSyncController.default()
         guard let directoryURL = SelectionResolver.resolveCreationDirectory(
@@ -215,9 +217,7 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
     // MARK: - Helpers
 
     private func currentTargets() -> [URL] {
-        stateLock.lock()
-        let menuKind = lastMenuKind
-        stateLock.unlock()
+        let menuKind = stateLock.withLock { lastMenuKind }
 
         let controller = FIFinderSyncController.default()
         return SelectionResolver.resolveTargets(
@@ -228,29 +228,19 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
     }
 
     private func dispatch(_ command: KontextCommand) {
-        guard let url = try? ActionURLCodec.encode(command) else {
+        guard let url = try? ActionURLCodec.encode(command),
+              let hostAppURL = Self.enclosingHostAppURL(
+                forExtensionBundleAt: Bundle(for: KontextFinderSync.self).bundleURL
+              ) else {
             return
         }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
-        if let hostAppURL = Self.enclosingHostAppURL(
-            forExtensionBundleAt: Bundle(for: KontextFinderSync.self).bundleURL
-        ) {
-            NSWorkspace.shared.open(
-                [url],
-                withApplicationAt: hostAppURL,
-                configuration: configuration
-            ) { _, error in
-                guard error != nil else {
-                    return
-                }
-                let fallbackConfiguration = NSWorkspace.OpenConfiguration()
-                fallbackConfiguration.activates = true
-                NSWorkspace.shared.open(url, configuration: fallbackConfiguration) { _, _ in }
-            }
-        } else {
-            NSWorkspace.shared.open(url, configuration: configuration) { _, _ in }
-        }
+        NSWorkspace.shared.open(
+            [url],
+            withApplicationAt: hostAppURL,
+            configuration: configuration
+        ) { _, _ in }
     }
 
     static func enclosingHostAppURL(
@@ -287,24 +277,59 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
         }
     }
 
-    private static func isVSCodeInstalled() -> Bool {
-        NSWorkspace.shared.urlForApplication(withBundleIdentifier: KontextConstants.vsCodeBundleIdentifier) != nil
-            || FileManager.default.fileExists(atPath: vsCodeFallbackPath)
+    private func loadCachedTemplates() -> [FileTemplate] {
+        let directory = KontextConstants.templatesDirectoryURL()
+        let stamp = Self.directoryStamp(for: directory)
+        if let cached = stateLock.withLock({
+            cachedTemplatesStamp == stamp ? cachedTemplates : nil
+        }) {
+            return cached
+        }
+        let loaded = FileTemplateCatalog.loadTemplates(templatesDirectory: directory)
+        stateLock.withLock {
+            cachedTemplatesStamp = stamp
+            cachedTemplates = loaded
+        }
+        return loaded
     }
 
-    private func vsCodeMenuImage() -> NSImage {
-        guard let appURL = NSWorkspace.shared.urlForApplication(
+    private static func directoryStamp(for directory: URL) -> DirectoryStamp {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: directory.path) else {
+            return .missing
+        }
+        let modificationDate = attributes[.modificationDate] as? Date
+        let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+        return .present(modificationDate: modificationDate, inode: inode)
+    }
+
+    private static func vsCodeApplicationURL() -> URL? {
+        if let url = NSWorkspace.shared.urlForApplication(
             withBundleIdentifier: KontextConstants.vsCodeBundleIdentifier
-        ) ?? (FileManager.default.fileExists(atPath: Self.vsCodeFallbackPath)
-            ? URL(fileURLWithPath: Self.vsCodeFallbackPath, isDirectory: true)
-            : nil) else {
-            return symbolImage(named: Self.openInVSCodeSymbolName) ?? NSImage()
+        ) {
+            return url
+        }
+        guard FileManager.default.fileExists(atPath: KontextConstants.vsCodeFallbackApplicationPath) else {
+            return nil
+        }
+        return URL(fileURLWithPath: KontextConstants.vsCodeFallbackApplicationPath, isDirectory: true)
+    }
+
+    private func vsCodeMenuImage(for appURL: URL) -> NSImage {
+        let path = appURL.path
+        if let cached = stateLock.withLock({
+            cachedVSCodeIconPath == path ? cachedVSCodeIcon : nil
+        }) {
+            return (cached.copy() as? NSImage) ?? cached
         }
 
-        let appIcon = NSWorkspace.shared.icon(forFile: appURL.path)
-        let copy = (appIcon.copy() as? NSImage) ?? appIcon
-        copy.size = NSSize(width: 16, height: 16)
-        return copy
+        let appIcon = NSWorkspace.shared.icon(forFile: path)
+        let resized = (appIcon.copy() as? NSImage) ?? appIcon
+        resized.size = NSSize(width: 16, height: 16)
+        stateLock.withLock {
+            cachedVSCodeIconPath = path
+            cachedVSCodeIcon = resized
+        }
+        return (resized.copy() as? NSImage) ?? resized
     }
 
     private func makeItem(

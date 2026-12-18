@@ -40,10 +40,9 @@ enum FinderExtensionManagerError: Error, Equatable, Sendable, LocalizedError {
     case commandFailed(executablePath: String, arguments: [String], exitCode: Int32)
 
     var errorDescription: String? {
-        KontextLocalization.localized(
+        appLocalized(
             "finderExtension.error.registrationFailed",
-            bundle: .main,
-            value: "Couldn't register the Finder extension."
+            fallback: "Couldn't register the Finder extension."
         )
     }
 }
@@ -154,11 +153,9 @@ final class FinderExtensionManager: @unchecked Sendable {
     @discardableResult
     func ensureRegisteredIfNeeded(
         currentVersion: String,
-        appBundleURL: URL,
-        environment: [String: String]? = nil
+        appBundleURL: URL
     ) throws -> Bool {
-        let resolvedEnvironment = environment ?? self.environment
-        if resolvedEnvironment[Self.smokeSkipRegistrationEnvironmentKey] == "1" {
+        if environment[Self.smokeSkipRegistrationEnvironmentKey] == "1" {
             return false
         }
         let bundleURL = appBundleURL.standardizedFileURL
@@ -167,6 +164,9 @@ final class FinderExtensionManager: @unchecked Sendable {
             return false
         }
 
+        // Clear any stale marker before re-registering so a temporary copy (DMG or
+        // App Translocation) invalidates an earlier permanent installation's marker.
+        userDefaults.removeObject(forKey: Self.lastRegisteredVersionKey)
         try registerAndEnable(appBundleURL: bundleURL)
         if Self.shouldPersistRegistrationMarker(for: bundleURL) {
             userDefaults.set(marker, forKey: Self.lastRegisteredVersionKey)

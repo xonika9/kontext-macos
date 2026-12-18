@@ -1,20 +1,13 @@
 #!/bin/zsh
 
-# Checks that local or downloaded release artifacts describe the intended version, are
-# reachable only over HTTPS, carry a verifiable signature and contain no
-# signing key material.
-
 set -euo pipefail
 
 source "${0:A:h}/release-metadata.sh"
 
-fail() {
-  print -u2 "$1"
-  exit 1
-}
-
 (( $# <= 1 )) || fail "Usage: scripts/verify-release-artifacts.sh [artifact-directory]"
+require_release_notes=1
 if (( $# == 1 )); then
+  require_release_notes=0
   release_dir=${1:A}
   dmg_path="$release_dir/$dmg_name"
   appcast_path="$release_dir/appcast.xml"
@@ -28,8 +21,7 @@ fi
 text_artifacts=("$appcast_path" "$checksums_path")
 if [[ -f "$release_notes_path" ]]; then
   text_artifacts+=("$release_notes_path")
-elif (( $# == 0 )); then
-  # The published attachment set has three files; local preparation also needs notes.
+elif (( require_release_notes )); then
   fail "Release notes are missing: $release_notes_path"
 fi
 
@@ -176,14 +168,18 @@ fi
   shasum -a 256 --check --status SHA256SUMS
 ) || fail "Checksums do not match the artifacts"
 
-scan_text_artifact() {
-  python3 - "$1" "$signature" "$public_ed_key" >/dev/null 2>&1 <<'PY'
+# A private EdDSA key is 32 bytes (new format) or 96 bytes (old format) when
+# base64-decoded and must never leave the Keychain. The public key, signature
+# and hexadecimal checksums are expected and allowed.
+command -v python3 >/dev/null 2>&1 || fail "Secret scanner is missing: python3"
+if ! offending_artifact=$(python3 - "$signature" "$public_ed_key" "${text_artifacts[@]}" <<'PY'
 import base64
 import binascii
 import re
 import sys
 
-path, signature, public_key = sys.argv[1:4]
+signature, public_key = sys.argv[1:3]
+paths = sys.argv[3:]
 
 
 def decode(token):
@@ -196,38 +192,32 @@ def decode(token):
         return None
 
 
-with open(path, "r", encoding="utf-8", errors="replace") as artifact:
-    text = artifact.read()
-
 allowed_keys = {public_key, signature}
 public_key_bytes = decode(public_key)
 signature_bytes = decode(signature)
-for token in re.findall(
-    r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]+={0,2}(?![A-Za-z0-9+/=])", text
-):
-    if token in allowed_keys:
-        continue
-    decoded = decode(token)
-    if decoded is not None and (
-        decoded == public_key_bytes
-        or (len(decoded) == 64 and decoded == signature_bytes)
-    ):
-        continue
-    if len(token) >= 100 or (
-        decoded is not None and len(decoded) in (32, 96)
-    ):
-        sys.exit(1)
-PY
-}
 
-# A private EdDSA key is 32 bytes (new format) or 96 bytes (old format) when
-# base64-decoded and must never leave the Keychain. The public key, signature
-# and hexadecimal checksums are expected and allowed.
-command -v python3 >/dev/null 2>&1 || fail "Secret scanner is missing: python3"
-for artifact in "${text_artifacts[@]}"; do
-  if ! scan_text_artifact "$artifact"; then
-    fail "Unexpected secret-looking value in $artifact"
-  fi
-done
+for path in paths:
+    with open(path, "r", encoding="utf-8", errors="replace") as artifact:
+        text = artifact.read()
+    for token in re.findall(
+        r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]+={0,2}(?![A-Za-z0-9+/=])", text
+    ):
+        if token in allowed_keys:
+            continue
+        decoded = decode(token)
+        if decoded is not None and (
+            decoded == public_key_bytes
+            or (len(decoded) == 64 and decoded == signature_bytes)
+        ):
+            continue
+        if len(token) >= 100 or (
+            decoded is not None and len(decoded) in (32, 96)
+        ):
+            print(path)
+            sys.exit(1)
+PY
+); then
+  fail "Unexpected secret-looking value in ${offending_artifact:-release artifacts}"
+fi
 
 print "Release artifacts verified for $canonical_version"

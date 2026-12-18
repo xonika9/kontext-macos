@@ -61,18 +61,3 @@ extension ScreenHeader where Leading == EmptyView {
         )
     }
 }
-
-extension ScreenHeader where Trailing == EmptyView {
-    init(
-        title: String,
-        subtitle: String,
-        @ViewBuilder leading: () -> Leading
-    ) {
-        self.init(
-            title: title,
-            subtitle: subtitle,
-            leading: leading,
-            trailing: { EmptyView() }
-        )
-    }
-}

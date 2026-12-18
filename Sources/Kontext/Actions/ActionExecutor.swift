@@ -12,7 +12,6 @@ enum ActionExecutorError: Error, Equatable, Sendable {
     case templateNotFound(String)
     case creationFailed(String)
     case launchFailed(String)
-    case pasteboardWriteFailed
 }
 
 protocol ExternalAppLaunching: Sendable {
@@ -29,13 +28,13 @@ struct SystemExternalAppLauncher: ExternalAppLaunching {
         applicationURL: URL,
         targetURLs: [URL]
     ) async throws {
-        if runOpenCommand(bundleIdentifier: bundleIdentifier, targetURLs: targetURLs) {
+        if await runOpenCommand(bundleIdentifier: bundleIdentifier, targetURLs: targetURLs) {
             return
         }
         try await openViaWorkspace(applicationURL: applicationURL, targetURLs: targetURLs)
     }
 
-    private func runOpenCommand(bundleIdentifier: String, targetURLs: [URL]) -> Bool {
+    private func runOpenCommand(bundleIdentifier: String, targetURLs: [URL]) async -> Bool {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         process.arguments = ["-b", bundleIdentifier] + targetURLs.map(\.path)
@@ -46,13 +45,17 @@ struct SystemExternalAppLauncher: ExternalAppLaunching {
         process.environment = environment
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-        } catch {
-            return false
+        return await withCheckedContinuation { continuation in
+            process.terminationHandler = { terminated in
+                continuation.resume(returning: terminated.terminationStatus == 0)
+            }
+            do {
+                try process.run()
+            } catch {
+                process.terminationHandler = nil
+                continuation.resume(returning: false)
+            }
         }
-        process.waitUntilExit()
-        return process.terminationStatus == 0
     }
 
     private func openViaWorkspace(applicationURL: URL, targetURLs: [URL]) async throws {
@@ -74,20 +77,6 @@ struct SystemExternalAppLauncher: ExternalAppLaunching {
                 }
             }
         }
-    }
-}
-
-protocol PasteboardWriting: Sendable {
-    @discardableResult
-    func writeString(_ string: String) -> Bool
-}
-
-struct SystemPasteboardWriter: PasteboardWriting {
-    @discardableResult
-    func writeString(_ string: String) -> Bool {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        return pasteboard.setString(string, forType: .string)
     }
 }
 
@@ -123,7 +112,6 @@ struct SystemTemplateCatalog: TemplateCatalogProviding, @unchecked Sendable {
 final class ActionExecutor: @unchecked Sendable {
     private let vsCodeLocator: any VSCodeLocating
     private let launcher: any ExternalAppLaunching
-    private let pasteboard: any PasteboardWriting
     private let fileRevealer: any FileRevealing
     private let fileManager: FileManager
     private let templateCatalog: any TemplateCatalogProviding
@@ -132,7 +120,6 @@ final class ActionExecutor: @unchecked Sendable {
     init(
         vsCodeLocator: any VSCodeLocating = VSCodeLocator(),
         launcher: any ExternalAppLaunching = SystemExternalAppLauncher(),
-        pasteboard: any PasteboardWriting = SystemPasteboardWriter(),
         fileRevealer: any FileRevealing = SystemFileRevealer(),
         fileManager: FileManager = .default,
         templateCatalog: (any TemplateCatalogProviding)? = nil,
@@ -140,7 +127,6 @@ final class ActionExecutor: @unchecked Sendable {
     ) {
         self.vsCodeLocator = vsCodeLocator
         self.launcher = launcher
-        self.pasteboard = pasteboard
         self.fileRevealer = fileRevealer
         self.fileManager = fileManager
         self.templateCatalog = templateCatalog ?? SystemTemplateCatalog(fileManager: fileManager)
@@ -181,8 +167,14 @@ final class ActionExecutor: @unchecked Sendable {
             throw ActionExecutorError.destinationNotDirectory(directory.path)
         }
 
-        let templates = templateCatalog.templates(in: templatesDirectoryURL)
-        guard let template = Self.resolveTemplate(templateID: templateID, in: templates) else {
+        let resolvedTemplate = Self.resolveTemplate(
+            templateID: templateID,
+            in: FileTemplateCatalog.builtInTemplates
+        ) ?? Self.resolveTemplate(
+            templateID: templateID,
+            in: templateCatalog.templates(in: templatesDirectoryURL)
+        )
+        guard let template = resolvedTemplate else {
             throw ActionExecutorError.templateNotFound(templateID)
         }
 
@@ -194,7 +186,12 @@ final class ActionExecutor: @unchecked Sendable {
     private static let maximumCreationAttempts = 100
 
     private func createUniqueFile(for template: FileTemplate, in directory: URL) throws -> URL {
-        guard template.isBuiltIn || template.sourceURL != nil else {
+        let customSourceURL: URL?
+        if template.isBuiltIn {
+            customSourceURL = nil
+        } else if let sourceURL = template.sourceURL {
+            customSourceURL = sourceURL
+        } else {
             throw ActionExecutorError.creationFailed(directory.path)
         }
 
@@ -208,16 +205,12 @@ final class ActionExecutor: @unchecked Sendable {
             )
             lastCandidate = candidate
             do {
-                if template.isBuiltIn {
-                    try Data().write(to: candidate, options: .withoutOverwriting)
-                } else if let sourceURL = template.sourceURL {
-                    try fileManager.copyItem(at: sourceURL, to: candidate)
+                if let customSourceURL {
+                    try fileManager.copyItem(at: customSourceURL, to: candidate)
                 } else {
-                    throw ActionExecutorError.creationFailed(candidate.path)
+                    try Data().write(to: candidate, options: .withoutOverwriting)
                 }
                 return candidate
-            } catch let error as ActionExecutorError {
-                throw error
             } catch {
                 guard Self.isFileExistsError(error) else {
                     throw ActionExecutorError.creationFailed(candidate.path)
@@ -240,26 +233,15 @@ final class ActionExecutor: @unchecked Sendable {
         return false
     }
 
-    func copyPath(targets: [URL]) throws {
-        guard !targets.isEmpty else {
-            throw ActionExecutorError.noTargets
-        }
-        let text = SelectionResolver.formatPathsForClipboard(targets)
-        guard pasteboard.writeString(text) else {
-            throw ActionExecutorError.pasteboardWriteFailed
-        }
-    }
-
-    /// Runs a command that was decoded from an authenticated `kontext://` URL.
-    /// Failures are intentionally silent: the extension does not wait for a reply.
     func execute(_ command: KontextCommand) async {
         switch command.action {
         case .copyPath:
-            try? copyPath(targets: command.targets)
+            // Copy Path executes directly inside the Finder extension on explicit user action.
+            return
         case .openInVSCode:
             try? await openInVSCode(targets: command.targets)
         case .createFile:
-            guard let destination = command.targets.first else {
+            guard command.targets.count == 1, let destination = command.targets.first else {
                 return
             }
             let templateID = command.templateID

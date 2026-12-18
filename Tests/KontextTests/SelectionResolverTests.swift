@@ -3,9 +3,9 @@ import XCTest
 @testable import KontextCore
 
 final class SelectionResolverTests: XCTestCase {
-    private let parentURL = URL(fileURLWithPath: "/Users/xonika/Documents/projects", isDirectory: true)
-    private let folderURL = URL(fileURLWithPath: "/Users/xonika/Documents/projects/agent-skills", isDirectory: true)
-    private let fileURL = URL(fileURLWithPath: "/Users/xonika/Documents/projects/agent-skills/README.md", isDirectory: false)
+    private let parentURL = URL(fileURLWithPath: "/Users/example/Documents/projects", isDirectory: true)
+    private let folderURL = URL(fileURLWithPath: "/Users/example/Documents/projects/agent-skills", isDirectory: true)
+    private let fileURL = URL(fileURLWithPath: "/Users/example/Documents/projects/agent-skills/README.md", isDirectory: false)
 
     func testAEFolderRightClickReturnsClickedFolderNotParent() {
         let targets = SelectionResolver.resolveTargets(
@@ -17,7 +17,7 @@ final class SelectionResolverTests: XCTestCase {
         XCTAssertEqual(targets, [folderURL])
         XCTAssertEqual(
             SelectionResolver.formatPathsForClipboard(targets),
-            "/Users/xonika/Documents/projects/agent-skills"
+            "/Users/example/Documents/projects/agent-skills"
         )
     }
 
@@ -31,7 +31,7 @@ final class SelectionResolverTests: XCTestCase {
         XCTAssertEqual(targets, [fileURL])
         XCTAssertEqual(
             SelectionResolver.formatPathsForClipboard(targets),
-            "/Users/xonika/Documents/projects/agent-skills/README.md"
+            "/Users/example/Documents/projects/agent-skills/README.md"
         )
     }
 
@@ -45,7 +45,7 @@ final class SelectionResolverTests: XCTestCase {
         XCTAssertEqual(targets, [folderURL])
         XCTAssertEqual(
             SelectionResolver.formatPathsForClipboard(targets),
-            "/Users/xonika/Documents/projects/agent-skills"
+            "/Users/example/Documents/projects/agent-skills"
         )
     }
 
@@ -59,7 +59,7 @@ final class SelectionResolverTests: XCTestCase {
         XCTAssertEqual(targets, [fileURL, folderURL])
         XCTAssertEqual(
             SelectionResolver.formatPathsForClipboard(targets),
-            "/Users/xonika/Documents/projects/agent-skills/README.md\n/Users/xonika/Documents/projects/agent-skills"
+            "/Users/example/Documents/projects/agent-skills/README.md\n/Users/example/Documents/projects/agent-skills"
         )
     }
 

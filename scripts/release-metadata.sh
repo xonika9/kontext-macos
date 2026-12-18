@@ -1,8 +1,5 @@
 #!/bin/zsh
 
-# Shared release facts. Sourced by the other release scripts so the canonical
-# version, the update channel and the tool paths are defined in one place.
-
 set -euo pipefail
 
 release_repo_root=${0:A:h:h}
@@ -10,9 +7,12 @@ plist_buddy=/usr/libexec/PlistBuddy
 info_plist_path="$release_repo_root/Sources/Kontext/Resources/Kontext-Info.plist"
 extension_info_plist_path="$release_repo_root/Sources/KontextFinderSync/Resources/KontextFinderSync-Info.plist"
 
-# Version the owner sees. Equal to the canonical version.
+fail() {
+  print -u2 "$1"
+  exit 1
+}
+
 display_version=$("$plist_buddy" -c "Print :CFBundleShortVersionString" "$info_plist_path")
-# Calendar version YY.M.D.N the update channel compares, for example 26.12.17.1.
 canonical_version=$("$plist_buddy" -c "Print :CFBundleVersion" "$info_plist_path")
 extension_display_version=$("$plist_buddy" -c "Print :CFBundleShortVersionString" "$extension_info_plist_path")
 extension_canonical_version=$("$plist_buddy" -c "Print :CFBundleVersion" "$extension_info_plist_path")
@@ -56,8 +56,6 @@ require_calendar_version() {
   }
 }
 
-# The host application and the Finder extension ship in one release and must
-# present the same version to LaunchServices, PlugInKit and Sparkle.
 require_matching_extension_version() {
   [[ "$display_version" == "$canonical_version" ]] || {
     print -u2 "CFBundleShortVersionString $display_version and CFBundleVersion $canonical_version disagree in Kontext-Info.plist"
@@ -73,10 +71,8 @@ require_matching_extension_version() {
   }
 }
 
-# Prints the release notes for the current calendar version. The heading is
-# matched literally as a whole line, must appear exactly once and must carry
-# the date encoded in the version. The section ends at the next level-2 heading.
 extract_release_notes() {
+  [[ -n "${release_date:-}" ]] || require_calendar_version
   local changelog_path="$release_repo_root/CHANGELOG.md"
   [[ -f "$changelog_path" ]] || {
     print -u2 "CHANGELOG.md is missing"

@@ -15,7 +15,7 @@ extension VSCodeLocating {
 
 struct VSCodeLocator: VSCodeLocating, @unchecked Sendable {
     static let fallbackApplicationURL = URL(
-        fileURLWithPath: "/Applications/Visual Studio Code.app",
+        fileURLWithPath: KontextConstants.vsCodeFallbackApplicationPath,
         isDirectory: true
     )
 

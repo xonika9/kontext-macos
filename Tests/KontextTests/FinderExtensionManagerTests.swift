@@ -4,7 +4,7 @@ import XCTest
 @testable import KontextCore
 
 final class FinderExtensionManagerTests: XCTestCase {
-    private let extensionIdentifier = "dev.gotacat.Kontext.FinderSync"
+    private let extensionIdentifier = KontextConstants.extensionBundleIdentifier
     private var suiteName: String!
     private var defaults: UserDefaults!
 
@@ -151,8 +151,7 @@ final class FinderExtensionManagerTests: XCTestCase {
 
         let registered = try manager.ensureRegisteredIfNeeded(
             currentVersion: "26.12.17.1",
-            appBundleURL: appBundleURL,
-            environment: [:]
+            appBundleURL: appBundleURL
         )
 
         XCTAssertTrue(registered)
@@ -175,8 +174,7 @@ final class FinderExtensionManagerTests: XCTestCase {
 
         let registered = try manager.ensureRegisteredIfNeeded(
             currentVersion: "26.12.17.1",
-            appBundleURL: appBundleURL,
-            environment: [:]
+            appBundleURL: appBundleURL
         )
 
         XCTAssertFalse(registered)
@@ -195,8 +193,7 @@ final class FinderExtensionManagerTests: XCTestCase {
 
         let registered = try manager.ensureRegisteredIfNeeded(
             currentVersion: "26.12.17.1",
-            appBundleURL: appBundleURL,
-            environment: [:]
+            appBundleURL: appBundleURL
         )
 
         XCTAssertTrue(registered)
@@ -215,8 +212,7 @@ final class FinderExtensionManagerTests: XCTestCase {
 
         XCTAssertTrue(try manager.ensureRegisteredIfNeeded(
             currentVersion: "26.12.17.1",
-            appBundleURL: installedURL,
-            environment: [:]
+            appBundleURL: installedURL
         ))
         XCTAssertEqual(runner.invocations.count, 3)
         XCTAssertEqual(
@@ -226,8 +222,7 @@ final class FinderExtensionManagerTests: XCTestCase {
 
         XCTAssertTrue(try manager.ensureRegisteredIfNeeded(
             currentVersion: "26.12.17.1",
-            appBundleURL: movedURL,
-            environment: [:]
+            appBundleURL: movedURL
         ))
         XCTAssertEqual(runner.invocations.count, 6)
         XCTAssertEqual(
@@ -244,8 +239,7 @@ final class FinderExtensionManagerTests: XCTestCase {
 
         XCTAssertFalse(try manager.ensureRegisteredIfNeeded(
             currentVersion: "26.12.17.1",
-            appBundleURL: movedURL,
-            environment: [:]
+            appBundleURL: movedURL
         ))
         XCTAssertEqual(runner.invocations.count, 6)
     }
@@ -264,8 +258,7 @@ final class FinderExtensionManagerTests: XCTestCase {
             XCTAssertTrue(
                 try manager.ensureRegisteredIfNeeded(
                     currentVersion: "26.12.17.1",
-                    appBundleURL: appBundleURL,
-                    environment: [:]
+                    appBundleURL: appBundleURL
                 ),
                 "Registration still runs for \(path)"
             )
@@ -278,8 +271,7 @@ final class FinderExtensionManagerTests: XCTestCase {
             XCTAssertTrue(
                 try manager.ensureRegisteredIfNeeded(
                     currentVersion: "26.12.17.1",
-                    appBundleURL: appBundleURL,
-                    environment: [:]
+                    appBundleURL: appBundleURL
                 ),
                 "Unpersisted marker makes the next launch register again for \(path)"
             )
@@ -288,29 +280,48 @@ final class FinderExtensionManagerTests: XCTestCase {
         }
     }
 
-    func testAutoRegistrationSkipsCompletelyWhenSmokeSkipEnvironmentIsSet() throws {
+    func testTemporaryVolumeCopyInvalidatesInstalledMarkerSoInstalledCopyReRegisters() throws {
         let runner = ProcessRunnerSpy()
         let manager = makeManager(runner: runner)
-        let appBundleURL = URL(fileURLWithPath: "/Applications/Kontext.app", isDirectory: true)
+        let installedURL = URL(fileURLWithPath: "/Applications/Kontext.app", isDirectory: true)
+        let dmgURL = URL(fileURLWithPath: "/Volumes/Kontext/Kontext.app", isDirectory: true)
 
-        let registered = try manager.ensureRegisteredIfNeeded(
+        XCTAssertTrue(try manager.ensureRegisteredIfNeeded(
             currentVersion: "26.12.17.1",
-            appBundleURL: appBundleURL,
-            environment: ["KONTEXT_SMOKE_SKIP_REGISTRATION": "1"]
+            appBundleURL: installedURL
+        ))
+        XCTAssertEqual(runner.invocations.count, 3)
+        XCTAssertEqual(
+            defaults.string(forKey: FinderExtensionManager.lastRegisteredVersionKey),
+            "26.12.17.1|/Applications/Kontext.app"
         )
 
-        XCTAssertFalse(registered)
-        XCTAssertTrue(runner.invocations.isEmpty)
-        XCTAssertNil(defaults.string(forKey: FinderExtensionManager.lastRegisteredVersionKey))
+        XCTAssertTrue(try manager.ensureRegisteredIfNeeded(
+            currentVersion: "26.12.17.1",
+            appBundleURL: dmgURL
+        ))
+        XCTAssertEqual(runner.invocations.count, 6)
+        XCTAssertNil(
+            defaults.string(forKey: FinderExtensionManager.lastRegisteredVersionKey),
+            "Registering a DMG copy must clear the previous installed marker"
+        )
+
+        XCTAssertTrue(try manager.ensureRegisteredIfNeeded(
+            currentVersion: "26.12.17.1",
+            appBundleURL: installedURL
+        ))
+        XCTAssertEqual(runner.invocations.count, 9)
+        XCTAssertEqual(
+            defaults.string(forKey: FinderExtensionManager.lastRegisteredVersionKey),
+            "26.12.17.1|/Applications/Kontext.app"
+        )
     }
 
-    func testAutoRegistrationUsesInjectedEnvironmentWhenEnvironmentArgumentIsOmitted() throws {
+    func testAutoRegistrationSkipsCompletelyWhenSmokeSkipEnvironmentIsSet() throws {
         let runner = ProcessRunnerSpy()
-        let manager = FinderExtensionManager(
+        let manager = makeManager(
             runner: runner,
-            userDefaults: defaults,
-            environment: ["KONTEXT_SMOKE_SKIP_REGISTRATION": "1"],
-            extensionBundleIdentifier: extensionIdentifier
+            environment: ["KONTEXT_SMOKE_SKIP_REGISTRATION": "1"]
         )
         let appBundleURL = URL(fileURLWithPath: "/Applications/Kontext.app", isDirectory: true)
 
@@ -321,6 +332,7 @@ final class FinderExtensionManagerTests: XCTestCase {
 
         XCTAssertFalse(registered)
         XCTAssertTrue(runner.invocations.isEmpty)
+        XCTAssertNil(defaults.string(forKey: FinderExtensionManager.lastRegisteredVersionKey))
     }
 
     func testAutoRegistrationDoesNotStoreVersionWhenRegistrationFails() {
@@ -331,8 +343,7 @@ final class FinderExtensionManagerTests: XCTestCase {
 
         XCTAssertThrowsError(try manager.ensureRegisteredIfNeeded(
             currentVersion: "26.12.17.1",
-            appBundleURL: appBundleURL,
-            environment: [:]
+            appBundleURL: appBundleURL
         ))
         XCTAssertNil(defaults.string(forKey: FinderExtensionManager.lastRegisteredVersionKey))
     }
@@ -346,11 +357,14 @@ final class FinderExtensionManagerTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func makeManager(runner: ProcessRunnerSpy) -> FinderExtensionManager {
+    private func makeManager(
+        runner: ProcessRunnerSpy,
+        environment: [String: String] = [:]
+    ) -> FinderExtensionManager {
         FinderExtensionManager(
             runner: runner,
             userDefaults: defaults,
-            environment: [:],
+            environment: environment,
             extensionBundleIdentifier: extensionIdentifier
         )
     }

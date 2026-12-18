@@ -3,24 +3,21 @@
 set -euo pipefail
 zmodload zsh/system
 
-repo_root=${0:A:h:h}
-# Sourced before the argument is read: the shared facts also define app_path,
-# and here the path under test comes first.
 source "${0:A:h}/release-metadata.sh"
-app_path=${1:-"$repo_root/dist/Kontext.app"}
-app_path=${app_path:A}
-info_plist="$app_path/Contents/Info.plist"
-executable="$app_path/Contents/MacOS/Kontext"
-resources_dir="$app_path/Contents/Resources"
+target_app_path=${1:-"$app_path"}
+target_app_path=${target_app_path:A}
+info_plist="$target_app_path/Contents/Info.plist"
+executable="$target_app_path/Contents/MacOS/Kontext"
+resources_dir="$target_app_path/Contents/Resources"
 icon="$resources_dir/Kontext.icns"
-appex_path="$app_path/Contents/PlugIns/KontextFinderSync.appex"
+appex_path="$target_app_path/Contents/PlugIns/KontextFinderSync.appex"
 appex_info_plist="$appex_path/Contents/Info.plist"
 appex_executable="$appex_path/Contents/MacOS/KontextFinderSync"
 appex_resources_dir="$appex_path/Contents/Resources"
-plist_buddy=/usr/libexec/PlistBuddy
 smoke_pids=()
 typeset -A smoke_start_tokens
 entitlements_file=
+macho_candidates_file=
 smoke_temp_root=
 registered_app=
 registered_appex=
@@ -28,11 +25,6 @@ lsregister_tool=$(command -v lsregister 2>/dev/null || true)
 if [[ -z "$lsregister_tool" ]]; then
   lsregister_tool="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 fi
-
-fail() {
-  print -u2 "$1"
-  exit 1
-}
 
 read_plist_value() {
   plutil -extract "$2" raw -expect "$3" -o - "$1"
@@ -46,22 +38,21 @@ require_plist_string() {
 
 # Ownership comes from the launch itself: the pid is this shell's child and the
 # kernel start time protects against a recycled pid during cleanup.
+process_field() {
+  local pid=$1 column=$2 value
+  value=$(ps -p "$pid" -o "$column=" 2>/dev/null) || return 1
+  value=${value#"${value%%[![:space:]]*}"}
+  value=${value%"${value##*[![:space:]]}"}
+  [[ -n "$value" ]] || return 1
+  print -r -- "$value"
+}
+
 process_start_token() {
-  local pid=$1 token
-  token=$(ps -p "$pid" -o lstart= 2>/dev/null) || return 1
-  token=${token#"${token%%[![:space:]]*}"}
-  token=${token%"${token##*[![:space:]]}"}
-  [[ -n "$token" ]] || return 1
-  print -r -- "$token"
+  process_field "$1" lstart
 }
 
 process_state() {
-  local pid=$1 state
-  state=$(ps -p "$pid" -o stat= 2>/dev/null) || return 1
-  state=${state#"${state%%[![:space:]]*}"}
-  state=${state%"${state##*[![:space:]]}"}
-  [[ -n "$state" ]] || return 1
-  print -r -- "$state"
+  process_field "$1" stat
 }
 
 process_is_present() {
@@ -70,7 +61,6 @@ process_is_present() {
   kill -0 "$pid" 2>/dev/null
 }
 
-# Prints owned, gone or unclear. Only an owned process may receive a signal.
 process_classification() {
   local pid=$1 expected=${smoke_start_tokens[$1]:-} state current
   [[ "$pid" == <-> ]] || {
@@ -122,10 +112,7 @@ launch_instance() {
   local pid token
   env KONTEXT_SMOKE_SKIP_REGISTRATION=1 "$executable" >/dev/null 2>&1 &
   pid=$!
-  [[ "$pid" == <-> && "$pid" != 0 ]] || {
-    print -u2 "Could not start application: $app_path"
-    exit 1
-  }
+  [[ "$pid" == <-> && "$pid" != 0 ]] || fail "Could not start application: $target_app_path"
   smoke_pids+=("$pid")
   if token=$(process_start_token "$pid"); then
     smoke_start_tokens[$pid]="$token"
@@ -187,7 +174,7 @@ cleanup_smoke_processes() {
 cleanup() {
   cleanup_smoke_processes || true
   if [[ -n "$registered_app" ]]; then
-    "$lsregister_tool" -u "$app_path" >/dev/null 2>&1 || true
+    "$lsregister_tool" -u "$target_app_path" >/dev/null 2>&1 || true
   fi
   if [[ -n "$registered_appex" ]]; then
     pluginkit -r "$appex_path" >/dev/null 2>&1 || true
@@ -197,6 +184,9 @@ cleanup() {
   fi
   if [[ -n "$entitlements_file" ]]; then
     rm -f "$entitlements_file"
+  fi
+  if [[ -n "$macho_candidates_file" ]]; then
+    rm -f "$macho_candidates_file"
   fi
 }
 
@@ -243,14 +233,8 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-[[ -d "$app_path" ]] || {
-  print -u2 "Application bundle is missing: $app_path"
-  exit 1
-}
-[[ -x "$executable" ]] || {
-  print -u2 "Application executable is not executable: $executable"
-  exit 1
-}
+[[ -d "$target_app_path" ]] || fail "Application bundle is missing: $target_app_path"
+[[ -x "$executable" ]] || fail "Application executable is not executable: $executable"
 [[ -f "$appex_info_plist" ]] || fail "FinderSync Info.plist is missing: $appex_info_plist"
 [[ -x "$appex_executable" ]] || fail "FinderSync executable is not executable: $appex_executable"
 
@@ -337,12 +321,10 @@ packaged_check_interval=$(read_plist_value "$info_plist" SUScheduledCheckInterva
 [[ "$packaged_check_interval" == "$source_check_interval" ]] \
   || fail "SUScheduledCheckInterval does not match Kontext-Info.plist: $packaged_check_interval"
 
-host_short_version=$("$plist_buddy" -c "Print :CFBundleShortVersionString" "$info_plist")
-host_build_version=$("$plist_buddy" -c "Print :CFBundleVersion" "$info_plist")
-[[ "$host_short_version" == "$display_version" ]] \
-  || fail "Host CFBundleShortVersionString does not match Kontext-Info.plist: $host_short_version"
-[[ "$host_build_version" == "$canonical_version" ]] \
-  || fail "Host CFBundleVersion does not match Kontext-Info.plist: $host_build_version"
+require_plist_string "$info_plist" "CFBundleShortVersionString" "$display_version" \
+  "Host CFBundleShortVersionString does not match Kontext-Info.plist"
+require_plist_string "$info_plist" "CFBundleVersion" "$canonical_version" \
+  "Host CFBundleVersion does not match Kontext-Info.plist"
 
 appex_bundle_identifier=$("$plist_buddy" -c "Print :CFBundleIdentifier" "$appex_info_plist")
 [[ "$appex_bundle_identifier" == "dev.gotacat.Kontext.FinderSync" ]] \
@@ -356,12 +338,10 @@ require_plist_string "$appex_info_plist" "NSExtension:NSExtensionPrincipalClass"
 require_plist_string "$appex_info_plist" "LSMinimumSystemVersion" "26.0" \
   "FinderSync Info.plist LSMinimumSystemVersion must be 26.0"
 
-appex_short_version=$("$plist_buddy" -c "Print :CFBundleShortVersionString" "$appex_info_plist")
-appex_build_version=$("$plist_buddy" -c "Print :CFBundleVersion" "$appex_info_plist")
-[[ "$appex_short_version" == "$host_short_version" ]] \
-  || fail "FinderSync CFBundleShortVersionString $appex_short_version does not match host $host_short_version"
-[[ "$appex_build_version" == "$host_build_version" ]] \
-  || fail "FinderSync CFBundleVersion $appex_build_version does not match host $host_build_version"
+require_plist_string "$appex_info_plist" "CFBundleShortVersionString" "$display_version" \
+  "FinderSync CFBundleShortVersionString does not match host"
+require_plist_string "$appex_info_plist" "CFBundleVersion" "$canonical_version" \
+  "FinderSync CFBundleVersion does not match host"
 
 compare_resources "$resources_dir" "Host" Kontext.icns ru.lproj en.lproj
 compare_resources "$appex_resources_dir" "FinderSync" ru.lproj en.lproj
@@ -373,51 +353,10 @@ for language in ru en; do
 done
 [[ -s "$icon" ]] || fail "Application icon is missing or empty: $icon"
 
-sparkle_framework="$app_path/Contents/Frameworks/Sparkle.framework"
+sparkle_framework="$target_app_path/Contents/Frameworks/Sparkle.framework"
 [[ -d "$sparkle_framework" ]] \
   || fail "Sparkle.framework is missing from the bundle: $sparkle_framework"
 
-# The shipped bundle must not contain private maintainer tooling, develop-time
-# Sparkle headers or SwiftPM resource bundles.
-while IFS= read -r -d '' entry; do
-  [[ "$entry" == "$app_path" ]] && continue
-  relative=${entry#"$app_path"/}
-  for component in "${(s:/:)relative}"; do
-    case "$component" in
-      .claude|.agents|.git|SKILL.md|AGENTS.md|CLAUDE.md)
-        fail "Bundle contains private file: $relative" ;;
-    esac
-  done
-  case "/$relative/" in
-    */Headers/*|*/PrivateHeaders/*|*/Modules/*)
-      fail "Bundle contains Sparkle header material: $relative" ;;
-  esac
-  case "$relative" in
-    *.h|*.modulemap|*.swiftmodule|*.swiftinterface)
-      fail "Bundle contains Sparkle header material: $relative" ;;
-  esac
-done < <(find "$app_path" -print0)
-
-while IFS= read -r -d '' bundle_entry; do
-  fail "Bundle contains SwiftPM resource bundle: ${bundle_entry#"$app_path"/}"
-done < <(find "$app_path" -type d -name '*.bundle' -print0)
-
-# Framework symlinks must remain relative links to entries inside the bundle.
-canonical_app_path=$(cd -P "$app_path" && pwd -P)
-while IFS= read -r -d '' link; do
-  relative=${link#"$app_path"/}
-  target=$(readlink "$link")
-  [[ "$target" != /* ]] \
-    || fail "Bundle symlink must be relative: $relative -> $target"
-  [[ -e "$link" ]] \
-    || fail "Bundle symlink is broken: $relative -> $target"
-  resolved=${link:A}
-  [[ "$resolved" == "${canonical_app_path%/}"/* ]] \
-    || fail "Bundle symlink escapes the bundle: $relative -> $target"
-done < <(find "$app_path" -type l -print0)
-
-# The application is Apple Silicon only; every Mach-O binary in the bundle,
-# including nested helpers and the Finder extension, must carry only arm64.
 executable_architectures=$(lipo -archs "$executable" 2>/dev/null) \
   || fail "Application executable is not a Mach-O binary: $executable"
 [[ "$executable_architectures" == "arm64" ]] \
@@ -426,18 +365,97 @@ appex_architectures=$(lipo -archs "$appex_executable" 2>/dev/null) \
   || fail "FinderSync executable is not a Mach-O binary: $appex_executable"
 [[ "$appex_architectures" == "arm64" ]] \
   || fail "FinderSync executable must be arm64 only, got: $appex_architectures"
+
+macho_candidates_file=$(mktemp "${TMPDIR:-/tmp}/kontext-macho.XXXXXX")
+python3 - "$target_app_path" "$executable" "$appex_executable" "$macho_candidates_file" <<'PY' || exit 1
+import os
+import sys
+
+app_path, host_exec, appex_exec, output_path = sys.argv[1:5]
+canonical_app = os.path.realpath(app_path)
+canonical_prefix = canonical_app.rstrip("/") + "/"
+skip_execs = {os.path.realpath(host_exec), os.path.realpath(appex_exec)}
+
+PRIVATE_NAMES = {".claude", ".agents", ".git", "SKILL.md", "AGENTS.md", "CLAUDE.md"}
+HEADER_DIRS = {"Headers", "PrivateHeaders", "Modules"}
+HEADER_SUFFIXES = (".h", ".modulemap", ".swiftmodule", ".swiftinterface")
+MACHO_MAGICS = {
+    b"\xfe\xed\xfa\xce",
+    b"\xfe\xed\xfa\xcf",
+    b"\xce\xfa\xed\xfe",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+    b"\xca\xfe\xba\xbf",
+    b"\xbf\xba\xfe\xca",
+}
+
+
+def reject(message):
+    print(message, file=sys.stderr)
+    sys.exit(1)
+
+
+def check_entry(path, relative, is_dir, is_link):
+    parts = relative.split("/")
+    for component in parts:
+        if component in PRIVATE_NAMES:
+            reject(f"Bundle contains private file: {relative}")
+    if any(component in HEADER_DIRS for component in parts):
+        reject(f"Bundle contains Sparkle header material: {relative}")
+    if relative.endswith(HEADER_SUFFIXES):
+        reject(f"Bundle contains Sparkle header material: {relative}")
+    if is_dir and not is_link and relative.endswith(".bundle"):
+        reject(f"Bundle contains SwiftPM resource bundle: {relative}")
+    if is_link:
+        target = os.readlink(path)
+        if os.path.isabs(target):
+            reject(f"Bundle symlink must be relative: {relative} -> {target}")
+        if not os.path.exists(path):
+            reject(f"Bundle symlink is broken: {relative} -> {target}")
+        resolved = os.path.realpath(path)
+        if not (resolved == canonical_app or resolved.startswith(canonical_prefix)):
+            reject(f"Bundle symlink escapes the bundle: {relative} -> {target}")
+
+
+macho_paths = []
+for root, dirs, files in os.walk(app_path, followlinks=False):
+    for name in sorted(dirs):
+        full = os.path.join(root, name)
+        rel = os.path.relpath(full, app_path)
+        check_entry(full, rel, is_dir=True, is_link=os.path.islink(full))
+    for name in sorted(files):
+        full = os.path.join(root, name)
+        rel = os.path.relpath(full, app_path)
+        is_link = os.path.islink(full)
+        check_entry(full, rel, is_dir=False, is_link=is_link)
+        if is_link or os.path.realpath(full) in skip_execs:
+            continue
+        try:
+            with open(full, "rb") as handle:
+                magic = handle.read(4)
+        except OSError:
+            continue
+        if magic in MACHO_MAGICS:
+            macho_paths.append(full)
+
+with open(output_path, "wb") as handle:
+    for path in macho_paths:
+        handle.write(path.encode("utf-8") + b"\0")
+PY
+
 while IFS= read -r -d '' binary; do
   architectures=$(lipo -archs "$binary" 2>/dev/null) || continue
   [[ -n "$architectures" ]] || continue
   [[ "$architectures" == "arm64" ]] \
-    || fail "Bundle binary must be arm64 only: ${binary#"$app_path"/} ($architectures)"
-done < <(find "$app_path" -type f -print0)
+    || fail "Bundle binary must be arm64 only: ${binary#"$target_app_path"/} ($architectures)"
+done < "$macho_candidates_file"
+rm -f "$macho_candidates_file"
+macho_candidates_file=
 
 nm -u "$appex_executable" 2>/dev/null | grep -q '_NSExtensionMain' \
   || fail "FinderSync executable does not import _NSExtensionMain: $appex_executable"
 
-# The extension must keep its sandbox and the read-only exception for the
-# shared support directory after packaging and signing.
 entitlements_file=$(mktemp "${TMPDIR:-/tmp}/kontext-entitlements.XXXXXX")
 codesign -d --entitlements :- "$appex_path" > "$entitlements_file" 2>/dev/null \
   || fail "Could not read entitlements from FinderSync extension: $appex_path"
@@ -470,11 +488,11 @@ if not isinstance(allowed_paths, list) or required_path not in allowed_paths:
     sys.exit(1)
 PY
 
-codesign --verify --deep --strict --verbose=2 "$app_path" \
-  || fail "Code signature verification failed: $app_path"
+codesign --verify --deep --strict --verbose=2 "$target_app_path" \
+  || fail "Code signature verification failed: $target_app_path"
 
 if [[ "${KONTEXT_SMOKE_STATIC_ONLY:-0}" == "1" ]]; then
-  print "Static checks passed: $app_path"
+  print "Static checks passed: $target_app_path"
   exit 0
 fi
 
@@ -489,16 +507,13 @@ fi
 launch_instance
 primary_pid=$launched_pid
 sleep 1
-if ! require_owned_running "$primary_pid" "Application exited during smoke test: $app_path"; then
+if ! require_owned_running "$primary_pid" "Application exited during smoke test: $target_app_path"; then
   exit 1
 fi
 if ! session_is_busy; then
-  print -u2 "Application did not claim the user session lock: $instance_lock"
-  exit 1
+  fail "Application did not claim the user session lock: $instance_lock"
 fi
 
-# A second copy must hand the session back to the running one and exit before
-# it can add another menu bar icon.
 launch_instance
 second_pid=$launched_pid
 deadline=$((SECONDS + 5))
@@ -506,8 +521,7 @@ while true; do
   case "$(process_classification "$second_pid")" in
     owned)
       if (( SECONDS >= deadline )); then
-        print -u2 "Second instance did not exit within 5 seconds: $second_pid"
-        exit 1
+        fail "Second instance did not exit within 5 seconds: $second_pid"
       fi
       sleep 0.1
       ;;
@@ -515,8 +529,7 @@ while true; do
       break
       ;;
     *)
-      print -u2 "Cannot verify ownership of launched process $second_pid; refusing to signal or continue"
-      exit 1
+      fail "Cannot verify ownership of launched process $second_pid; refusing to signal or continue"
       ;;
   esac
 done
@@ -527,10 +540,9 @@ else
   second_status=$?
 fi
 if (( second_status != 0 )); then
-  print -u2 "Second instance exited with status $second_status: $app_path"
-  exit 1
+  fail "Second instance exited with status $second_status: $target_app_path"
 fi
-if ! require_owned_running "$primary_pid" "The original instance exited during smoke test: $app_path"; then
+if ! require_owned_running "$primary_pid" "The original instance exited during smoke test: $target_app_path"; then
   exit 1
 fi
 
@@ -548,10 +560,7 @@ while (( SECONDS < deadline )); do
   fi
   sleep 0.1
 done
-[[ -n "$token" ]] || {
-  print -u2 "Application did not create a valid IPC token: $token_file"
-  exit 1
-}
+[[ -n "$token" ]] || fail "Application did not create a valid IPC token: $token_file"
 
 smoke_temp_root=$(mktemp -d "${TMPDIR:-/tmp}/kontext-smoke.XXXXXX")
 create_dir="$smoke_temp_root/create"
@@ -559,8 +568,8 @@ reject_dir="$smoke_temp_root/reject"
 mkdir -p "$create_dir" "$reject_dir"
 
 registered_app=1
-"$lsregister_tool" -f "$app_path" >/dev/null 2>&1 \
-  || fail "Could not register application with LaunchServices: $app_path"
+"$lsregister_tool" -f "$target_app_path" >/dev/null 2>&1 \
+  || fail "Could not register application with LaunchServices: $target_app_path"
 
 create_url="kontext://run?action=createFile&target=$(encode_url_component "$create_dir")&template=md&token=$token"
 dispatch_kontext_url "$create_url" || exit 1
@@ -589,10 +598,8 @@ plugin_listing=$(pluginkit -m -v -D -i "$appex_bundle_identifier" 2>/dev/null) \
 print -r -- "$plugin_listing" | grep -F -- "$appex_path" >/dev/null \
   || fail "pluginkit does not list the staged Finder extension: $appex_path"
 
-# Explicitly remove the staged registrations and confirm PlugInKit no longer
-# lists this copy before declaring success, so a stale entry cannot survive.
 pluginkit -r "$appex_path" >/dev/null 2>&1 || true
-"$lsregister_tool" -u "$app_path" >/dev/null 2>&1 || true
+"$lsregister_tool" -u "$target_app_path" >/dev/null 2>&1 || true
 
 deadline=$((SECONDS + 5))
 while true; do
@@ -609,4 +616,4 @@ done
 registered_appex=
 registered_app=
 
-print "Smoke test passed: $app_path"
+print "Smoke test passed: $target_app_path"

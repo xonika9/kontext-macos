@@ -62,6 +62,7 @@ final class SettingsViewModel {
     @ObservationIgnored private let bundle: Bundle
     @ObservationIgnored private let fileManager: FileManager
     @ObservationIgnored private var extensionStatusRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var extensionReloadTask: Task<Void, Never>?
 
     init(
         configStore: KontextConfigStore = KontextConfigStore(),
@@ -74,7 +75,8 @@ final class SettingsViewModel {
         appBundleURL: URL = Bundle.main.bundleURL,
         templatesDirectoryURL: URL = KontextConstants.templatesDirectoryURL(),
         bundle: Bundle = .main,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        refreshExtensionOnInit: Bool = true
     ) {
         self.configStore = configStore
         self.vsCodeLocator = vsCodeLocator
@@ -92,7 +94,9 @@ final class SettingsViewModel {
         self.isVSCodeInstalled = vsCodeLocator.isInstalled
         self.extensionStatus = .unknown
         self.loginItemStatus = loginItem.status
-        refreshExtensionStatus()
+        if refreshExtensionOnInit {
+            refreshExtensionStatus()
+        }
     }
 
     // MARK: - Display state
@@ -223,11 +227,17 @@ final class SettingsViewModel {
     }
 
     func refreshVSCodeStatus() {
-        isVSCodeInstalled = vsCodeLocator.isInstalled
+        let installed = vsCodeLocator.isInstalled
+        if isVSCodeInstalled != installed {
+            isVSCodeInstalled = installed
+        }
     }
 
     @discardableResult
     func refreshExtensionStatus() -> Task<Void, Never> {
+        if let reloadTask = extensionReloadTask {
+            return reloadTask
+        }
         extensionStatusRefreshTask?.cancel()
         let manager = extensionManager
         let task = Task { [weak self] in
@@ -237,30 +247,58 @@ final class SettingsViewModel {
             guard !Task.isCancelled else {
                 return
             }
-            self?.extensionStatus = status
+            if let self, self.extensionStatus != status {
+                self.extensionStatus = status
+            }
         }
         extensionStatusRefreshTask = task
         return task
     }
 
     func waitForExtensionStatusRefresh() async {
+        await extensionReloadTask?.value
         await extensionStatusRefreshTask?.value
     }
 
     func refreshLoginItemStatus() {
-        loginItemStatus = loginItem.status
+        let status = loginItem.status
+        if loginItemStatus != status {
+            loginItemStatus = status
+        }
     }
 
     // MARK: - Finder extension
 
     func reloadExtension() {
-        extensionErrorMessage = nil
-        do {
-            try extensionManager.registerAndEnable(appBundleURL: appBundleURL)
-        } catch {
-            extensionErrorMessage = error.localizedDescription
+        if extensionReloadTask != nil {
+            return
         }
-        refreshExtensionStatus()
+        extensionErrorMessage = nil
+        extensionStatusRefreshTask?.cancel()
+        extensionStatusRefreshTask = nil
+        let manager = extensionManager
+        let bundleURL = appBundleURL
+        let task = Task { [weak self] in
+            let result = await Task.detached(priority: .utility) { () -> (String?, FinderExtensionManager.Status) in
+                let errorMessage: String?
+                do {
+                    try manager.registerAndEnable(appBundleURL: bundleURL)
+                    errorMessage = nil
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
+                return (errorMessage, manager.currentStatus())
+            }.value
+            guard let self else {
+                return
+            }
+            self.extensionReloadTask = nil
+            self.extensionErrorMessage = result.0
+            if self.extensionStatus != result.1 {
+                self.extensionStatus = result.1
+            }
+        }
+        extensionReloadTask = task
     }
 
     func openExtensionSettings() {
@@ -284,14 +322,10 @@ final class SettingsViewModel {
     }
 
     func openTemplatesFolder() {
-        do {
-            try fileManager.createDirectory(
-                at: templatesDirectoryURL,
-                withIntermediateDirectories: true
-            )
-        } catch {
-            // Opening the folder still lets the owner see what went wrong.
-        }
+        try? fileManager.createDirectory(
+            at: templatesDirectoryURL,
+            withIntermediateDirectories: true
+        )
         workspaceOpener.open(templatesDirectoryURL)
     }
 

@@ -104,7 +104,7 @@ final class SettingsViewModelTests: XCTestCase {
         let fixture = try makeFixture()
         let vscodeURL = URL(fileURLWithPath: "/Applications/Visual Studio Code.app")
 
-        let installed = fixture.makeModel(vsCodeLocator: VSCodeLocatorStub(url: vscodeURL))
+        let installed = fixture.makeModel(vsCodeLocator: FakeVSCodeLocator(url: vscodeURL))
         XCTAssertTrue(installed.isVSCodeInstalled)
 
         let locator = VSCodeLocatorSpy(url: nil)
@@ -163,11 +163,13 @@ final class SettingsViewModelTests: XCTestCase {
         fixture.extensionManager.registerError = StubError(message: "Registration failed")
         let model = fixture.makeModel()
         await model.waitForExtensionStatusRefresh()
+        XCTAssertEqual(model.extensionStatus, .notRegistered)
 
+        fixture.extensionManager.status = .disabled
         model.reloadExtension()
         await model.waitForExtensionStatusRefresh()
 
-        XCTAssertEqual(model.extensionStatus, .notRegistered)
+        XCTAssertEqual(model.extensionStatus, .disabled)
         XCTAssertEqual(model.extensionErrorMessage, "Registration failed")
 
         fixture.extensionManager.registerError = nil
@@ -177,6 +179,35 @@ final class SettingsViewModelTests: XCTestCase {
 
         XCTAssertEqual(model.extensionStatus, .enabled)
         XCTAssertNil(model.extensionErrorMessage)
+    }
+
+    func testRefreshExtensionStatusDuringReloadDoesNotLoseReloadErrorOrStatus() async throws {
+        let fixture = try makeFixture()
+        fixture.extensionManager.status = .notRegistered
+        let model = fixture.makeModel()
+        await model.waitForExtensionStatusRefresh()
+        XCTAssertEqual(model.extensionStatus, .notRegistered)
+
+        let started = expectation(description: "Reload task enters registerAndEnable")
+        let gate = DispatchSemaphore(value: 0)
+        fixture.extensionManager.onRegisterStart = {
+            started.fulfill()
+        }
+        fixture.extensionManager.registerGate = gate
+        fixture.extensionManager.registerError = StubError(message: "Reload failed")
+        fixture.extensionManager.status = .disabled
+
+        model.reloadExtension()
+        await fulfillment(of: [started], timeout: 2)
+
+        // Simulates reopening the Settings popover while reloadExtension() is in flight.
+        let coalescedTask = model.refreshExtensionStatus()
+        gate.signal()
+        await coalescedTask.value
+        await model.waitForExtensionStatusRefresh()
+
+        XCTAssertEqual(model.extensionErrorMessage, "Reload failed")
+        XCTAssertEqual(model.extensionStatus, .disabled)
     }
 
     func testExtensionStatusRefreshIsOffMainActorAndDoesNotBlock() async throws {
@@ -319,13 +350,7 @@ final class SettingsViewModelTests: XCTestCase {
     // MARK: - Helpers
 
     private func makeFixture() throws -> Fixture {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("kontext-settings-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        addTeardownBlock {
-            try? FileManager.default.removeItem(at: directory)
-        }
-        return Fixture(directory: directory)
+        Fixture(directory: try makeTempDirectory(prefix: "kontext-settings"))
     }
 }
 
@@ -348,7 +373,7 @@ private struct Fixture {
     }
 
     func makeModel(
-        vsCodeLocator: any VSCodeLocating = VSCodeLocatorStub(url: nil),
+        vsCodeLocator: any VSCodeLocating = FakeVSCodeLocator(url: nil),
         updates: UpdateViewModel = UpdateViewModel()
     ) -> SettingsViewModel {
         SettingsViewModel(
@@ -368,11 +393,6 @@ private struct Fixture {
 private struct StubError: LocalizedError {
     let message: String
     var errorDescription: String? { message }
-}
-
-private struct VSCodeLocatorStub: VSCodeLocating {
-    let url: URL?
-    func locateVSCode() -> URL? { url }
 }
 
 private final class VSCodeLocatorSpy: VSCodeLocating, @unchecked Sendable {
@@ -435,6 +455,8 @@ private final class FinderExtensionManagerSpy: FinderExtensionManaging, @uncheck
     private var storedLastAppBundleURL: URL?
     private var storedStatusRequestsAtRegister: FinderExtensionManager.Status?
     private var storedQueryGate: DispatchSemaphore?
+    private var storedOnRegisterStart: (@Sendable () -> Void)?
+    private var storedRegisterGate: DispatchSemaphore?
     private var storedLastQueryWasOnMainThread: Bool?
 
     var queryGate: DispatchSemaphore? {
@@ -446,6 +468,32 @@ private final class FinderExtensionManagerSpy: FinderExtensionManaging, @uncheck
         set {
             lock.lock()
             storedQueryGate = newValue
+            lock.unlock()
+        }
+    }
+
+    var onRegisterStart: (@Sendable () -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return storedOnRegisterStart
+        }
+        set {
+            lock.lock()
+            storedOnRegisterStart = newValue
+            lock.unlock()
+        }
+    }
+
+    var registerGate: DispatchSemaphore? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return storedRegisterGate
+        }
+        set {
+            lock.lock()
+            storedRegisterGate = newValue
             lock.unlock()
         }
     }
@@ -520,6 +568,14 @@ private final class FinderExtensionManagerSpy: FinderExtensionManaging, @uncheck
 
     func registerAndEnable(appBundleURL: URL) throws {
         lock.lock()
+        let onStart = storedOnRegisterStart
+        let gate = storedRegisterGate
+        lock.unlock()
+
+        onStart?()
+        gate?.wait()
+
+        lock.lock()
         let error = storedRegisterError
         storedRegisterCallCount += 1
         storedLastAppBundleURL = appBundleURL
@@ -568,15 +624,5 @@ private final class LoginItemServiceSpy: LoginItemServicing {
 
     func openSystemSettings() {
         openSettingsCallCount += 1
-    }
-}
-
-@MainActor
-private final class UpdateCheckerSpy: UpdateChecking {
-    var canCheckForUpdates = true
-    private(set) var checkCount = 0
-
-    func checkForUpdates() {
-        checkCount += 1
     }
 }

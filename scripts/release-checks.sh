@@ -1,8 +1,5 @@
 #!/bin/zsh
 
-# The complete set of checks a release must pass. Every step is required: a
-# failure here blocks preparation and publication.
-
 set -euo pipefail
 
 source "${0:A:h}/release-metadata.sh"
@@ -16,7 +13,6 @@ step "no secrets in the working tree"
 # rejected and a rejected pattern finds nothing, which reads exactly like a
 # clean tree. --untracked covers new non-ignored files before they are added.
 set +e
-# Only filenames may leave the scanner: matching lines can contain real keys.
 secret_hits=$(git -C "$release_repo_root" grep -lIE --untracked \
   -e '-----BEGIN [A-Z ]*PRIVATE KEY' \
   -e '(^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}' \

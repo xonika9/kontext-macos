@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import KontextCore
 import ServiceManagement
@@ -27,14 +28,6 @@ final class LoginItemController {
 
     var status: Status {
         service.status
-    }
-
-    var isEnabled: Bool {
-        status == .enabled
-    }
-
-    var requiresApproval: Bool {
-        status == .requiresApproval
     }
 
     func setEnabled(_ enabled: Bool) throws {
@@ -185,9 +178,8 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
         return .enabled
     }
 
-    private func ownedPlist() -> [String: Any]? {
-        guard let data = try? Data(contentsOf: plistURL),
-              let plist = try? PropertyListSerialization.propertyList(
+    private func parseOwnedPlist(from data: Data) -> [String: Any]? {
+        guard let plist = try? PropertyListSerialization.propertyList(
                   from: data,
                   format: nil
               ) as? [String: Any],
@@ -198,11 +190,25 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
         return plist
     }
 
+    private func ownedPlist() -> [String: Any]? {
+        guard let data = try? Data(contentsOf: plistURL) else {
+            return nil
+        }
+        return parseOwnedPlist(from: data)
+    }
+
     func register() throws {
-        if fileManager.fileExists(atPath: plistURL.path) {
-            guard ownedPlist() != nil else {
+        do {
+            let existingData = try Data(contentsOf: plistURL)
+            guard parseOwnedPlist(from: existingData) != nil else {
                 throw LoginItemError.foreignLaunchAgent
             }
+        } catch let error as LoginItemError {
+            throw error
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+        } catch {
+            throw LoginItemError.foreignLaunchAgent
         }
         let definition: [String: Any] = [
             "Label": bundleIdentifier,
@@ -250,16 +256,14 @@ private enum LoginItemError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .applicationMustBeInstalled:
-            KontextLocalization.localized(
+            appLocalized(
                 "loginItem.error.applicationMustBeInstalled",
-                bundle: .main,
-                value: "Move Kontext to the Applications folder and open it from there."
+                fallback: "Move Kontext to the Applications folder and open it from there."
             )
         case .foreignLaunchAgent:
-            KontextLocalization.localized(
+            appLocalized(
                 "loginItem.error.foreignLaunchAgent",
-                bundle: .main,
-                value: "The login item file is already owned by another application."
+                fallback: "The login item file is already owned by another application."
             )
         }
     }

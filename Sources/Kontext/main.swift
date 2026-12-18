@@ -1,7 +1,6 @@
 import AppKit
 import Darwin
 import Foundation
-import KontextCore
 
 // Register the URL handler before claiming the session so a cold-start URL is
 // never dropped while the application is still setting up.

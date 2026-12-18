@@ -1,5 +1,3 @@
-import Foundation
-
 public enum KontextAction {
     public static let defaultDescriptors: [ActionDescriptor] = [
         ActionDescriptor(

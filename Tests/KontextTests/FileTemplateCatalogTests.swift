@@ -121,7 +121,6 @@ final class FileTemplateCatalogTests: XCTestCase {
         XCTAssertEqual(customBeta.baseName, "Beta")
         XCTAssertEqual(customBeta.fileExtension, "md")
 
-        // Repeated loads stay deterministic.
         XCTAssertEqual(FileTemplateCatalog.loadTemplates(templatesDirectory: templatesDirectory), templates)
         XCTAssertEqual(FileTemplateCatalog.template(withID: "md", in: templates)?.fileName, "Untitled.md")
         XCTAssertEqual(
@@ -205,17 +204,5 @@ final class FileTemplateCatalogTests: XCTestCase {
 
         let templates = FileTemplateCatalog.loadTemplates(templatesDirectory: missing)
         XCTAssertEqual(templates, FileTemplateCatalog.builtInTemplates)
-    }
-
-    // MARK: - Helpers
-
-    private func makeTempDirectory() throws -> URL {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("KontextTemplateTests-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        addTeardownBlock {
-            try? FileManager.default.removeItem(at: directory)
-        }
-        return directory
     }
 }

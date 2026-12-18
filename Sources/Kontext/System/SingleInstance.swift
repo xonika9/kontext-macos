@@ -2,9 +2,6 @@ import Darwin
 import Foundation
 import KontextCore
 
-/// Whole-file advisory lock used to claim the right to be the running copy of
-/// the application. The kernel drops the lock when the owning process dies, so
-/// a crash never leaves a stale claim that has to be cleaned up by hand.
 final class InstanceLock {
     enum Failure: Error, Equatable {
         case unavailableLockFile
@@ -37,10 +34,6 @@ final class InstanceLock {
         descriptor >= 0
     }
 
-    /// Returns `true` when this lock now owns the file, `false` when another
-    /// live owner already holds it. The check and the claim happen in a single
-    /// kernel operation, so two copies starting at the same moment cannot both
-    /// succeed.
     func acquire() throws -> Bool {
         guard descriptor < 0 else {
             return true
@@ -92,11 +85,6 @@ final class InstanceLock {
     }
 }
 
-/// Identity of the application for single-instance purposes. It is derived from
-/// the bundle identifier rather than the process name or the path on disk, so
-/// two copies of the same application started from different folders still
-/// recognise each other, and an unrelated process that happens to share a name
-/// does not.
 enum InstanceIdentity {
     static let fallbackBundleIdentifier = KontextConstants.appBundleIdentifier
 
@@ -104,18 +92,9 @@ enum InstanceIdentity {
         Bundle.main.bundleIdentifier ?? fallbackBundleIdentifier
     }
 
-    static func lockURL(
-        bundleIdentifier: String,
-        fileManager: FileManager = .default
-    ) -> URL {
-        let applicationSupport = fileManager.urls(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask
-        ).first ?? fileManager.temporaryDirectory
-
-        return applicationSupport
-            .appendingPathComponent("Kontext", isDirectory: true)
-            .appendingPathComponent("\(bundleIdentifier).instance.lock")
+    static func lockURL(bundleIdentifier: String) -> URL {
+        KontextConstants.supportDirectoryURL()
+            .appendingPathComponent("\(bundleIdentifier).instance.lock", isDirectory: false)
     }
 
     static func activationNotificationName(
@@ -143,9 +122,6 @@ protocol InstanceNotificationCenter: AnyObject {
 
 extension DistributedNotificationCenter: InstanceNotificationCenter {}
 
-/// Private on-disk queue for `kontext://` URLs handed from a short-lived
-/// secondary instance to the session owner. Distributed notifications carry
-/// no payload, so the IPC token never crosses the notification bus.
 final class ForwardedURLQueue: @unchecked Sendable {
     enum QueueError: Error {
         case unavailableQueueDirectory
@@ -173,122 +149,203 @@ final class ForwardedURLQueue: @unchecked Sendable {
     }
 
     func enqueue(_ url: URL) throws {
-        lock.lock()
-        defer { lock.unlock() }
+        try lock.withLock {
+            try prepareDirectory()
+            let identifier = UUID().uuidString
+            let tempURL = directoryURL.appendingPathComponent(".\(identifier).tmp", isDirectory: false)
+            let finalURL = directoryURL.appendingPathComponent("\(identifier).url", isDirectory: false)
+            let data = Data(url.absoluteString.utf8)
 
-        try prepareDirectory()
-        let identifier = UUID().uuidString
-        let tempURL = directoryURL.appendingPathComponent(".\(identifier).tmp", isDirectory: false)
-        let finalURL = directoryURL.appendingPathComponent("\(identifier).url", isDirectory: false)
-        let data = Data(url.absoluteString.utf8)
-
-        let descriptor = open(
-            tempURL.path,
-            O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
-            0o600
-        )
-        guard descriptor >= 0 else {
-            throw QueueError.writeFailed
-        }
-        var shouldRemoveTemp = true
-        defer {
-            if shouldRemoveTemp {
-                unlink(tempURL.path)
+            let descriptor = open(
+                tempURL.path,
+                O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                0o600
+            )
+            guard descriptor >= 0 else {
+                throw QueueError.writeFailed
             }
-        }
+            var shouldRemoveTemp = true
+            defer {
+                if shouldRemoveTemp {
+                    unlink(tempURL.path)
+                }
+            }
 
-        guard fchmod(descriptor, 0o600) == 0, Self.writeAll(data, to: descriptor) else {
+            guard fchmod(descriptor, 0o600) == 0, Self.writeAll(data, to: descriptor) else {
+                close(descriptor)
+                throw QueueError.writeFailed
+            }
             close(descriptor)
-            throw QueueError.writeFailed
-        }
-        close(descriptor)
 
-        guard rename(tempURL.path, finalURL.path) == 0 else {
-            throw QueueError.writeFailed
+            guard rename(tempURL.path, finalURL.path) == 0 else {
+                throw QueueError.writeFailed
+            }
+            shouldRemoveTemp = false
         }
-        shouldRemoveTemp = false
     }
 
     func drain() -> [URL] {
-        lock.lock()
-        defer { lock.unlock() }
+        lock.withLock {
+            let dirDescriptor = open(
+                directoryURL.path,
+                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+            )
+            guard dirDescriptor >= 0 else {
+                return []
+            }
 
-        let resourceKeys: Set<URLResourceKey> = [
-            .isRegularFileKey,
-            .isSymbolicLinkKey,
-            .creationDateKey,
-            .contentModificationDateKey
-        ]
-        guard let entries = try? fileManager.contentsOfDirectory(
-            at: directoryURL,
-            includingPropertiesForKeys: Array(resourceKeys),
-            options: [.skipsHiddenFiles]
-        ) else {
-            return []
-        }
+            var dirStat = stat()
+            guard fstat(dirDescriptor, &dirStat) == 0,
+                  (dirStat.st_mode & S_IFMT) == S_IFDIR,
+                  dirStat.st_uid == getuid(),
+                  (dirStat.st_mode & 0o077) == 0 else {
+                close(dirDescriptor)
+                return []
+            }
 
-        let sortedEntries = entries
-            .filter { $0.pathExtension == "url" }
-            .sorted { lhs, rhs in
-                let lhsValues = try? lhs.resourceValues(forKeys: resourceKeys)
-                let rhsValues = try? rhs.resourceValues(forKeys: resourceKeys)
-                let lhsDate = lhsValues?.creationDate ?? .distantPast
-                let rhsDate = rhsValues?.creationDate ?? .distantPast
-                if lhsDate != rhsDate {
-                    return lhsDate < rhsDate
+            guard let dirStream = fdopendir(dirDescriptor) else {
+                close(dirDescriptor)
+                return []
+            }
+            defer {
+                closedir(dirStream)
+            }
+
+            let streamFD = dirfd(dirStream)
+            guard streamFD >= 0 else {
+                return []
+            }
+
+            var candidates: [(name: String, birthTimestamp: TimeInterval)] = []
+            while let entryPointer = readdir(dirStream) {
+                let name = withUnsafePointer(to: entryPointer.pointee.d_name) { namePointer in
+                    namePointer.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
+                        String(cString: $0)
+                    }
                 }
-                return lhs.lastPathComponent < rhs.lastPathComponent
+                guard Self.isQueueFilename(name) else {
+                    continue
+                }
+
+                var entryStat = stat()
+                guard fstatat(streamFD, name, &entryStat, AT_SYMLINK_NOFOLLOW) == 0,
+                      (entryStat.st_mode & S_IFMT) == S_IFREG,
+                      entryStat.st_uid == getuid() else {
+                    continue
+                }
+                candidates.append((name: name, birthTimestamp: Self.timestamp(entryStat.st_birthtimespec)))
             }
 
-        let currentDate = now()
-        var urls: [URL] = []
-        for entry in sortedEntries {
-            let values = try? entry.resourceValues(forKeys: resourceKeys)
-            let timestamp = values?.contentModificationDate ?? values?.creationDate
-            let isFresh = timestamp.map { abs(currentDate.timeIntervalSince($0)) <= maxAge } ?? false
-            if isFresh,
-               values?.isRegularFile == true, values?.isSymbolicLink != true,
-               let data = try? Data(contentsOf: entry),
-               let string = String(data: data, encoding: .utf8),
-               let url = URL(string: string),
-               url.scheme?.lowercased() == KontextConstants.urlScheme {
-                urls.append(url)
+            candidates.sort { lhs, rhs in
+                if lhs.birthTimestamp != rhs.birthTimestamp {
+                    return lhs.birthTimestamp < rhs.birthTimestamp
+                }
+                return lhs.name < rhs.name
             }
-            try? fileManager.removeItem(at: entry)
+
+            let currentDate = now()
+            var urls: [URL] = []
+            for candidate in candidates {
+                let fileDescriptor = openat(
+                    streamFD,
+                    candidate.name,
+                    O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+                )
+                guard fileDescriptor >= 0 else {
+                    continue
+                }
+
+                var fileStat = stat()
+                let isOwnedRegularFile = fstat(fileDescriptor, &fileStat) == 0
+                    && (fileStat.st_mode & S_IFMT) == S_IFREG
+                    && fileStat.st_uid == getuid()
+                guard isOwnedRegularFile else {
+                    close(fileDescriptor)
+                    continue
+                }
+
+                let modificationDate = Date(timeIntervalSince1970: Self.timestamp(fileStat.st_mtimespec))
+                let isFresh = abs(currentDate.timeIntervalSince(modificationDate)) <= maxAge
+                var decodedURL: URL?
+                if isFresh,
+                   fileStat.st_size > 0,
+                   fileStat.st_size <= ActionURLCodec.maxEncodedURLBytes,
+                   let data = Self.readAll(from: fileDescriptor, maxBytes: ActionURLCodec.maxEncodedURLBytes),
+                   let string = String(data: data, encoding: .utf8),
+                   let url = URL(string: string),
+                   url.scheme?.lowercased() == KontextConstants.urlScheme {
+                    decodedURL = url
+                }
+                close(fileDescriptor)
+
+                // Only regular files matched by UUID.url are unlinked, never directories.
+                if unlinkat(streamFD, candidate.name, 0) == 0, let decodedURL {
+                    urls.append(decodedURL)
+                }
+            }
+            return urls
         }
-        return urls
+    }
+
+    private static func isQueueFilename(_ name: String) -> Bool {
+        guard name.hasSuffix(".url"), !name.contains("/") else {
+            return false
+        }
+        let stem = String(name.dropLast(4))
+        return UUID(uuidString: stem) != nil
+    }
+
+    private static func timestamp(_ spec: timespec) -> TimeInterval {
+        TimeInterval(spec.tv_sec) + TimeInterval(spec.tv_nsec) / 1_000_000_000
+    }
+
+    private static func readAll(from descriptor: Int32, maxBytes: Int) -> Data? {
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let bytesRead = read(descriptor, &buffer, buffer.count)
+            if bytesRead > 0 {
+                if data.count + bytesRead > maxBytes {
+                    return nil
+                }
+                data.append(contentsOf: buffer[0..<bytesRead])
+            } else if bytesRead == 0 {
+                return data
+            } else if errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
+        }
     }
 
     private func prepareDirectory() throws {
-        var isDirectory: ObjCBool = false
-        if fileManager.fileExists(atPath: directoryURL.path, isDirectory: &isDirectory) {
-            guard isDirectory.boolValue else {
-                throw QueueError.unavailableQueueDirectory
-            }
-            let values = try? directoryURL.resourceValues(
-                forKeys: [.isDirectoryKey, .isSymbolicLinkKey]
+        do {
+            try fileManager.createDirectory(
+                at: directoryURL,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
             )
-            guard values?.isDirectory == true, values?.isSymbolicLink != true else {
-                throw QueueError.unavailableQueueDirectory
-            }
-        } else {
+        } catch {
+            throw QueueError.unavailableQueueDirectory
+        }
+        let values = try? directoryURL.resourceValues(
+            forKeys: [.isDirectoryKey, .isSymbolicLinkKey]
+        )
+        guard values?.isDirectory == true, values?.isSymbolicLink != true else {
+            throw QueueError.unavailableQueueDirectory
+        }
+        let attributes = try? fileManager.attributesOfItem(atPath: directoryURL.path)
+        let currentMode = (attributes?[.posixPermissions] as? NSNumber)?.intValue
+        if currentMode != 0o700 {
             do {
-                try fileManager.createDirectory(
-                    at: directoryURL,
-                    withIntermediateDirectories: true,
-                    attributes: [.posixPermissions: 0o700]
+                try fileManager.setAttributes(
+                    [.posixPermissions: 0o700],
+                    ofItemAtPath: directoryURL.path
                 )
             } catch {
                 throw QueueError.unavailableQueueDirectory
             }
-        }
-        do {
-            try fileManager.setAttributes(
-                [.posixPermissions: 0o700],
-                ofItemAtPath: directoryURL.path
-            )
-        } catch {
-            throw QueueError.unavailableQueueDirectory
         }
     }
 
@@ -319,9 +376,6 @@ final class ForwardedURLQueue: @unchecked Sendable {
     }
 }
 
-/// Message channel between a copy that is starting up and the copy that is
-/// already running. Extracted as a protocol so the decision logic can be
-/// exercised without touching the real per-session notification bus.
 protocol InstanceActivationChannel: AnyObject {
     func observeActivationRequests(_ handler: @escaping @Sendable () -> Void)
     func postActivationRequest()
@@ -407,17 +461,11 @@ final class DistributedActivationChannel: InstanceActivationChannel {
     }
 }
 
-/// Decides whether this copy of the application may continue starting up.
 @MainActor
 final class SingleInstanceGate {
     enum Claim: Equatable {
-        /// This copy owns the session and must finish starting up.
         case primary
-        /// Another copy owns the session; this one has asked it to come
-        /// forward and must exit before it creates any working components.
         case secondary
-        /// The lock could not be used at all; this copy must exit with an
-        /// error without touching the notification channel or another path.
         case failed
     }
 
@@ -439,9 +487,6 @@ final class SingleInstanceGate {
     private var pendingActivationRequest = false
     private var pendingForwardedURLs: [URL] = []
 
-    /// Called on the running copy when another copy asks it to come forward.
-    /// A request that arrives before a handler is attached is remembered and
-    /// delivered once, so a secondary copy starting during launch is not lost.
     var onActivationRequest: (() -> Void)? {
         didSet {
             guard let handler = onActivationRequest,
@@ -453,9 +498,6 @@ final class SingleInstanceGate {
         }
     }
 
-    /// Called on the running copy when a secondary copy forwards a `kontext://`
-    /// URL. URLs that arrive before a handler is attached are buffered in order
-    /// and delivered once the handler attaches.
     var onForwardedURL: ((URL) -> Void)? {
         didSet {
             guard let handler = onForwardedURL,
@@ -500,8 +542,6 @@ final class SingleInstanceGate {
         self.sleep = sleep
     }
 
-    /// Claims the session. On `.secondary` the caller must terminate without
-    /// creating a status item, observers or network clients.
     @discardableResult
     func claimSession() -> Claim {
         if let claim {
@@ -536,7 +576,6 @@ final class SingleInstanceGate {
         return .primary
     }
 
-    /// Sends a captured URL from a secondary copy to the running primary copy.
     func forwardURLToPrimary(_ url: URL) {
         channel.postForwardedURL(url)
     }

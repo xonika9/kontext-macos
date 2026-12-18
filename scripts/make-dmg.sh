@@ -1,7 +1,5 @@
 #!/bin/zsh
 
-# Builds the installable disk image from the already packaged application.
-
 set -euo pipefail
 
 source "${0:A:h}/release-metadata.sh"

@@ -1,5 +1,4 @@
 import Foundation
-import KontextCore
 import Observation
 
 @Observable
@@ -7,10 +6,7 @@ import Observation
 final class UpdateViewModel {
     private(set) var state: UpdateState = .idle
 
-    /// Version the owner sees, for example `26.12.17.1`.
     let installedVersion: String
-
-    /// Version the update channel compares.
     let canonicalVersion: String
 
     private(set) var isAvailable = false
@@ -27,8 +23,6 @@ final class UpdateViewModel {
         self.canonicalVersion = canonicalVersion
     }
 
-    /// The update mechanism is attached after the application finishes
-    /// launching, so the settings screen can exist before it.
     func attach(_ checker: any UpdateChecking) {
         self.checker = checker
         isAvailable = true
@@ -42,7 +36,7 @@ final class UpdateViewModel {
         checker = nil
         isAvailable = false
         mechanismCanCheck = false
-        state = .failed(Self.localized(
+        state = .failed(appLocalized(
             "update.error.preparation",
             fallback: "Couldn't prepare updates. Restart the app."
         ))
@@ -58,12 +52,12 @@ final class UpdateViewModel {
     var installedVersionDescription: String {
         if installedVersion == canonicalVersion {
             return String(
-                format: Self.localized("update.installed.version", fallback: "Version %@ is installed"),
+                format: appLocalized("update.installed.version", fallback: "Version %@ is installed"),
                 installedVersion
             )
         }
         return String(
-            format: Self.localized(
+            format: appLocalized(
                 "update.installed.versionWithBuild",
                 fallback: "Version %@ (%@) is installed"
             ),
@@ -75,7 +69,7 @@ final class UpdateViewModel {
     func checkForUpdates() {
         guard let checker, canCheck else {
             if checker == nil && state == .idle {
-                state = .failed(Self.localized(
+                state = .failed(appLocalized(
                     "update.error.unavailable",
                     fallback: "Updates aren't available in this build."
                 ))
@@ -90,7 +84,9 @@ final class UpdateViewModel {
     func handle(_ report: UpdateReport) {
         switch report {
         case let .availabilityChanged(available):
-            mechanismCanCheck = available
+            if mechanismCanCheck != available {
+                mechanismCanCheck = available
+            }
         case let .foundUpdate(version):
             state = .available(version: version)
         case .noUpdateFound:
@@ -104,9 +100,5 @@ final class UpdateViewModel {
                 state = .idle
             }
         }
-    }
-
-    private static func localized(_ key: String, fallback: String) -> String {
-        KontextLocalization.localized(key, bundle: .main, value: fallback)
     }
 }

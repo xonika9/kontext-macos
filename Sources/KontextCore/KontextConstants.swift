@@ -7,6 +7,7 @@ public enum KontextConstants {
     public static let urlScheme = "kontext"
     public static let urlHost = "run"
     public static let vsCodeBundleIdentifier = "com.microsoft.VSCode"
+    public static let vsCodeFallbackApplicationPath = "/Applications/Visual Studio Code.app"
 
     public static let configChangedNotification = Notification.Name("dev.gotacat.Kontext.configDidChange")
     public static let forwardedURLNotification = Notification.Name("dev.gotacat.Kontext.forwardedURL")

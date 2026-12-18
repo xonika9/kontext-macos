@@ -80,12 +80,31 @@ public enum ActionURLCodec {
         try validateURLSize(url)
 
         let queryItems = components.queryItems ?? []
-        let actionRaw = queryItems.first { $0.name == QueryKey.action }?.value
+        var actionRaw: String?
+        var tokenValue: String?
+        var templateValue: String?
+        var targetValues: [String] = []
+
+        for item in queryItems {
+            switch item.name {
+            case QueryKey.action where actionRaw == nil:
+                actionRaw = item.value
+            case QueryKey.token where tokenValue == nil:
+                tokenValue = item.value
+            case QueryKey.template where templateValue == nil:
+                templateValue = item.value
+            case QueryKey.target:
+                targetValues.append(item.value ?? "")
+            default:
+                break
+            }
+        }
+
         guard let actionRaw, let action = ActionID(rawValue: actionRaw) else {
             throw ActionURLCodecError.invalidAction(actionRaw)
         }
 
-        let token = queryItems.first { $0.name == QueryKey.token }?.value ?? ""
+        let token = tokenValue ?? ""
         guard !token.isEmpty else {
             throw ActionURLCodecError.missingToken
         }
@@ -95,7 +114,6 @@ public enum ActionURLCodec {
             }
         }
 
-        let targetValues = queryItems.filter { $0.name == QueryKey.target }.map { $0.value ?? "" }
         guard !targetValues.isEmpty else {
             throw ActionURLCodecError.missingTargets
         }
@@ -107,7 +125,6 @@ public enum ActionURLCodec {
             targets.append(URL(fileURLWithPath: path, isDirectory: false))
         }
 
-        let templateValue = queryItems.first { $0.name == QueryKey.template }?.value
         let templateID = (templateValue?.isEmpty == false) ? templateValue : nil
 
         return KontextCommand(action: action, targets: targets, templateID: templateID, token: token)

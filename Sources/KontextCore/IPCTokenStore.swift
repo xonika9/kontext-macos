@@ -59,9 +59,45 @@ public struct IPCTokenStore {
     }
 
     /// Reads and validates the token without creating or modifying the token file.
+    /// Rejects symlinks, non-regular files, foreign-owned files, or files with permissions wider than `0o600`.
     public func readToken() -> String? {
-        guard let data = try? Data(contentsOf: fileURL),
-              let raw = String(data: data, encoding: .utf8) else {
+        let descriptor = open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            return nil
+        }
+        defer {
+            close(descriptor)
+        }
+
+        var fileStat = stat()
+        guard fstat(descriptor, &fileStat) == 0,
+              (fileStat.st_mode & S_IFMT) == S_IFREG,
+              fileStat.st_uid == getuid(),
+              (fileStat.st_mode & 0o777) == 0o600,
+              fileStat.st_size > 0,
+              fileStat.st_size <= 256 else {
+            return nil
+        }
+
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 256)
+        while true {
+            let bytesRead = read(descriptor, &buffer, buffer.count)
+            if bytesRead > 0 {
+                if data.count + bytesRead > 256 {
+                    return nil
+                }
+                data.append(contentsOf: buffer[0..<bytesRead])
+            } else if bytesRead == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return nil
+            }
+        }
+
+        guard let raw = String(data: data, encoding: .utf8) else {
             return nil
         }
         let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -83,24 +119,53 @@ public struct IPCTokenStore {
             isDirectory: false
         )
 
-        guard fileManager.createFile(
-            atPath: tempURL.path,
-            contents: Data(token.utf8),
-            attributes: [.posixPermissions: 0o600]
-        ) else {
+        let descriptor = open(
+            tempURL.path,
+            O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+            0o600
+        )
+        guard descriptor >= 0 else {
             throw IPCTokenStoreError.writeFailed(tempURL.path)
         }
-
-        do {
-            try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tempURL.path)
-            if rename(tempURL.path, fileURL.path) != 0 {
-                throw IPCTokenStoreError.atomicReplaceFailed(errno)
+        var shouldRemoveTemp = true
+        defer {
+            if shouldRemoveTemp {
+                unlink(tempURL.path)
             }
-        } catch {
-            try? fileManager.removeItem(at: tempURL)
-            throw error
         }
 
+        let tokenData = Data(token.utf8)
+        guard fchmod(descriptor, 0o600) == 0, Self.writeAll(tokenData, to: descriptor) else {
+            close(descriptor)
+            throw IPCTokenStoreError.writeFailed(tempURL.path)
+        }
+        close(descriptor)
+
+        if rename(tempURL.path, fileURL.path) != 0 {
+            throw IPCTokenStoreError.atomicReplaceFailed(errno)
+        }
+        shouldRemoveTemp = false
+
         return token
+    }
+
+    private static func writeAll(_ data: Data, to descriptor: Int32) -> Bool {
+        data.withUnsafeBytes { rawBuffer -> Bool in
+            guard let baseAddress = rawBuffer.bindMemory(to: UInt8.self).baseAddress else {
+                return false
+            }
+            var offset = 0
+            while offset < rawBuffer.count {
+                let written = write(descriptor, baseAddress.advanced(by: offset), rawBuffer.count - offset)
+                if written > 0 {
+                    offset += written
+                } else if written == -1 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
     }
 }

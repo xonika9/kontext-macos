@@ -31,12 +31,6 @@ public struct KontextConfig: Codable, Equatable, Sendable {
         self.actions = Self.normalizedActions(from: rawEntries)
     }
 
-    public func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(schemaVersion, forKey: .schemaVersion)
-        try container.encode(actions, forKey: .actions)
-    }
-
     private static func normalizedActions(from rawEntries: [RawActionEntry]) -> [ActionEntry] {
         var result: [ActionEntry] = []
         var seen: Set<ActionID> = []
@@ -121,7 +115,7 @@ public final class KontextConfigStore: @unchecked Sendable {
     /// Loads the config, reusing the cache when `(mtime, size, inode)` is unchanged.
     /// Transient read/parse failures retain the last valid cached config; a cold failure returns `.default`.
     public func loadCached() -> KontextConfig {
-        withLock {
+        lock.withLock {
             guard let currentStamp = fileStamp() else {
                 return cachedConfig ?? .default
             }
@@ -145,14 +139,14 @@ public final class KontextConfigStore: @unchecked Sendable {
     /// config, so the next read re-checks the file and still falls back to
     /// that config if the file is temporarily unreadable or malformed.
     public func invalidateCacheStamp() {
-        withLock {
+        lock.withLock {
             cachedStamp = nil
         }
     }
 
     /// Writes the config atomically via a temp file in the same directory and a POSIX rename.
     public func save(_ config: KontextConfig) throws {
-        try withLock {
+        try lock.withLock {
             let directory = fileURL.deletingLastPathComponent()
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
 
@@ -177,12 +171,6 @@ public final class KontextConfigStore: @unchecked Sendable {
             cachedConfig = config
             cachedStamp = fileStamp()
         }
-    }
-
-    private func withLock<T>(_ body: () throws -> T) rethrows -> T {
-        lock.lock()
-        defer { lock.unlock() }
-        return try body()
     }
 
     private func fileStamp() -> FileStamp? {
