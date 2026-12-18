@@ -1346,24 +1346,33 @@ except BlockingIOError:
     log("secondary_exit")
     sys.exit(0)
 
-token_path.write_text("a" * 64)
-os.chmod(token_path, 0o600)
+token_value = "a" * 64
+token_fixture = state / "fixture.token"
+if token_fixture.exists():
+    token_value = token_fixture.read_text().strip()
+token_mode = int(os.environ.get("FAKE_APP_TOKEN_MODE", "0600"), 8)
+if scenario == "symlink_token":
+    backing = state / "symlink-target.token"
+    backing.write_text(token_value)
+    os.chmod(backing, 0o600)
+    if token_path.exists() or token_path.is_symlink():
+        token_path.unlink()
+    os.symlink(backing, token_path)
+else:
+    token_path.write_text(token_value)
+    os.chmod(token_path, token_mode)
 install_handlers()
 log("primary_claimed")
 while True:
     time.sleep(1)
 '''
 
-FAKE_OPEN_SCRIPT = r'''#!/usr/bin/env python3
+FAKE_DISPATCHER_SCRIPT = r'''#!/usr/bin/env python3
 import os
 from pathlib import Path
 import sys
 import urllib.parse
 
-args = sys.argv[1:]
-if not args:
-    sys.exit(0)
-url = args[-1]
 home = Path(os.environ["HOME"])
 state = Path(os.environ["FAKE_APP_STATE"])
 
@@ -1373,9 +1382,31 @@ def log(message):
         handle.write("{} {}\n".format(os.getpid(), message))
 
 
+if len(sys.argv) != 2:
+    log("dispatch_bad_argc {}".format(len(sys.argv)))
+    sys.exit(2)
+
+target_app = sys.argv[1]
+url = sys.stdin.read().strip()
+token_fixture = state / "fixture.token"
+marker = token_fixture.read_text().strip() if token_fixture.exists() else ""
+
+if marker:
+    if any(marker in arg for arg in sys.argv):
+        log("token_leaked_in_argv")
+        sys.exit(1)
+    if any(marker in k or marker in v for k, v in os.environ.items()):
+        log("token_leaked_in_env")
+        sys.exit(1)
+
+if os.environ.get("FAKE_DISPATCHER_FAIL") == "1":
+    log("dispatch_forced_failure")
+    sys.exit(1)
+
 parsed = urllib.parse.urlparse(url)
 query = urllib.parse.parse_qs(parsed.query)
-log("open {}".format(parsed.scheme + "://" + parsed.netloc))
+log("dispatch_target {}".format(target_app))
+log("dispatch {}".format(parsed.scheme + "://" + parsed.netloc))
 if parsed.scheme != "kontext" or parsed.netloc != "run":
     sys.exit(0)
 token_path = home / "Library/Application Support/Kontext/ipc.token"
@@ -1500,7 +1531,12 @@ exit 0
 ''')
         self.write_executable(self.bin / "lipo", "#!/bin/sh\necho arm64\n")
         self.write_executable(self.bin / "nm", "#!/bin/sh\necho _NSExtensionMain\n")
-        self.write_executable(self.bin / "open", FAKE_OPEN_SCRIPT)
+        self.write_executable(self.bin / "open", '''#!/bin/sh
+echo "unexpected_open_called" >> "$FAKE_APP_STATE/events.log"
+exit 1
+''')
+        self.dispatcher = self.bin / "dispatch-url"
+        self.write_executable(self.dispatcher, FAKE_DISPATCHER_SCRIPT)
         self.write_executable(self.bin / "pluginkit", FAKE_PLUGINKIT_SCRIPT)
         self.write_executable(self.bin / "lsregister", '''#!/bin/sh
 echo "lsregister $*" >> "$FAKE_APP_STATE/events.log"
@@ -1545,12 +1581,13 @@ exit 0
         path.write_text(text)
         path.chmod(0o755)
 
-    def run_smoke(self, scenario, extra_env=None):
+    def run_smoke(self, scenario, extra_env=None, app_path=None):
         env = dict(
             os.environ,
             HOME=str(self.home),
             TMPDIR=str(self.tmpdir),
             KONTEXT_SMOKE_STATIC_ONLY="0",
+            KONTEXT_SMOKE_URL_DISPATCHER=str(self.dispatcher),
             PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
             FAKE_APP_SCENARIO=scenario,
             FAKE_APP_STATE=str(self.state),
@@ -1558,8 +1595,9 @@ exit 0
         )
         if extra_env:
             env.update(extra_env)
+        target = self.app if app_path is None else app_path
         return subprocess.run(
-            ["/bin/zsh", str(self.scripts / "smoke-test-app.sh"), str(self.app)],
+            ["/bin/zsh", str(self.scripts / "smoke-test-app.sh"), str(target)],
             cwd=self.root, env=env, text=True, capture_output=True, timeout=30,
         )
 
@@ -1602,10 +1640,19 @@ exit 0
             self.wait_not_running(pid)
 
     def test_smoke_test_passes_for_bundle_path_with_spaces(self):
+        token_marker = "c0ffee0123456789" * 4
+        (self.state / "fixture.token").write_text(token_marker)
         result = self.run_smoke("normal")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"Smoke test passed: {self.app.resolve()}", result.stdout)
+        self.assertNotIn(token_marker, result.stdout)
+        self.assertNotIn(token_marker, result.stderr)
         events = (self.state / "events.log").read_text()
+        self.assertNotIn(token_marker, events)
+        self.assertNotIn("token_leaked_in_argv", events)
+        self.assertNotIn("token_leaked_in_env", events)
+        self.assertNotIn("unexpected_open_called", events)
+        self.assertIn(f"dispatch_target {self.app.resolve()}", events)
         self.assertIn("launch 1 normal skip_registration=1", events)
         self.assertIn("primary_claimed", events)
         self.assertIn("launch 2 normal skip_registration=1", events)
@@ -1626,6 +1673,153 @@ exit 0
         signals = (self.state / "signal.marker").read_text()
         self.assertIn(f"{primary_pid} 15", signals)
         self.assertNotIn(f"{second_pid} ", signals)
+
+    def test_smoke_test_never_leaks_ipc_token_on_dispatcher_failure(self):
+        token_marker = "baddcafe98765432" * 4
+        (self.state / "fixture.token").write_text(token_marker)
+        result = self.run_smoke(
+            "normal", extra_env={"FAKE_DISPATCHER_FAIL": "1"}
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Could not dispatch a kontext URL to target application", result.stderr)
+        self.assertNotIn(token_marker, result.stdout)
+        self.assertNotIn(token_marker, result.stderr)
+        events = (self.state / "events.log").read_text()
+        self.assertNotIn(token_marker, events)
+        self.assertNotIn("token_leaked_in_argv", events)
+        self.assertNotIn("token_leaked_in_env", events)
+        self.assertIn("dispatch_forced_failure", events)
+        self.assertTrue(self.wait_not_running(self.read_pid("primary.pid")))
+
+    def test_smoke_test_rejects_broad_ipc_token_permissions_before_dispatch(self):
+        token_marker = "feedface13572468" * 4
+        (self.state / "fixture.token").write_text(token_marker)
+        result = self.run_smoke(
+            "normal", extra_env={"FAKE_APP_TOKEN_MODE": "0644"}
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("0600", result.stderr)
+        self.assertIn("0644", result.stderr)
+        self.assertNotIn(token_marker, result.stdout)
+        self.assertNotIn(token_marker, result.stderr)
+        events = (self.state / "events.log").read_text()
+        self.assertNotIn("dispatch_target", events)
+        self.assertNotIn("lsregister", events)
+        self.assertNotIn("pluginkit", events)
+        self.assertTrue(self.wait_not_running(self.read_pid("primary.pid")))
+
+    def test_smoke_test_rejects_symlink_ipc_token_before_dispatch(self):
+        token_marker = "faceb00c24681357" * 4
+        (self.state / "fixture.token").write_text(token_marker)
+        result = self.run_smoke("symlink_token")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must not be a symlink", result.stderr)
+        self.assertNotIn(token_marker, result.stdout)
+        self.assertNotIn(token_marker, result.stderr)
+        events = (self.state / "events.log").read_text()
+        self.assertNotIn("dispatch_target", events)
+        self.assertNotIn("lsregister", events)
+        self.assertNotIn("pluginkit", events)
+        self.assertTrue(self.wait_not_running(self.read_pid("primary.pid")))
+
+    def test_smoke_test_rejects_installed_copy_in_full_mode_but_allows_static_only(self):
+        system_apps = self.root / "Applications"
+        system_installed = system_apps / "Kontext.app"
+        shutil.copytree(self.app, system_installed)
+
+        user_installed = self.home / "Applications/Kontext.app"
+        shutil.copytree(self.app, user_installed)
+
+        cases = (
+            (
+                "system /Applications",
+                system_installed,
+                {"KONTEXT_SMOKE_SYSTEM_APPLICATIONS_DIR": str(system_apps)},
+            ),
+            (
+                "user ~/Applications",
+                user_installed,
+                {},
+            ),
+        )
+        for label, installed_app, base_env in cases:
+            with self.subTest(location=label):
+                events_log = self.state / "events.log"
+                if events_log.exists():
+                    events_log.unlink()
+
+                full_result = self.run_smoke(
+                    "normal", extra_env=base_env, app_path=installed_app
+                )
+                self.assertNotEqual(full_result.returncode, 0)
+                self.assertIn("Refusing to run full smoke test against an installed copy", full_result.stderr)
+                self.assertIn("KONTEXT_SMOKE_STATIC_ONLY=1", full_result.stderr)
+                self.assertFalse(events_log.exists())
+
+                static_env = dict(base_env, KONTEXT_SMOKE_STATIC_ONLY="1")
+                static_result = self.run_smoke(
+                    "normal", extra_env=static_env, app_path=installed_app
+                )
+                self.assertEqual(
+                    static_result.returncode, 0, static_result.stdout + static_result.stderr
+                )
+                self.assertIn(
+                    f"Static checks passed: {installed_app.resolve()}",
+                    static_result.stdout,
+                )
+                self.assertFalse(events_log.exists())
+
+    def test_default_swift_dispatcher_receives_url_over_stdin_without_leaking_token(self):
+        token_marker = "a1b2c3d4e5f60718" * 4
+        (self.state / "fixture.token").write_text(token_marker)
+        self.write_executable(
+            self.bin / "swift",
+            r'''#!/usr/bin/env python3
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+state = Path(os.environ["FAKE_APP_STATE"])
+script_path = Path(sys.argv[1])
+target_app = sys.argv[2]
+script_text = script_path.read_text()
+marker = (state / "fixture.token").read_text().strip()
+
+assert "NSWorkspace.shared.open" in script_text
+assert "withApplicationAt:" in script_text
+assert marker not in script_text
+assert not any(marker in arg for arg in sys.argv)
+assert not any(marker in k or marker in v for k, v in os.environ.items())
+
+dispatcher = Path(os.environ["FAKE_DELEGATE_DISPATCHER"])
+proc = subprocess.run(
+    [str(dispatcher), target_app],
+    input=sys.stdin.read(),
+    text=True,
+    capture_output=True,
+)
+sys.exit(proc.returncode)
+''',
+        )
+        result = self.run_smoke(
+            "normal",
+            extra_env={
+                "KONTEXT_SMOKE_URL_DISPATCHER": "",
+                "FAKE_DELEGATE_DISPATCHER": str(self.dispatcher),
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn(token_marker, result.stdout)
+        self.assertNotIn(token_marker, result.stderr)
+        events = (self.state / "events.log").read_text()
+        self.assertNotIn(token_marker, events)
+        self.assertNotIn("unexpected_open_called", events)
+        self.assertIn(f"dispatch_target {self.app.resolve()}", events)
+        self.assertIn("open_created Untitled.md", events)
+        self.assertIn("open_created Untitled 2.md", events)
+        self.assertIn("open_rejected", events)
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
 
     def test_static_only_skips_launching_and_registration(self):
         result = self.run_smoke(

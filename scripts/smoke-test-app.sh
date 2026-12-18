@@ -19,6 +19,7 @@ typeset -A smoke_start_tokens
 entitlements_file=
 macho_candidates_file=
 smoke_temp_root=
+url_dispatcher_script=
 registered_app=
 registered_appex=
 lsregister_tool=$(command -v lsregister 2>/dev/null || true)
@@ -210,10 +211,176 @@ encode_url_component() {
   python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"
 }
 
+is_installed_app_path() {
+  local candidate=${1:A}
+  local system_applications_dir=${KONTEXT_SMOKE_SYSTEM_APPLICATIONS_DIR:-/Applications}
+  local -a installed_paths=(
+    "$system_applications_dir/Kontext.app"
+    "$HOME/Applications/Kontext.app"
+  )
+  local installed
+  for installed in "${installed_paths[@]}"; do
+    if [[ "$candidate" == "${installed:A}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+read_ipc_token() {
+  local token_path=$1
+  python3 - "$token_path" <<'PY'
+import errno
+import os
+import re
+import stat
+import sys
+
+path = sys.argv[1]
+flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+if hasattr(os, "O_CLOEXEC"):
+    flags |= os.O_CLOEXEC
+
+try:
+    fd = os.open(path, flags)
+except FileNotFoundError:
+    sys.exit(2)
+except OSError as error:
+    if error.errno == errno.ELOOP:
+        print(f"IPC token file must not be a symlink: {path}", file=sys.stderr)
+        sys.exit(3)
+    print(f"Could not open IPC token file: {path}", file=sys.stderr)
+    sys.exit(3)
+
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        print(f"IPC token file must be a regular file: {path}", file=sys.stderr)
+        sys.exit(3)
+    if st.st_uid != os.getuid():
+        print(f"IPC token file must be owned by the current user: {path}", file=sys.stderr)
+        sys.exit(3)
+    mode = stat.S_IMODE(st.st_mode)
+    if mode != 0o600:
+        print(
+            f"IPC token file must have 0600 permissions, got {mode:04o}: {path}",
+            file=sys.stderr,
+        )
+        sys.exit(3)
+    if st.st_size == 0:
+        sys.exit(2)
+    if st.st_size > 256:
+        print(f"IPC token file is unexpectedly large: {path}", file=sys.stderr)
+        sys.exit(3)
+    chunks = []
+    total = 0
+    while True:
+        chunk = os.read(fd, 256)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > 256:
+            print(f"IPC token file is unexpectedly large: {path}", file=sys.stderr)
+            sys.exit(3)
+        chunks.append(chunk)
+finally:
+    os.close(fd)
+
+raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+if not re.fullmatch(r"[0-9a-fA-F]{64}", raw):
+    sys.exit(2)
+
+sys.stdout.write(raw)
+PY
+}
+
+write_url_dispatcher_script() {
+  local script_path=$1
+  cat > "$script_path" <<'SWIFT'
+import AppKit
+import Foundation
+
+guard CommandLine.arguments.count == 2 else {
+    fputs("Usage: dispatch-url <app-path>\n", stderr)
+    exit(2)
+}
+
+let appURL = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+let rawInput = FileHandle.standardInput.readDataToEndOfFile()
+guard let rawURL = String(data: rawInput, encoding: .utf8)?
+    .trimmingCharacters(in: .whitespacesAndNewlines),
+    !rawURL.isEmpty,
+    let targetURL = URL(string: rawURL) else {
+    fputs("Invalid URL on standard input\n", stderr)
+    exit(2)
+}
+
+let configuration = NSWorkspace.OpenConfiguration()
+configuration.activates = false
+configuration.addsToRecentItems = false
+
+final class DispatchState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var completed = false
+    private var failed = false
+
+    func finish(error: Error?) {
+        lock.lock()
+        failed = (error != nil)
+        completed = true
+        lock.unlock()
+    }
+
+    func snapshot() -> (completed: Bool, failed: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (completed, failed)
+    }
+}
+
+let state = DispatchState()
+NSWorkspace.shared.open(
+    [targetURL],
+    withApplicationAt: appURL,
+    configuration: configuration
+) { _, error in
+    state.finish(error: error)
+}
+
+let deadline = Date().addingTimeInterval(10)
+while Date() < deadline {
+    let status = state.snapshot()
+    if status.completed {
+        if status.failed {
+            fputs("Could not dispatch URL to target application\n", stderr)
+            exit(1)
+        }
+        exit(0)
+    }
+    RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
+}
+
+fputs("Timed out dispatching URL to target application\n", stderr)
+exit(1)
+SWIFT
+}
+
 dispatch_kontext_url() {
   local url=$1
-  open -g "$url" >/dev/null 2>&1 || {
-    print -u2 "Could not dispatch a kontext URL through LaunchServices"
+  if [[ -n "${KONTEXT_SMOKE_URL_DISPATCHER:-}" ]]; then
+    print -rn -- "$url" | "$KONTEXT_SMOKE_URL_DISPATCHER" "$target_app_path" >/dev/null 2>&1 || {
+      print -u2 "Could not dispatch a kontext URL to target application: $target_app_path"
+      return 1
+    }
+    return 0
+  fi
+
+  if [[ -z "$url_dispatcher_script" ]]; then
+    url_dispatcher_script="$smoke_temp_root/dispatch-url.swift"
+    write_url_dispatcher_script "$url_dispatcher_script"
+  fi
+  print -rn -- "$url" | swift "$url_dispatcher_script" "$target_app_path" >/dev/null 2>&1 || {
+    print -u2 "Could not dispatch a kontext URL to target application: $target_app_path"
     return 1
   }
 }
@@ -232,6 +399,10 @@ wait_for_file() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+if [[ "${KONTEXT_SMOKE_STATIC_ONLY:-0}" != "1" ]] && is_installed_app_path "$target_app_path"; then
+  fail "Refusing to run full smoke test against an installed copy: $target_app_path (use KONTEXT_SMOKE_STATIC_ONLY=1 for static checks)"
+fi
 
 [[ -d "$target_app_path" ]] || fail "Application bundle is missing: $target_app_path"
 [[ -x "$executable" ]] || fail "Application executable is not executable: $executable"
@@ -550,13 +721,13 @@ token_file="$HOME/Library/Application Support/Kontext/ipc.token"
 token=
 deadline=$((SECONDS + 5))
 while (( SECONDS < deadline )); do
-  if [[ -r "$token_file" ]]; then
-    candidate=$(<"$token_file")
-    candidate=${candidate//[[:space:]]/}
-    if [[ "$candidate" =~ '^[0-9a-fA-F]{64}$' ]]; then
-      token=$candidate
-      break
-    fi
+  token_status=0
+  candidate=$(read_ipc_token "$token_file") || token_status=$?
+  if (( token_status == 0 )); then
+    token=$candidate
+    break
+  elif (( token_status == 3 )); then
+    exit 1
   fi
   sleep 0.1
 done
