@@ -229,7 +229,7 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
 
     private func dispatch(_ command: KontextCommand) {
         guard let url = try? ActionURLCodec.encode(command),
-              let hostAppURL = Self.enclosingHostAppURL(
+              let hostAppURL = EnclosingHost.hostAppURL(
                 forExtensionBundleAt: Bundle(for: KontextFinderSync.self).bundleURL
               ) else {
             return
@@ -241,25 +241,6 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
             withApplicationAt: hostAppURL,
             configuration: configuration
         ) { _, _ in }
-    }
-
-    static func enclosingHostAppURL(
-        forExtensionBundleAt bundleURL: URL,
-        fileManager: FileManager = .default
-    ) -> URL? {
-        let candidate = bundleURL
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        guard candidate.pathExtension == "app" else {
-            return nil
-        }
-        var isDirectory: ObjCBool = false
-        guard fileManager.fileExists(atPath: candidate.path, isDirectory: &isDirectory),
-              isDirectory.boolValue else {
-            return nil
-        }
-        return candidate
     }
 
     private static func mapMenuKind(_ menuKind: FIMenuKind) -> MenuKind? {
