@@ -854,6 +854,134 @@ final class DistributedActivationChannelTests: XCTestCase {
         )
     }
 
+    func testDrainEnforcesStrict0600PermissionsAndCleansOnlyStaleMatchingTempFiles() throws {
+        let pendingDirectory = makePendingDirectory()
+        let externalRoot = try makeTempDirectory(prefix: "kontext-symlink-target")
+        let fixedNow = Date(timeIntervalSince1970: 1_700_000_000)
+        let queue = ForwardedURLQueue(
+            directoryURL: pendingDirectory,
+            now: { fixedNow }
+        )
+
+        try FileManager.default.createDirectory(
+            at: pendingDirectory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o700],
+            ofItemAtPath: pendingDirectory.path
+        )
+
+        let staleTempDate = fixedNow.addingTimeInterval(
+            -(ForwardedURLQueue.defaultTempFileGracePeriod + 10)
+        )
+        let freshTempDate = fixedNow.addingTimeInterval(-5)
+
+        // 1. Two fresh queued commands: 0600 (accepted) and 0644 (rejected & unlinked).
+        let privateURL = URL(string: "kontext://run?action=copyPath&token=abc&target=%2Ftmp%2Fprivate")!
+        let privateFile = pendingDirectory.appendingPathComponent("\(UUID().uuidString).url")
+        try Data(privateURL.absoluteString.utf8).write(to: privateFile)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o600, .modificationDate: fixedNow],
+            ofItemAtPath: privateFile.path
+        )
+
+        let overlyBroadURL = URL(string: "kontext://run?action=createFile&token=abc&target=%2Ftmp%2Fpublic")!
+        let overlyBroadFile = pendingDirectory.appendingPathComponent("\(UUID().uuidString).url")
+        try Data(overlyBroadURL.absoluteString.utf8).write(to: overlyBroadFile)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o644, .modificationDate: fixedNow],
+            ofItemAtPath: overlyBroadFile.path
+        )
+
+        // 2. One old and one fresh .UUID.tmp file (neither should ever be executed).
+        let staleTempFile = pendingDirectory.appendingPathComponent(".\(UUID().uuidString).tmp")
+        try Data("kontext://run?action=createFile&token=abc&target=%2Ftmp%2Fstale-tmp".utf8)
+            .write(to: staleTempFile)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o600, .modificationDate: staleTempDate],
+            ofItemAtPath: staleTempFile.path
+        )
+
+        let freshTempFile = pendingDirectory.appendingPathComponent(".\(UUID().uuidString).tmp")
+        try Data("kontext://run?action=createFile&token=abc&target=%2Ftmp%2Ffresh-tmp".utf8)
+            .write(to: freshTempFile)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o600, .modificationDate: freshTempDate],
+            ofItemAtPath: freshTempFile.path
+        )
+
+        // 3. Symlinks matching both .UUID.tmp and UUID.url pointing to external targets.
+        let tempSymlinkTarget = externalRoot.appendingPathComponent("temp-target.txt")
+        try Data("keep-temp-target".utf8).write(to: tempSymlinkTarget)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o600, .modificationDate: staleTempDate],
+            ofItemAtPath: tempSymlinkTarget.path
+        )
+        let tempSymlink = pendingDirectory.appendingPathComponent(".\(UUID().uuidString).tmp")
+        try FileManager.default.createSymbolicLink(
+            at: tempSymlink,
+            withDestinationURL: tempSymlinkTarget
+        )
+
+        let urlSymlinkTarget = externalRoot.appendingPathComponent("url-target.txt")
+        try Data("kontext://run?action=copyPath&token=abc&target=%2Ftmp%2Fsymlink".utf8)
+            .write(to: urlSymlinkTarget)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o600, .modificationDate: fixedNow],
+            ofItemAtPath: urlSymlinkTarget.path
+        )
+        let urlSymlink = pendingDirectory.appendingPathComponent("\(UUID().uuidString).url")
+        try FileManager.default.createSymbolicLink(
+            at: urlSymlink,
+            withDestinationURL: urlSymlinkTarget
+        )
+
+        // 4. A subdirectory (matching .UUID.tmp name) with a nested file and old mtime.
+        let tempSubdirectory = pendingDirectory.appendingPathComponent(
+            ".\(UUID().uuidString).tmp",
+            isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: tempSubdirectory, withIntermediateDirectories: true)
+        let nestedFile = tempSubdirectory.appendingPathComponent("keep.txt")
+        try Data("keep".utf8).write(to: nestedFile)
+        try FileManager.default.setAttributes(
+            [.modificationDate: staleTempDate],
+            ofItemAtPath: tempSubdirectory.path
+        )
+
+        // 5. Unrelated filenames with old mtime.
+        let unrelatedTempFile = pendingDirectory.appendingPathComponent(".not-a-uuid.tmp")
+        try Data("unrelated".utf8).write(to: unrelatedTempFile)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o600, .modificationDate: staleTempDate],
+            ofItemAtPath: unrelatedTempFile.path
+        )
+
+        let drained = queue.drain()
+
+        // Only the 0600 queued command is delivered.
+        XCTAssertEqual(drained, [privateURL])
+
+        // Processed 0600, rejected 0644, and stale .UUID.tmp are removed.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: privateFile.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: overlyBroadFile.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staleTempFile.path))
+
+        // Fresh .UUID.tmp, symlinks and their targets, subdirectory, and unrelated file remain intact.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: freshTempFile.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tempSymlinkTarget.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: urlSymlinkTarget.path))
+        var linkStat = stat()
+        XCTAssertEqual(lstat(tempSymlink.path, &linkStat), 0)
+        XCTAssertEqual(linkStat.st_mode & S_IFMT, S_IFLNK)
+        XCTAssertEqual(lstat(urlSymlink.path, &linkStat), 0)
+        XCTAssertEqual(linkStat.st_mode & S_IFMT, S_IFLNK)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: nestedFile.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unrelatedTempFile.path))
+    }
+
     private func makePendingDirectory() -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("kontext-pending-\(UUID().uuidString)", isDirectory: true)

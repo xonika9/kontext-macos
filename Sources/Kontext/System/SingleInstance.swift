@@ -153,10 +153,12 @@ final class ForwardedURLQueue: @unchecked Sendable {
     }
 
     static let defaultMaxAge: TimeInterval = 15
+    static let defaultTempFileGracePeriod: TimeInterval = 60
 
     private let directoryURL: URL
     private let fileManager: FileManager
     private let maxAge: TimeInterval
+    private let tempFileGracePeriod: TimeInterval
     private let now: @Sendable () -> Date
     private let onDirectoryOpened: @Sendable () -> Void
     private let lock = NSLock()
@@ -165,12 +167,14 @@ final class ForwardedURLQueue: @unchecked Sendable {
         directoryURL: URL = KontextConstants.pendingURLsDirectoryURL(),
         fileManager: FileManager = .default,
         maxAge: TimeInterval = ForwardedURLQueue.defaultMaxAge,
+        tempFileGracePeriod: TimeInterval = ForwardedURLQueue.defaultTempFileGracePeriod,
         now: @escaping @Sendable () -> Date = Date.init,
         onDirectoryOpened: @escaping @Sendable () -> Void = {}
     ) {
         self.directoryURL = directoryURL
         self.fileManager = fileManager
         self.maxAge = maxAge
+        self.tempFileGracePeriod = tempFileGracePeriod
         self.now = now
         self.onDirectoryOpened = onDirectoryOpened
     }
@@ -250,14 +254,18 @@ final class ForwardedURLQueue: @unchecked Sendable {
                 return []
             }
 
+            let currentDate = now()
             var candidates: [(name: String, birthTimestamp: TimeInterval)] = []
+            var staleTempNames: [String] = []
             while let entryPointer = readdir(dirStream) {
                 let name = withUnsafePointer(to: entryPointer.pointee.d_name) { namePointer in
                     namePointer.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
                         String(cString: $0)
                     }
                 }
-                guard Self.isQueueFilename(name) else {
+                let isQueueFile = Self.isQueueFilename(name)
+                let isTempFile = !isQueueFile && Self.isTempFilename(name)
+                guard isQueueFile || isTempFile else {
                     continue
                 }
 
@@ -267,7 +275,30 @@ final class ForwardedURLQueue: @unchecked Sendable {
                       entryStat.st_uid == getuid() else {
                     continue
                 }
+
+                if isTempFile {
+                    let modificationDate = Date(timeIntervalSince1970: Self.timestamp(entryStat.st_mtimespec))
+                    if currentDate.timeIntervalSince(modificationDate) > tempFileGracePeriod {
+                        staleTempNames.append(name)
+                    }
+                    continue
+                }
+
                 candidates.append((name: name, birthTimestamp: Self.timestamp(entryStat.st_birthtimespec)))
+            }
+
+            for tempName in staleTempNames {
+                var verifyStat = stat()
+                guard fstatat(streamFD, tempName, &verifyStat, AT_SYMLINK_NOFOLLOW) == 0,
+                      (verifyStat.st_mode & S_IFMT) == S_IFREG,
+                      verifyStat.st_uid == getuid() else {
+                    continue
+                }
+                let modificationDate = Date(timeIntervalSince1970: Self.timestamp(verifyStat.st_mtimespec))
+                guard currentDate.timeIntervalSince(modificationDate) > tempFileGracePeriod else {
+                    continue
+                }
+                _ = unlinkat(streamFD, tempName, 0)
             }
 
             candidates.sort { lhs, rhs in
@@ -277,7 +308,6 @@ final class ForwardedURLQueue: @unchecked Sendable {
                 return lhs.name < rhs.name
             }
 
-            let currentDate = now()
             var urls: [URL] = []
             for candidate in candidates {
                 let fileDescriptor = openat(
@@ -298,10 +328,12 @@ final class ForwardedURLQueue: @unchecked Sendable {
                     continue
                 }
 
+                let hasPrivatePermissions = (fileStat.st_mode & 0o7777) == 0o600
                 let modificationDate = Date(timeIntervalSince1970: Self.timestamp(fileStat.st_mtimespec))
                 let isFresh = abs(currentDate.timeIntervalSince(modificationDate)) <= maxAge
                 var decodedURL: URL?
-                if isFresh,
+                if hasPrivatePermissions,
+                   isFresh,
                    fileStat.st_size > 0,
                    fileStat.st_size <= ActionURLCodec.maxEncodedURLBytes,
                    let data = Self.readAll(from: fileDescriptor, maxBytes: ActionURLCodec.maxEncodedURLBytes),
@@ -326,6 +358,14 @@ final class ForwardedURLQueue: @unchecked Sendable {
             return false
         }
         let stem = String(name.dropLast(4))
+        return UUID(uuidString: stem) != nil
+    }
+
+    private static func isTempFilename(_ name: String) -> Bool {
+        guard name.hasPrefix("."), name.hasSuffix(".tmp"), !name.contains("/") else {
+            return false
+        }
+        let stem = String(name.dropFirst().dropLast(4))
         return UUID(uuidString: stem) != nil
     }
 
