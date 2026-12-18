@@ -34,6 +34,9 @@ ENTITLEMENTS = {
 
 HOST_VERSION = "26.11.22.1"
 EXTENSION_VERSION = "26.11.22.1"
+CANONICAL_FEED_URL = (
+    "https://github.com/xonika9/kontext-macos/releases/latest/download/appcast.xml"
+)
 
 
 class ReleaseScriptTests(unittest.TestCase):
@@ -84,7 +87,7 @@ class ReleaseScriptTests(unittest.TestCase):
         (resources / "Kontext-Info.plist").write_bytes(plistlib.dumps({
             "CFBundleShortVersionString": HOST_VERSION,
             "CFBundleVersion": HOST_VERSION,
-            "SUFeedURL": "https://example.invalid/appcast.xml",
+            "SUFeedURL": CANONICAL_FEED_URL,
             "SUPublicEDKey": TEST_PUBLIC_KEY,
             "SUEnableAutomaticChecks": True,
             "SUAutomaticallyUpdate": False,
@@ -902,6 +905,12 @@ print -r -- fixture-disk-image > "$dmg_path"
              ("SUScheduledCheckInterval", "does not match")),
             ("check-interval-zero", {"SUScheduledCheckInterval": 0},
              ("SUScheduledCheckInterval", "positive integer")),
+            ("check-interval-bool", {"SUScheduledCheckInterval": True},
+             ("SUScheduledCheckInterval", "integer", "bool")),
+            ("automatic-checks-string", {"SUEnableAutomaticChecks": "true"},
+             ("SUEnableAutomaticChecks", "boolean", "str")),
+            ("automatic-update-string", {"SUAutomaticallyUpdate": "false"},
+             ("SUAutomaticallyUpdate", "boolean", "str")),
         )
         for name, changes, messages in cases:
             with self.subTest(field=name):
@@ -912,6 +921,39 @@ print -r -- fixture-disk-image > "$dmg_path"
                 self.assertNotIn("Static checks passed", result.stdout)
                 for message in messages:
                     self.assertIn(message, result.stderr)
+
+    def test_bundle_rejects_simultaneous_source_and_packaged_update_contract_drift(self):
+        cases = (
+            (
+                "foreign-feed",
+                {"SUFeedURL": "https://other.invalid/appcast.xml"},
+                ("SUFeedURL", "canonical feed URL"),
+            ),
+            (
+                "short-interval",
+                {"SUScheduledCheckInterval": 60},
+                ("SUScheduledCheckInterval", "86400"),
+            ),
+            (
+                "bool-interval",
+                {"SUScheduledCheckInterval": True},
+                ("SUScheduledCheckInterval", "integer", "bool"),
+            ),
+        )
+        original_source = self.info_plist.read_bytes()
+        for name, changes, messages in cases:
+            with self.subTest(case=name):
+                self.info_plist.write_bytes(original_source)
+                source_values = plistlib.loads(original_source)
+                source_values.update(changes)
+                self.info_plist.write_bytes(plistlib.dumps(source_values))
+                app = self.new_bundle(f"simultaneous-{name}")
+                result = self.run_static_smoke(app)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("Static checks passed", result.stdout)
+                for message in messages:
+                    self.assertIn(message, result.stderr)
+        self.info_plist.write_bytes(original_source)
 
     def test_bundle_rejects_missing_url_scheme_and_bad_host_fields(self):
         cases = (
@@ -927,16 +969,26 @@ print -r -- fixture-disk-image > "$dmg_path"
              ("CFBundleIdentifier",)),
             ("display-name", {"CFBundleDisplayName": "Other"},
              ("CFBundleDisplayName",)),
+            ("executable", {"CFBundleExecutable": "OtherExecutable"},
+             ("CFBundleExecutable", "Kontext")),
+            ("package-type", {"CFBundlePackageType": "BNDL"},
+             ("CFBundlePackageType", "APPL")),
             ("ui-element", {"LSUIElement": False},
              ("LSUIElement", "true")),
+            ("ui-element-string", {"LSUIElement": "true"},
+             ("LSUIElement", "boolean", "str")),
             ("minimum-system", {"LSMinimumSystemVersion": "15.0"},
              ("LSMinimumSystemVersion", "26.0")),
             ("icon", {"CFBundleIconFile": "Other.icns"},
              ("CFBundleIconFile", "Kontext.icns")),
             ("host-version", {"CFBundleVersion": "26.11.22.2"},
              ("Host CFBundleVersion", "does not match")),
+            ("host-version-int", {"CFBundleVersion": 26},
+             ("CFBundleVersion", "string", "int")),
             ("host-short-version", {"CFBundleShortVersionString": "26.11.21.1"},
              ("Host CFBundleShortVersionString", "does not match")),
+            ("host-short-version-int", {"CFBundleShortVersionString": 26},
+             ("CFBundleShortVersionString", "string", "int")),
         )
         for name, changes, messages in cases:
             with self.subTest(field=name):
@@ -969,6 +1021,8 @@ print -r -- fixture-disk-image > "$dmg_path"
         cases = (
             ("bundle-id", {"CFBundleIdentifier": "dev.gotacat.Kontext.Other"},
              ("CFBundleIdentifier",)),
+            ("executable", {"CFBundleExecutable": "OtherFinderSync"},
+             ("CFBundleExecutable", "KontextFinderSync")),
             ("package-type", {"CFBundlePackageType": "APPL"},
              ("CFBundlePackageType", "XPC!")),
             ("extension-point", {"NSExtension": {
@@ -981,6 +1035,10 @@ print -r -- fixture-disk-image > "$dmg_path"
             }}, ("NSExtensionPrincipalClass", "KontextFinderSync")),
             ("minimum-system", {"LSMinimumSystemVersion": "15.0"},
              ("LSMinimumSystemVersion", "26.0")),
+            ("version-int", {"CFBundleVersion": 26},
+             ("CFBundleVersion", "string", "int")),
+            ("short-version-int", {"CFBundleShortVersionString": 26},
+             ("CFBundleShortVersionString", "string", "int")),
         )
         for name, changes, messages in cases:
             with self.subTest(field=name):
@@ -1462,7 +1520,7 @@ class SmokeTestScriptTests(unittest.TestCase):
                 "CFBundleURLName": "dev.gotacat.Kontext.url",
                 "CFBundleURLSchemes": ["kontext"],
             }],
-            "SUFeedURL": "https://example.invalid/appcast.xml",
+            "SUFeedURL": CANONICAL_FEED_URL,
             "SUPublicEDKey": TEST_PUBLIC_KEY,
             "SUEnableAutomaticChecks": True,
             "SUAutomaticallyUpdate": False,

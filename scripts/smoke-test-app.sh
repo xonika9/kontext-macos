@@ -26,16 +26,6 @@ if [[ -z "$lsregister_tool" ]]; then
   lsregister_tool="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 fi
 
-read_plist_value() {
-  plutil -extract "$2" raw -expect "$3" -o - "$1"
-}
-
-require_plist_string() {
-  local plist=$1 key=$2 expected=$3 message=$4 actual
-  actual=$("$plist_buddy" -c "Print :$key" "$plist" 2>/dev/null) || fail "$message"
-  [[ "$actual" == "$expected" ]] || fail "$message: expected '$expected', got '$actual'"
-}
-
 # Ownership comes from the launch itself: the pid is this shell's child and the
 # kernel start time protects against a recycled pid during cleanup.
 process_field() {
@@ -241,107 +231,227 @@ trap 'exit 143' TERM
 plutil -lint "$info_plist"
 plutil -lint "$appex_info_plist"
 
-bundle_identifier=$("$plist_buddy" -c "Print :CFBundleIdentifier" "$info_plist")
-[[ "$bundle_identifier" == "dev.gotacat.Kontext" ]] \
-  || fail "Unexpected host CFBundleIdentifier: $bundle_identifier"
-require_plist_string "$info_plist" "CFBundleDisplayName" "Kontext" "Unexpected host CFBundleDisplayName"
-require_plist_string "$info_plist" "LSUIElement" "true" "Host Info.plist must set LSUIElement=true"
-require_plist_string "$info_plist" "LSMinimumSystemVersion" "26.0" "Host Info.plist LSMinimumSystemVersion must be 26.0"
-require_plist_string "$info_plist" "CFBundleIconFile" "Kontext.icns" "Host Info.plist must set CFBundleIconFile=Kontext.icns"
-
-python3 - "$info_plist" <<'PY'
+canonical_feed_url="$release_project_url/releases/latest/download/appcast.xml"
+python3 - "$info_plist_path" "$info_plist" "$appex_info_plist" "$canonical_feed_url" <<'PY'
+import base64
 import plistlib
+import re
 import sys
 
-with open(sys.argv[1], "rb") as handle:
-    info = plistlib.load(handle)
+source_path, host_path, appex_path, canonical_feed_url = sys.argv[1:5]
 
-url_types = info.get("CFBundleURLTypes")
+
+def fail(message):
+    print(message, file=sys.stderr)
+    sys.exit(1)
+
+
+def type_name(value):
+    return type(value).__name__
+
+
+def load_plist(path, label):
+    try:
+        with open(path, "rb") as handle:
+            data = plistlib.load(handle)
+    except Exception as error:
+        fail(f"{label} is not a valid plist: {error}")
+    if type(data) is not dict:
+        fail(f"{label} root must be a dictionary, got {type_name(data)}")
+    return data
+
+
+def require_str(plist, key, expected=None, *, label, message=None):
+    if key not in plist:
+        fail(message or f"{label} is missing string {key}")
+    value = plist[key]
+    if type(value) is not str:
+        fail(f"{label} {key} must be a string, got {type_name(value)}")
+    if expected is not None and value != expected:
+        if message:
+            fail(f"{message}: expected '{expected}', got '{value}'")
+        fail(f"Unexpected {label} {key}: expected '{expected}', got '{value}'")
+    return value
+
+
+def require_bool(plist, key, expected, *, label, message):
+    if key not in plist:
+        fail(f"{label} is missing boolean {key}")
+    value = plist[key]
+    if type(value) is not bool:
+        fail(f"{label} {key} must be a boolean, got {type_name(value)}")
+    if value is not expected:
+        fail(message)
+    return value
+
+
+def require_int(plist, key, *, label):
+    if key not in plist:
+        fail(f"{label} is missing integer {key}")
+    value = plist[key]
+    if type(value) is not int:
+        fail(f"{label} {key} must be an integer, got {type_name(value)}")
+    return value
+
+
+source_info = load_plist(source_path, "Source Info.plist")
+host_info = load_plist(host_path, "Host Info.plist")
+appex_info = load_plist(appex_path, "FinderSync Info.plist")
+
+require_str(
+    host_info, "CFBundleIdentifier", "dev.gotacat.Kontext",
+    label="Host Info.plist", message="Unexpected host CFBundleIdentifier",
+)
+require_str(
+    host_info, "CFBundleDisplayName", "Kontext",
+    label="Host Info.plist", message="Unexpected host CFBundleDisplayName",
+)
+require_str(
+    host_info, "CFBundleExecutable", "Kontext",
+    label="Host Info.plist", message="Host Info.plist must set CFBundleExecutable=Kontext",
+)
+require_str(
+    host_info, "CFBundlePackageType", "APPL",
+    label="Host Info.plist", message="Host Info.plist must set CFBundlePackageType=APPL",
+)
+require_bool(
+    host_info, "LSUIElement", True,
+    label="Host Info.plist", message="Host Info.plist must set LSUIElement=true",
+)
+require_str(
+    host_info, "LSMinimumSystemVersion", "26.0",
+    label="Host Info.plist", message="Host Info.plist LSMinimumSystemVersion must be 26.0",
+)
+require_str(
+    host_info, "CFBundleIconFile", "Kontext.icns",
+    label="Host Info.plist", message="Host Info.plist must set CFBundleIconFile=Kontext.icns",
+)
+
+url_types = host_info.get("CFBundleURLTypes")
 schemes = []
 if isinstance(url_types, list):
     for entry in url_types:
         if isinstance(entry, dict) and isinstance(entry.get("CFBundleURLSchemes"), list):
-            schemes.extend(entry["CFBundleURLSchemes"])
+            for scheme in entry["CFBundleURLSchemes"]:
+                if type(scheme) is str:
+                    schemes.append(scheme)
 if "kontext" not in schemes:
-    print("Host Info.plist CFBundleURLTypes must declare the kontext URL scheme", file=sys.stderr)
-    sys.exit(1)
+    fail("Host Info.plist CFBundleURLTypes must declare the kontext URL scheme")
+
+for plist_obj, label in ((source_info, "Source Info.plist"), (host_info, "Packaged Info.plist")):
+    feed = require_str(plist_obj, "SUFeedURL", label=label)
+    if not feed.startswith("https://"):
+        fail(f"{label} SUFeedURL must be served over HTTPS: {feed}")
+    if feed != canonical_feed_url:
+        fail(f"{label} SUFeedURL does not match canonical feed URL {canonical_feed_url}: {feed}")
+if host_info["SUFeedURL"] != source_info["SUFeedURL"]:
+    fail(f"SUFeedURL does not match Kontext-Info.plist: {host_info['SUFeedURL']}")
+
+source_key = require_str(source_info, "SUPublicEDKey", label="Source Info.plist")
+packaged_key = require_str(host_info, "SUPublicEDKey", label="Packaged Info.plist")
+key_pattern = re.compile(r"^[A-Za-z0-9+/]{43}=$")
+for key_val, label in ((packaged_key, "Packaged Info.plist"), (source_key, "Source Info.plist")):
+    if not key_pattern.match(key_val):
+        fail(f"{label} SUPublicEDKey must be a 32-byte base64 Ed25519 public key")
+    try:
+        decoded = base64.b64decode(key_val, validate=True)
+    except Exception:
+        fail(f"{label} SUPublicEDKey is not valid base64")
+    if len(decoded) != 32:
+        fail(f"{label} SUPublicEDKey must decode to exactly 32 bytes, got {len(decoded)}")
+if packaged_key != source_key:
+    fail("SUPublicEDKey does not match Kontext-Info.plist")
+
+require_bool(
+    source_info, "SUEnableAutomaticChecks", True,
+    label="Source Info.plist",
+    message="Source Info.plist must enable SUEnableAutomaticChecks",
+)
+require_bool(
+    host_info, "SUEnableAutomaticChecks", True,
+    label="Packaged Info.plist",
+    message="SUEnableAutomaticChecks must be true so automatic update checks stay enabled",
+)
+
+require_bool(
+    source_info, "SUAutomaticallyUpdate", False,
+    label="Source Info.plist",
+    message="Source Info.plist must disable SUAutomaticallyUpdate so the user confirms installation",
+)
+require_bool(
+    host_info, "SUAutomaticallyUpdate", False,
+    label="Packaged Info.plist",
+    message="SUAutomaticallyUpdate must be false so the user confirms installation",
+)
+
+for plist_obj, label in ((source_info, "Source Info.plist"), (host_info, "Packaged Info.plist")):
+    interval = require_int(plist_obj, "SUScheduledCheckInterval", label=label)
+    if interval <= 0:
+        fail(f"{label} SUScheduledCheckInterval must be a positive integer: {interval}")
+    if interval != 86400:
+        fail(f"{label} SUScheduledCheckInterval does not match required 86400: {interval}")
+
+source_short_version = require_str(source_info, "CFBundleShortVersionString", label="Source Info.plist")
+source_bundle_version = require_str(source_info, "CFBundleVersion", label="Source Info.plist")
+
+require_str(
+    host_info, "CFBundleShortVersionString", source_short_version,
+    label="Host Info.plist",
+    message="Host CFBundleShortVersionString does not match Kontext-Info.plist",
+)
+require_str(
+    host_info, "CFBundleVersion", source_bundle_version,
+    label="Host Info.plist",
+    message="Host CFBundleVersion does not match Kontext-Info.plist",
+)
+
+require_str(
+    appex_info, "CFBundleIdentifier", "dev.gotacat.Kontext.FinderSync",
+    label="FinderSync Info.plist",
+    message="Unexpected FinderSync CFBundleIdentifier",
+)
+require_str(
+    appex_info, "CFBundleExecutable", "KontextFinderSync",
+    label="FinderSync Info.plist",
+    message="FinderSync Info.plist must set CFBundleExecutable to KontextFinderSync",
+)
+require_str(
+    appex_info, "CFBundlePackageType", "XPC!",
+    label="FinderSync Info.plist",
+    message="FinderSync Info.plist must set CFBundlePackageType to XPC!",
+)
+ns_extension = appex_info.get("NSExtension")
+if type(ns_extension) is not dict:
+    fail(f"FinderSync Info.plist NSExtension must be a dict, got {type_name(ns_extension)}")
+require_str(
+    ns_extension, "NSExtensionPointIdentifier", "com.apple.FinderSync",
+    label="FinderSync Info.plist NSExtension",
+    message="FinderSync Info.plist must set NSExtensionPointIdentifier to com.apple.FinderSync",
+)
+require_str(
+    ns_extension, "NSExtensionPrincipalClass", "KontextFinderSync",
+    label="FinderSync Info.plist NSExtension",
+    message="FinderSync Info.plist must set NSExtensionPrincipalClass to KontextFinderSync",
+)
+require_str(
+    appex_info, "LSMinimumSystemVersion", "26.0",
+    label="FinderSync Info.plist",
+    message="FinderSync Info.plist LSMinimumSystemVersion must be 26.0",
+)
+require_str(
+    appex_info, "CFBundleShortVersionString", source_short_version,
+    label="FinderSync Info.plist",
+    message="FinderSync CFBundleShortVersionString does not match host",
+)
+require_str(
+    appex_info, "CFBundleVersion", source_bundle_version,
+    label="FinderSync Info.plist",
+    message="FinderSync CFBundleVersion does not match host",
+)
 PY
 
-packaged_feed_url=$(read_plist_value "$info_plist" SUFeedURL string) \
-  || fail "Packaged Info.plist is missing string SUFeedURL"
-[[ "$packaged_feed_url" == https://* ]] \
-  || fail "SUFeedURL must be served over HTTPS: $packaged_feed_url"
-[[ "$packaged_feed_url" == "$feed_url" ]] \
-  || fail "SUFeedURL does not match Kontext-Info.plist: $packaged_feed_url"
-
-packaged_public_key=$(read_plist_value "$info_plist" SUPublicEDKey string) \
-  || fail "Packaged Info.plist is missing string SUPublicEDKey"
-[[ "$packaged_public_key" =~ '^[A-Za-z0-9+/]{43}=$' ]] \
-  || fail "SUPublicEDKey must be a 32-byte base64 Ed25519 public key"
-key_byte_count=$(print -rn -- "$packaged_public_key" | base64 -D 2>/dev/null | wc -c) \
-  || fail "SUPublicEDKey is not valid base64"
-key_byte_count=${key_byte_count//[[:space:]]/}
-[[ "$key_byte_count" == "32" ]] \
-  || fail "SUPublicEDKey must decode to exactly 32 bytes, got $key_byte_count"
-[[ "$packaged_public_key" == "$public_ed_key" ]] \
-  || fail "SUPublicEDKey does not match Kontext-Info.plist"
-
-source_auto_checks=$(read_plist_value "$info_plist_path" SUEnableAutomaticChecks bool) \
-  || fail "Source Info.plist is missing boolean SUEnableAutomaticChecks"
-[[ "$source_auto_checks" == "true" ]] \
-  || fail "Source Info.plist must enable SUEnableAutomaticChecks"
-packaged_auto_checks=$(read_plist_value "$info_plist" SUEnableAutomaticChecks bool) \
-  || fail "Packaged Info.plist is missing boolean SUEnableAutomaticChecks"
-[[ "$packaged_auto_checks" == "true" ]] \
-  || fail "SUEnableAutomaticChecks must be true so automatic update checks stay enabled"
-[[ "$packaged_auto_checks" == "$source_auto_checks" ]] \
-  || fail "SUEnableAutomaticChecks does not match Kontext-Info.plist"
-
-source_auto_update=$(read_plist_value "$info_plist_path" SUAutomaticallyUpdate bool) \
-  || fail "Source Info.plist is missing boolean SUAutomaticallyUpdate"
-[[ "$source_auto_update" == "false" ]] \
-  || fail "Source Info.plist must disable SUAutomaticallyUpdate so the user confirms installation"
-packaged_auto_update=$(read_plist_value "$info_plist" SUAutomaticallyUpdate bool) \
-  || fail "Packaged Info.plist is missing boolean SUAutomaticallyUpdate"
-[[ "$packaged_auto_update" == "false" ]] \
-  || fail "SUAutomaticallyUpdate must be false so the user confirms installation"
-[[ "$packaged_auto_update" == "$source_auto_update" ]] \
-  || fail "SUAutomaticallyUpdate does not match Kontext-Info.plist"
-
-source_check_interval=$(read_plist_value "$info_plist_path" SUScheduledCheckInterval integer) \
-  || fail "Source Info.plist is missing integer SUScheduledCheckInterval"
-[[ "$source_check_interval" =~ '^[0-9]+$' && "$source_check_interval" -gt 0 ]] \
-  || fail "Source Info.plist SUScheduledCheckInterval must be a positive integer: $source_check_interval"
-packaged_check_interval=$(read_plist_value "$info_plist" SUScheduledCheckInterval integer) \
-  || fail "Packaged Info.plist is missing integer SUScheduledCheckInterval"
-[[ "$packaged_check_interval" =~ '^[0-9]+$' ]] \
-  || fail "SUScheduledCheckInterval must be a positive integer: $packaged_check_interval"
-(( packaged_check_interval > 0 )) \
-  || fail "SUScheduledCheckInterval must be a positive integer: $packaged_check_interval"
-[[ "$packaged_check_interval" == "$source_check_interval" ]] \
-  || fail "SUScheduledCheckInterval does not match Kontext-Info.plist: $packaged_check_interval"
-
-require_plist_string "$info_plist" "CFBundleShortVersionString" "$display_version" \
-  "Host CFBundleShortVersionString does not match Kontext-Info.plist"
-require_plist_string "$info_plist" "CFBundleVersion" "$canonical_version" \
-  "Host CFBundleVersion does not match Kontext-Info.plist"
-
-appex_bundle_identifier=$("$plist_buddy" -c "Print :CFBundleIdentifier" "$appex_info_plist")
-[[ "$appex_bundle_identifier" == "dev.gotacat.Kontext.FinderSync" ]] \
-  || fail "Unexpected FinderSync CFBundleIdentifier: $appex_bundle_identifier"
-require_plist_string "$appex_info_plist" "CFBundlePackageType" "XPC!" \
-  "FinderSync Info.plist must set CFBundlePackageType to XPC!"
-require_plist_string "$appex_info_plist" "NSExtension:NSExtensionPointIdentifier" "com.apple.FinderSync" \
-  "FinderSync Info.plist must set NSExtensionPointIdentifier to com.apple.FinderSync"
-require_plist_string "$appex_info_plist" "NSExtension:NSExtensionPrincipalClass" "KontextFinderSync" \
-  "FinderSync Info.plist must set NSExtensionPrincipalClass to KontextFinderSync"
-require_plist_string "$appex_info_plist" "LSMinimumSystemVersion" "26.0" \
-  "FinderSync Info.plist LSMinimumSystemVersion must be 26.0"
-
-require_plist_string "$appex_info_plist" "CFBundleShortVersionString" "$display_version" \
-  "FinderSync CFBundleShortVersionString does not match host"
-require_plist_string "$appex_info_plist" "CFBundleVersion" "$canonical_version" \
-  "FinderSync CFBundleVersion does not match host"
+bundle_identifier="dev.gotacat.Kontext"
+appex_bundle_identifier="dev.gotacat.Kontext.FinderSync"
 
 compare_resources "$resources_dir" "Host" Kontext.icns ru.lproj en.lproj
 compare_resources "$appex_resources_dir" "FinderSync" ru.lproj en.lproj
