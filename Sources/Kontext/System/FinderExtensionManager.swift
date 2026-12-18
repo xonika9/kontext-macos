@@ -37,7 +37,13 @@ struct SystemProcessRunner: ProcessRunning {
 }
 
 enum FinderExtensionManagerError: Error, Equatable, Sendable, LocalizedError {
-    case commandFailed(executablePath: String, arguments: [String], exitCode: Int32)
+    enum Step: Equatable, Sendable {
+        case registerAppBundle
+        case addExtension
+        case enableExtension
+    }
+
+    case commandFailed(step: Step, exitCode: Int32)
 
     var errorDescription: String? {
         appLocalized(
@@ -128,14 +134,17 @@ final class FinderExtensionManager: @unchecked Sendable {
         )
 
         try runChecked(
+            step: .registerAppBundle,
             executablePath: Self.lsregisterPath,
             arguments: ["-f", bundleURL.path]
         )
         try runChecked(
+            step: .addExtension,
             executablePath: Self.pluginkitPath,
             arguments: ["-a", appexURL.path]
         )
         try runChecked(
+            step: .enableExtension,
             executablePath: Self.pluginkitPath,
             arguments: ["-e", "use", "-i", extensionBundleIdentifier]
         )
@@ -178,12 +187,15 @@ final class FinderExtensionManager: @unchecked Sendable {
         _ = NSWorkspace.shared.open(Self.loginItemsSettingsURL)
     }
 
-    private func runChecked(executablePath: String, arguments: [String]) throws {
+    private func runChecked(
+        step: FinderExtensionManagerError.Step,
+        executablePath: String,
+        arguments: [String]
+    ) throws {
         let result = try runner.run(executablePath: executablePath, arguments: arguments)
         guard result.exitCode == 0 else {
             throw FinderExtensionManagerError.commandFailed(
-                executablePath: executablePath,
-                arguments: arguments,
+                step: step,
                 exitCode: result.exitCode
             )
         }
