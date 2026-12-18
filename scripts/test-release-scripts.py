@@ -854,6 +854,204 @@ print -r -- fixture-disk-image > "$dmg_path"
                 self.assertIn("arm64", result.stderr)
                 self.assertIn("x86_64", result.stderr)
 
+    def test_bundle_rejects_nested_lipo_failures_and_non_exact_arm64(self):
+        app = self.new_bundle("nested-lipo")
+        fake_bin = self.root / "fake-lipo-bin"
+        fake_bin.mkdir()
+        self.write_executable(fake_bin / "lipo", '''#!/bin/sh
+if [ "$1" = "-archs" ]; then
+  case "$2" in
+    */Versions/B/Sparkle)
+      case "$FAKE_LIPO_MODE" in
+        empty) exit 0 ;;
+        error) exit 1 ;;
+        *) printf '%s\\n' "$FAKE_LIPO_MODE"; exit 0 ;;
+      esac
+      ;;
+  esac
+fi
+exec /usr/bin/lipo "$@"
+''')
+        base_env = dict(
+            os.environ,
+            KONTEXT_SMOKE_STATIC_ONLY="1",
+            PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+        )
+        for mode, expected in (
+            ("empty", "empty architecture list"),
+            ("error", "Could not inspect Mach-O architectures"),
+            ("arm64e", "arm64e"),
+            ("x86_64", "x86_64"),
+            ("arm64 x86_64", "arm64 x86_64"),
+        ):
+            with self.subTest(mode=mode):
+                result = self.run_script(
+                    "smoke-test-app.sh", app,
+                    env=dict(base_env, FAKE_LIPO_MODE=mode),
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("Static checks passed", result.stdout)
+                self.assertIn(expected, result.stderr)
+
+        with self.subTest(mode="arm64"):
+            result = self.run_script(
+                "smoke-test-app.sh", app,
+                env=dict(base_env, FAKE_LIPO_MODE="arm64"),
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Static checks passed", result.stdout)
+
+    def test_bundle_rejects_special_files_and_unreadable_entries(self):
+        with self.subTest(case="fifo"):
+            app = self.new_bundle("fifo-bundle")
+            fifo_path = app / "Contents/Frameworks/Sparkle.framework/Versions/B/Resources/pipe.fifo"
+            os.mkfifo(fifo_path)
+            started = time.monotonic()
+            result = self.run_static_smoke(app)
+            elapsed = time.monotonic() - started
+            self.assertNotEqual(result.returncode, 0)
+            self.assertLess(elapsed, 5.0)
+            self.assertIn("special file", result.stderr)
+
+        with self.subTest(case="unreadable-file"):
+            app = self.new_bundle("unreadable-file")
+            secret_file = app / "Contents/Frameworks/Sparkle.framework/Versions/B/Resources/locked.dat"
+            secret_file.write_bytes(b"data")
+            secret_file.chmod(0o000)
+            self.addCleanup(secret_file.chmod, 0o644)
+            result = self.run_static_smoke(app)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Could not read bundle file header", result.stderr)
+
+        with self.subTest(case="unreadable-dir"):
+            app = self.new_bundle("unreadable-dir")
+            locked_dir = app / "Contents/Frameworks/Sparkle.framework/Versions/B/Resources/locked"
+            locked_dir.mkdir()
+            (locked_dir / "hidden.bin").write_bytes(b"data")
+            locked_dir.chmod(0o000)
+            self.addCleanup(locked_dir.chmod, 0o755)
+            result = self.run_static_smoke(app)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Could not traverse bundle directory", result.stderr)
+
+    def prepare_package_fixture(self, universal_sparkle=False):
+        host_resources = self.root / "Sources/Kontext/Resources"
+        (host_resources / "Kontext.icns").write_bytes(b"fixture icon\n")
+        for language in ("ru", "en"):
+            lang_dir = host_resources / f"{language}.lproj"
+            lang_dir.mkdir(exist_ok=True)
+            (lang_dir / "Localizable.strings").write_text('"key" = "value";\n')
+
+        ext_resources = self.root / "Sources/KontextFinderSync/Resources"
+        for language in ("ru", "en"):
+            lang_dir = ext_resources / f"{language}.lproj"
+            lang_dir.mkdir(exist_ok=True)
+            (lang_dir / "Localizable.strings").write_text('"key" = "value";\n')
+
+        bin_dir = self.root / "fake-release-bin"
+        if bin_dir.exists():
+            shutil.rmtree(bin_dir)
+        bin_dir.mkdir()
+        shutil.copyfile(self.stub_binaries["arm64"], bin_dir / "Kontext")
+        (bin_dir / "Kontext").chmod(0o755)
+        shutil.copyfile(self.stub_binaries["appex"], bin_dir / "KontextFinderSync")
+        (bin_dir / "KontextFinderSync").chmod(0o755)
+
+        framework = bin_dir / "Sparkle.framework"
+        (framework / "Versions/B/Resources").mkdir(parents=True)
+        sparkle_bin = framework / "Versions/B/Sparkle"
+        if universal_sparkle:
+            subprocess.run(
+                [
+                    "lipo", "-create",
+                    str(self.stub_binaries["arm64"]),
+                    str(self.stub_binaries["x86_64"]),
+                    "-output", str(sparkle_bin),
+                ],
+                check=True, capture_output=True, timeout=10,
+            )
+        else:
+            shutil.copyfile(self.stub_binaries["arm64"], sparkle_bin)
+        sparkle_bin.chmod(0o755)
+        autoupdate = framework / "Versions/B/Autoupdate"
+        shutil.copyfile(self.stub_binaries["arm64"], autoupdate)
+        autoupdate.chmod(0o755)
+        (framework / "Versions/Current").symlink_to("B")
+        (framework / "Sparkle").symlink_to("Versions/Current/Sparkle")
+        (framework / "Resources").symlink_to("Versions/Current/Resources")
+        (framework / "Autoupdate").symlink_to("Versions/Current/Autoupdate")
+        (framework / "Versions/B/Resources/Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": "fixture.Sparkle",
+            "CFBundleExecutable": "Sparkle",
+            "CFBundlePackageType": "FMWK",
+            "CFBundleShortVersionString": "1.0",
+            "CFBundleVersion": "1",
+        }))
+
+        fake_bin = self.root / "fake-package-bin"
+        fake_bin.mkdir(exist_ok=True)
+        self.write_executable(fake_bin / "swift", f'''#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "--show-bin-path" ]; then
+    printf '%s\\n' '{bin_dir}'
+    exit 0
+  fi
+done
+exit 0
+''')
+        return bin_dir, framework, fake_bin
+
+    def test_package_app_fails_closed_on_sparkle_macho_and_special_files(self):
+        _, framework, fake_bin = self.prepare_package_fixture(universal_sparkle=True)
+        env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"])
+
+        with self.subTest(case="universal-sparkle-thinned-cleanly"):
+            result = self.run_script("package-app.sh", env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Packaged ", result.stdout)
+
+        with self.subTest(case="fifo-in-sparkle"):
+            fifo_path = framework / "Versions/B/Resources/pipe.fifo"
+            os.mkfifo(fifo_path)
+            try:
+                started = time.monotonic()
+                result = self.run_script("package-app.sh", env=env)
+                elapsed = time.monotonic() - started
+                self.assertNotEqual(result.returncode, 0)
+                self.assertLess(elapsed, 5.0)
+                self.assertIn("special file", result.stderr)
+            finally:
+                fifo_path.unlink(missing_ok=True)
+
+        self.write_executable(fake_bin / "lipo", '''#!/bin/sh
+if [ "$1" = "-archs" ]; then
+  case "$2" in
+    */Versions/B/Sparkle)
+      case "$FAKE_LIPO_MODE" in
+        empty) exit 0 ;;
+        error) exit 1 ;;
+        *) printf '%s\\n' "$FAKE_LIPO_MODE"; exit 0 ;;
+      esac
+      ;;
+  esac
+fi
+exec /usr/bin/lipo "$@"
+''')
+        for mode, expected in (
+            ("empty", "empty architecture list"),
+            ("error", "Could not inspect Mach-O architectures"),
+            ("arm64e", "arm64e"),
+            ("x86_64", "x86_64"),
+            ("arm64e x86_64", "No arm64 slice"),
+        ):
+            with self.subTest(lipo_mode=mode):
+                result = self.run_script(
+                    "package-app.sh",
+                    env=dict(env, FAKE_LIPO_MODE=mode),
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+
     def test_bundle_rejects_broken_or_unsafe_symlinks(self):
         outside = self.root / "outside-target"
         outside.write_text("outside\n")

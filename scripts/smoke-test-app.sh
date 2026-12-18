@@ -369,6 +369,7 @@ appex_architectures=$(lipo -archs "$appex_executable" 2>/dev/null) \
 macho_candidates_file=$(mktemp "${TMPDIR:-/tmp}/kontext-macho.XXXXXX")
 python3 - "$target_app_path" "$executable" "$appex_executable" "$macho_candidates_file" <<'PY' || exit 1
 import os
+import stat
 import sys
 
 app_path, host_exec, appex_exec, output_path = sys.argv[1:5]
@@ -396,6 +397,12 @@ def reject(message):
     sys.exit(1)
 
 
+def on_walk_error(error):
+    failed_path = getattr(error, "filename", None) or app_path
+    rel = os.path.relpath(failed_path, app_path)
+    reject(f"Could not traverse bundle directory {rel}: {error}")
+
+
 def check_entry(path, relative, is_dir, is_link):
     parts = relative.split("/")
     for component in parts:
@@ -419,23 +426,48 @@ def check_entry(path, relative, is_dir, is_link):
 
 
 macho_paths = []
-for root, dirs, files in os.walk(app_path, followlinks=False):
+for root, dirs, files in os.walk(app_path, followlinks=False, onerror=on_walk_error):
     for name in sorted(dirs):
         full = os.path.join(root, name)
         rel = os.path.relpath(full, app_path)
-        check_entry(full, rel, is_dir=True, is_link=os.path.islink(full))
+        try:
+            entry_stat = os.lstat(full)
+        except OSError as error:
+            reject(f"Could not stat bundle entry {rel}: {error}")
+        mode = entry_stat.st_mode
+        is_link = stat.S_ISLNK(mode)
+        check_entry(full, rel, is_dir=True, is_link=is_link)
+        if not is_link and not stat.S_ISDIR(mode):
+            reject(f"Bundle contains unexpected special file: {rel}")
     for name in sorted(files):
         full = os.path.join(root, name)
         rel = os.path.relpath(full, app_path)
-        is_link = os.path.islink(full)
-        check_entry(full, rel, is_dir=False, is_link=is_link)
-        if is_link or os.path.realpath(full) in skip_execs:
-            continue
         try:
-            with open(full, "rb") as handle:
-                magic = handle.read(4)
-        except OSError:
+            entry_stat = os.lstat(full)
+        except OSError as error:
+            reject(f"Could not stat bundle entry {rel}: {error}")
+        mode = entry_stat.st_mode
+        is_link = stat.S_ISLNK(mode)
+        check_entry(full, rel, is_dir=False, is_link=is_link)
+        if is_link:
             continue
+        if not stat.S_ISREG(mode):
+            reject(f"Bundle contains unexpected special file: {rel}")
+        if os.path.realpath(full) in skip_execs:
+            continue
+        fd = None
+        try:
+            fd = os.open(full, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                reject(f"Bundle contains unexpected special file: {rel}")
+            with os.fdopen(fd, "rb") as handle:
+                fd = None
+                magic = handle.read(4)
+        except OSError as error:
+            reject(f"Could not read bundle file header {rel}: {error}")
+        finally:
+            if fd is not None:
+                os.close(fd)
         if magic in MACHO_MAGICS:
             macho_paths.append(full)
 
@@ -445,10 +477,13 @@ with open(output_path, "wb") as handle:
 PY
 
 while IFS= read -r -d '' binary; do
-  architectures=$(lipo -archs "$binary" 2>/dev/null) || continue
-  [[ -n "$architectures" ]] || continue
+  relative_binary=${binary#"$target_app_path"/}
+  architectures=$(lipo -archs "$binary" 2>/dev/null) \
+    || fail "Could not inspect Mach-O architectures for bundle binary: $relative_binary"
+  [[ -n "$architectures" ]] \
+    || fail "lipo returned empty architecture list for bundle binary: $relative_binary"
   [[ "$architectures" == "arm64" ]] \
-    || fail "Bundle binary must be arm64 only: ${binary#"$target_app_path"/} ($architectures)"
+    || fail "Bundle binary must be arm64 only: $relative_binary ($architectures)"
 done < "$macho_candidates_file"
 rm -f "$macho_candidates_file"
 macho_candidates_file=
