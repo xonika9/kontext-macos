@@ -465,6 +465,11 @@ python3 - "$entitlements_file" <<'PY'
 import plistlib
 import sys
 
+sandbox_key = "com.apple.security.app-sandbox"
+exception_key = "com.apple.security.temporary-exception.files.home-relative-path.read-only"
+required_path = "/Library/Application Support/Kontext/"
+expected_keys = {sandbox_key, exception_key}
+
 try:
     with open(sys.argv[1], "rb") as handle:
         entitlements = plistlib.load(handle)
@@ -472,17 +477,41 @@ except Exception as error:
     print(f"FinderSync extension entitlements are not a valid plist: {error}", file=sys.stderr)
     sys.exit(1)
 
-if entitlements.get("com.apple.security.app-sandbox") is not True:
-    print("FinderSync extension must enable com.apple.security.app-sandbox", file=sys.stderr)
+if not isinstance(entitlements, dict):
+    print(
+        "FinderSync extension entitlements must be a plist dictionary, "
+        f"got {type(entitlements).__name__}",
+        file=sys.stderr,
+    )
     sys.exit(1)
 
-exception_key = "com.apple.security.temporary-exception.files.home-relative-path.read-only"
-required_path = "/Library/Application Support/Kontext/"
-allowed_paths = entitlements.get(exception_key)
-if not isinstance(allowed_paths, list) or required_path not in allowed_paths:
+unexpected_keys = sorted(set(entitlements.keys()) - expected_keys)
+if unexpected_keys:
     print(
-        "FinderSync extension entitlements must include "
-        f"{exception_key} for {required_path}",
+        "FinderSync extension entitlements contain unexpected keys: "
+        + ", ".join(unexpected_keys),
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+sandbox_value = entitlements.get(sandbox_key)
+if type(sandbox_value) is not bool or sandbox_value is not True:
+    print(
+        f"FinderSync extension entitlements must set {sandbox_key} to boolean true",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+allowed_paths = entitlements.get(exception_key)
+if (
+    type(allowed_paths) is not list
+    or len(allowed_paths) != 1
+    or type(allowed_paths[0]) is not str
+    or allowed_paths[0] != required_path
+):
+    print(
+        "FinderSync extension entitlements must set "
+        f"{exception_key} to a single-item string array containing only {required_path}",
         file=sys.stderr,
     )
     sys.exit(1)

@@ -1071,6 +1071,97 @@ print -r -- fixture-disk-image > "$dmg_path"
                 for message in messages:
                     self.assertIn(message, result.stderr)
 
+    def test_bundle_rejects_extra_or_mistyped_entitlements(self):
+        variants = (
+            (
+                "second-read-only-path",
+                {
+                    "com.apple.security.app-sandbox": True,
+                    "com.apple.security.temporary-exception.files.home-relative-path.read-only": [
+                        "/Library/Application Support/Kontext/",
+                        "/Library/Preferences/",
+                    ],
+                },
+                (
+                    "entitlements",
+                    "temporary-exception.files.home-relative-path.read-only",
+                    "single-item string array",
+                ),
+            ),
+            (
+                "read-write-entitlement",
+                {
+                    "com.apple.security.app-sandbox": True,
+                    "com.apple.security.temporary-exception.files.home-relative-path.read-only": [
+                        "/Library/Application Support/Kontext/",
+                    ],
+                    "com.apple.security.temporary-exception.files.home-relative-path.read-write": [
+                        "/Library/Application Support/Kontext/",
+                    ],
+                },
+                (
+                    "entitlements",
+                    "unexpected keys",
+                    "com.apple.security.temporary-exception.files.home-relative-path.read-write",
+                ),
+            ),
+            (
+                "network-client-entitlement",
+                {
+                    "com.apple.security.app-sandbox": True,
+                    "com.apple.security.temporary-exception.files.home-relative-path.read-only": [
+                        "/Library/Application Support/Kontext/",
+                    ],
+                    "com.apple.security.network.client": True,
+                },
+                (
+                    "entitlements",
+                    "unexpected keys",
+                    "com.apple.security.network.client",
+                ),
+            ),
+            (
+                "exception-wrong-type-string",
+                {
+                    "com.apple.security.app-sandbox": True,
+                    "com.apple.security.temporary-exception.files.home-relative-path.read-only": (
+                        "/Library/Application Support/Kontext/"
+                    ),
+                },
+                (
+                    "entitlements",
+                    "temporary-exception.files.home-relative-path.read-only",
+                    "single-item string array",
+                ),
+            ),
+            (
+                "sandbox-wrong-type-string",
+                {
+                    "com.apple.security.app-sandbox": "true",
+                    "com.apple.security.temporary-exception.files.home-relative-path.read-only": [
+                        "/Library/Application Support/Kontext/",
+                    ],
+                },
+                (
+                    "entitlements",
+                    "com.apple.security.app-sandbox",
+                    "boolean true",
+                ),
+            ),
+        )
+        for name, entitlements, messages in variants:
+            with self.subTest(case=name):
+                app = self.new_bundle(f"entitlements-{name}")
+                path = self.root / f"entitlements-{name}.plist"
+                path.write_bytes(plistlib.dumps(entitlements))
+                self.sign_appex(app, entitlements_path=path)
+                self.run_codesign("--force", "--sign", "-", "--timestamp=none", app)
+                result = self.run_static_smoke(app)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("Static checks passed", result.stdout)
+                for message in messages:
+                    self.assertIn(message, result.stderr)
+
     def test_varied_xml_formatting_and_checksum_order_pass_in_both_modes(self):
         for mode, directory, arguments in self.artifact_modes():
             length = (directory / self.dmg_name).stat().st_size
