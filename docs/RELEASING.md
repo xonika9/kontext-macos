@@ -57,11 +57,15 @@ the extension and overwrite its entitlements. The script finishes with
 `codesign --verify --deep --strict` and the static bundle checks.
 
 `scripts/smoke-test-app.sh` runs the static checks by default and then launches
-the packaged copy. It verifies that a second copy exits, sends authenticated
-`kontext://run` commands that create `Untitled.md` and `Untitled 2.md` and
-rejects a bad token, and registers the extension with `pluginkit` before
-unregistering it again on exit. `KONTEXT_SMOKE_STATIC_ONLY=1` stops after the
-static checks without launching anything:
+the packaged copy. It verifies that a second copy exits, checks that `ipc.token`
+is an owned `0600` regular file, dispatches authenticated `kontext://run`
+commands directly to the tested bundle over stdin (never passing the token in
+process arguments) to create `Untitled.md` and `Untitled 2.md` and reject a bad
+token, and registers the extension with `pluginkit` before unregistering it
+again on exit. Full launch mode refuses to run against an installed
+`/Applications/Kontext.app` or `~/Applications/Kontext.app` so cleanup cannot
+unregister an installed copy; `KONTEXT_SMOKE_STATIC_ONLY=1` stops after the
+static checks without launching anything and still works on installed copies:
 
 ```sh
 KONTEXT_SMOKE_STATIC_ONLY=1 scripts/smoke-test-app.sh dist/Kontext.app
