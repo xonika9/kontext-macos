@@ -287,16 +287,10 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
         }
     }
 
-    private static func vsCodeApplicationURL() -> URL? {
-        if let url = NSWorkspace.shared.urlForApplication(
-            withBundleIdentifier: KontextConstants.vsCodeBundleIdentifier
-        ) {
-            return url
-        }
-        guard FileManager.default.fileExists(atPath: KontextConstants.vsCodeFallbackApplicationPath) else {
-            return nil
-        }
-        return URL(fileURLWithPath: KontextConstants.vsCodeFallbackApplicationPath, isDirectory: true)
+    private static func vsCodeApplicationURL(
+        discovery: VSCodeDiscovery = VSCodeDiscovery()
+    ) -> URL? {
+        discovery.locateApplication()
     }
 
     private func vsCodeMenuImage(for appURL: URL) -> NSImage {

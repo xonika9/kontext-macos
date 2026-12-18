@@ -1,4 +1,3 @@
-import AppKit
 import Foundation
 import KontextCore
 
@@ -13,26 +12,16 @@ extension VSCodeLocating {
     }
 }
 
-struct VSCodeLocator: VSCodeLocating, @unchecked Sendable {
-    static let fallbackApplicationURL = URL(
-        fileURLWithPath: KontextConstants.vsCodeFallbackApplicationPath,
-        isDirectory: true
-    )
+struct VSCodeLocator: VSCodeLocating, Sendable {
+    static let fallbackApplicationURL = VSCodeDiscovery.defaultFallbackApplicationURL
 
-    private let fileManager: FileManager
+    private let discovery: VSCodeDiscovery
 
-    init(fileManager: FileManager = .default) {
-        self.fileManager = fileManager
+    init(discovery: VSCodeDiscovery = VSCodeDiscovery()) {
+        self.discovery = discovery
     }
 
     func locateVSCode() -> URL? {
-        if let url = NSWorkspace.shared.urlForApplication(
-            withBundleIdentifier: KontextConstants.vsCodeBundleIdentifier
-        ) {
-            return url
-        }
-        return fileManager.fileExists(atPath: Self.fallbackApplicationURL.path)
-            ? Self.fallbackApplicationURL
-            : nil
+        discovery.locateApplication()
     }
 }
