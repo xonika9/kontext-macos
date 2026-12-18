@@ -170,7 +170,7 @@ final class SettingsViewModelTests: XCTestCase {
         await model.waitForExtensionStatusRefresh()
 
         XCTAssertEqual(model.extensionStatus, .disabled)
-        XCTAssertEqual(model.extensionErrorMessage, "Registration failed")
+        XCTAssertEqual(model.extensionErrorMessage, "Couldn't register the Finder extension.")
 
         fixture.extensionManager.registerError = nil
         fixture.extensionManager.statusAfterRegister = .enabled
@@ -206,7 +206,7 @@ final class SettingsViewModelTests: XCTestCase {
         await coalescedTask.value
         await model.waitForExtensionStatusRefresh()
 
-        XCTAssertEqual(model.extensionErrorMessage, "Reload failed")
+        XCTAssertEqual(model.extensionErrorMessage, "Couldn't register the Finder extension.")
         XCTAssertEqual(model.extensionStatus, .disabled)
     }
 
@@ -253,7 +253,7 @@ final class SettingsViewModelTests: XCTestCase {
         model.setLaunchAtLogin(true)
 
         XCTAssertFalse(model.launchAtLogin)
-        XCTAssertEqual(model.loginItemErrorMessage, "Login item failed")
+        XCTAssertEqual(model.loginItemErrorMessage, "Couldn't enable launch at login.")
         XCTAssertEqual(fixture.loginItemService.registerCount, 1)
 
         fixture.loginItemService.registerError = nil
@@ -283,7 +283,7 @@ final class SettingsViewModelTests: XCTestCase {
         model.setLaunchAtLogin(false)
 
         XCTAssertTrue(model.launchAtLogin)
-        XCTAssertEqual(model.loginItemErrorMessage, "Couldn't disable")
+        XCTAssertEqual(model.loginItemErrorMessage, "Couldn't disable launch at login.")
     }
 
     func testApprovalStateIsExposedAndSettingsOpenRequested() throws {
@@ -296,6 +296,88 @@ final class SettingsViewModelTests: XCTestCase {
 
         model.openLoginItemSettings()
         XCTAssertEqual(fixture.loginItemService.openSettingsCallCount, 1)
+    }
+
+    func testExternalErrorsDoNotLeakPathMarkersIntoSettingsUI() async throws {
+        let pathMarker = "/Users/synthetic-user/Library/LaunchAgents/dev.gotacat.Kontext.plist"
+        let leakedError = StubError(message: "Operation failed at \(pathMarker)")
+
+        let fixture = try makeFixture()
+        fixture.extensionManager.status = .disabled
+        fixture.extensionManager.registerError = leakedError
+        let model = fixture.makeModel()
+        await model.waitForExtensionStatusRefresh()
+
+        model.reloadExtension()
+        await model.waitForExtensionStatusRefresh()
+        let extensionError = try XCTUnwrap(model.extensionErrorMessage)
+        XCTAssertFalse(extensionError.contains(pathMarker))
+        XCTAssertEqual(extensionError, "Couldn't register the Finder extension.")
+
+        fixture.extensionManager.registerError = nil
+        fixture.extensionManager.statusAfterRegister = .enabled
+        model.reloadExtension()
+        await model.waitForExtensionStatusRefresh()
+        XCTAssertNil(model.extensionErrorMessage)
+
+        fixture.loginItemService.registerError = leakedError
+        model.setLaunchAtLogin(true)
+        let enableError = try XCTUnwrap(model.loginItemErrorMessage)
+        XCTAssertFalse(enableError.contains(pathMarker))
+        XCTAssertEqual(enableError, "Couldn't enable launch at login.")
+
+        fixture.loginItemService.registerError = nil
+        model.setLaunchAtLogin(true)
+        XCTAssertNil(model.loginItemErrorMessage)
+        XCTAssertTrue(model.launchAtLogin)
+
+        fixture.loginItemService.unregisterError = leakedError
+        model.setLaunchAtLogin(false)
+        let disableError = try XCTUnwrap(model.loginItemErrorMessage)
+        XCTAssertFalse(disableError.contains(pathMarker))
+        XCTAssertEqual(disableError, "Couldn't disable launch at login.")
+        XCTAssertNotEqual(enableError, disableError)
+
+        fixture.loginItemService.unregisterError = nil
+        model.setLaunchAtLogin(false)
+        XCTAssertNil(model.loginItemErrorMessage)
+        XCTAssertFalse(model.launchAtLogin)
+    }
+
+    func testKnownLoginItemErrorsPreserveDistinctGuidanceAndClearOnSuccess() throws {
+        let fixture = try makeFixture()
+        let model = fixture.makeModel()
+
+        fixture.loginItemService.registerError = LoginItemError.applicationMustBeInstalled
+        model.setLaunchAtLogin(true)
+        let installMessage = try XCTUnwrap(model.loginItemErrorMessage)
+        XCTAssertEqual(
+            installMessage,
+            "Move Kontext to the Applications folder and open it from there."
+        )
+
+        fixture.loginItemService.registerError = LoginItemError.foreignLaunchAgent
+        model.setLaunchAtLogin(true)
+        let conflictMessage = try XCTUnwrap(model.loginItemErrorMessage)
+        XCTAssertEqual(
+            conflictMessage,
+            "The login item file is already owned by another application."
+        )
+
+        XCTAssertEqual(
+            Set([
+                installMessage,
+                conflictMessage,
+                "Couldn't enable launch at login.",
+                "Couldn't disable launch at login."
+            ]).count,
+            4
+        )
+
+        fixture.loginItemService.registerError = nil
+        model.setLaunchAtLogin(true)
+        XCTAssertNil(model.loginItemErrorMessage)
+        XCTAssertTrue(model.launchAtLogin)
     }
 
     // MARK: - Updates

@@ -52,6 +52,8 @@
 
 "loginItem.error.applicationMustBeInstalled" = "Move Kontext to the Applications folder and open it from there.";
 "loginItem.error.foreignLaunchAgent" = "The login item file is already owned by another application.";
+"loginItem.error.enableFailed" = "Couldn't enable launch at login.";
+"loginItem.error.disableFailed" = "Couldn't disable launch at login.";
 
 "update.error.generic" = "Couldn't check for updates. Try again later.";
 "update.error.diskImage" = "Copy the app to Applications — updates can't be installed from a disk image.";

@@ -52,6 +52,8 @@
 
 "loginItem.error.applicationMustBeInstalled" = "Переместите Kontext в папку «Программы» и откройте его оттуда.";
 "loginItem.error.foreignLaunchAgent" = "Файл автозапуска уже принадлежит другому приложению.";
+"loginItem.error.enableFailed" = "Не удалось включить автозапуск.";
+"loginItem.error.disableFailed" = "Не удалось выключить автозапуск.";
 
 "update.error.generic" = "Не удалось проверить обновления. Попробуйте позже.";
 "update.error.diskImage" = "Скопируйте приложение в папку «Программы» — обновления нельзя установить с образа диска.";
