@@ -488,6 +488,16 @@ if not isinstance(allowed_paths, list) or required_path not in allowed_paths:
     sys.exit(1)
 PY
 
+for xpc_helper in Downloader.xpc Installer.xpc; do
+  xpc_path="$sparkle_framework/Versions/B/XPCServices/$xpc_helper"
+  [[ -d "$xpc_path" ]] \
+    || fail "Sparkle XPC helper is missing from the bundle: $xpc_path"
+  xpc_codesign_info=$(codesign -dv "$xpc_path" 2>&1) \
+    || fail "Could not inspect code signature of Sparkle XPC helper: $xpc_path"
+  print -r -- "$xpc_codesign_info" | grep -Eq 'flags=0x[0-9a-fA-F]+\(([^,)]+,)*runtime(,[^,)]+)*\)' \
+    || fail "Sparkle XPC helper must retain the hardened runtime flag: $xpc_path"
+done
+
 codesign --verify --deep --strict --verbose=2 "$target_app_path" \
   || fail "Code signature verification failed: $target_app_path"
 

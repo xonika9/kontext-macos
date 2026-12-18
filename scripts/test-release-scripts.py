@@ -159,9 +159,19 @@ class ReleaseScriptTests(unittest.TestCase):
         )
 
     def sign_framework(self, framework):
+        xpc_dir = framework / "Versions/B/XPCServices"
+        if xpc_dir.exists():
+            for xpc in sorted(xpc_dir.glob("*.xpc")):
+                self.run_codesign(
+                    "--force", "--sign", "-", "--timestamp=none",
+                    "--options", "runtime", xpc,
+                )
         autoupdate = framework / "Versions/B/Autoupdate"
         if autoupdate.exists():
-            self.run_codesign("--force", "--sign", "-", "--timestamp=none", autoupdate)
+            self.run_codesign(
+                "--force", "--sign", "-", "--timestamp=none",
+                "--options", "runtime", autoupdate,
+            )
         self.run_codesign("--force", "--sign", "-", "--timestamp=none", framework)
 
     def sign(self, app):
@@ -207,6 +217,21 @@ class ReleaseScriptTests(unittest.TestCase):
             "CFBundleShortVersionString": "1.0",
             "CFBundleVersion": "1",
         }))
+        for xpc_name, exec_name in (
+            ("Downloader.xpc", "Downloader"),
+            ("Installer.xpc", "Installer"),
+        ):
+            xpc = framework / "Versions/B/XPCServices" / xpc_name
+            (xpc / "Contents/MacOS").mkdir(parents=True)
+            shutil.copyfile(self.stub_binaries["arm64"], xpc / "Contents/MacOS" / exec_name)
+            (xpc / "Contents/MacOS" / exec_name).chmod(0o755)
+            (xpc / "Contents/Info.plist").write_bytes(plistlib.dumps({
+                "CFBundleIdentifier": f"fixture.Sparkle.{exec_name}",
+                "CFBundleExecutable": exec_name,
+                "CFBundlePackageType": "XPC!",
+                "CFBundleShortVersionString": "1.0",
+                "CFBundleVersion": "1",
+            }))
         appex = contents / "PlugIns/KontextFinderSync.appex"
         (appex / "Contents/MacOS").mkdir(parents=True)
         (appex / "Contents/Resources").mkdir()
@@ -1003,6 +1028,33 @@ print -r -- fixture-disk-image > "$dmg_path"
         self.assertNotIn("Static checks passed", result.stdout)
         self.assertIn("_NSExtensionMain", result.stderr)
 
+    def test_bundle_rejects_sparkle_xpc_helper_without_runtime_flag(self):
+        for xpc_name in ("Downloader.xpc", "Installer.xpc"):
+            with self.subTest(helper=xpc_name):
+                app = self.new_bundle(f"xpc-no-runtime-{xpc_name}")
+                framework = app / "Contents/Frameworks/Sparkle.framework"
+                xpc = framework / "Versions/B/XPCServices" / xpc_name
+                self.run_codesign("--force", "--sign", "-", "--timestamp=none", xpc)
+                self.run_codesign("--force", "--sign", "-", "--timestamp=none", framework)
+                self.run_codesign("--force", "--sign", "-", "--timestamp=none", app)
+                result = self.run_static_smoke(app)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("Static checks passed", result.stdout)
+                self.assertIn("hardened runtime", result.stderr)
+                self.assertIn(xpc_name, result.stderr)
+
+        with self.subTest(case="missing-xpc-helper"):
+            app = self.new_bundle("xpc-missing")
+            framework = app / "Contents/Frameworks/Sparkle.framework"
+            shutil.rmtree(framework / "Versions/B/XPCServices/Downloader.xpc")
+            self.run_codesign("--force", "--sign", "-", "--timestamp=none", framework)
+            self.run_codesign("--force", "--sign", "-", "--timestamp=none", app)
+            result = self.run_static_smoke(app)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("Static checks passed", result.stdout)
+            self.assertIn("Sparkle XPC helper is missing", result.stderr)
+            self.assertIn("Downloader.xpc", result.stderr)
+
     def test_bundle_rejects_missing_or_incomplete_entitlements(self):
         with self.subTest(case="missing-entitlements"):
             app = self.new_bundle("entitlements-missing")
@@ -1495,6 +1547,7 @@ class SmokeTestScriptTests(unittest.TestCase):
         self.write_executable(self.bin / "codesign", '''#!/bin/sh
 case " $* " in
   *" --entitlements "*) cat "$FAKE_ENTITLEMENTS_FILE" ;;
+  *" -dv "*) echo "CodeDirectory v=20500 size=518 flags=0x10002(adhoc,runtime) hashes=5+7 location=embedded" >&2 ;;
 esac
 exit 0
 ''')
@@ -1514,7 +1567,8 @@ exit 0
         contents = self.app / "Contents"
         (contents / "MacOS").mkdir(parents=True)
         (contents / "Resources").mkdir()
-        (contents / "Frameworks/Sparkle.framework").mkdir(parents=True)
+        (contents / "Frameworks/Sparkle.framework/Versions/B/XPCServices/Downloader.xpc").mkdir(parents=True)
+        (contents / "Frameworks/Sparkle.framework/Versions/B/XPCServices/Installer.xpc").mkdir(parents=True)
         (contents / "Resources/Kontext.icns").write_bytes(b"fixture icon")
         for language in ("ru", "en"):
             language_dir = contents / f"Resources/{language}.lproj"

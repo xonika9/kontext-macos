@@ -51,10 +51,11 @@ verifies the release artifacts.
 with `Contents/PlugIns/KontextFinderSync.appex`, thins `Sparkle.framework` to
 `arm64`, removes Sparkle headers and modules, strips local symbols, copies the
 plists and localization bundles explicitly, and signs the bundle inner-to-outer
-without `--deep`: Sparkle helpers and framework first, then the extension with
-its sandbox entitlements, then the host app. Deep-signing the host would re-sign
-the extension and overwrite its entitlements. The script finishes with
-`codesign --verify --deep --strict` and the static bundle checks.
+without `--deep`: Sparkle helpers (preserving `--options runtime` on
+`XPCServices/*.xpc`, `Updater.app` and `Autoupdate`) and framework first, then
+the extension with its sandbox entitlements, then the host app. Deep-signing
+the host would re-sign the extension and overwrite its entitlements. The script
+finishes with `codesign --verify --deep --strict` and the static bundle checks.
 
 `scripts/smoke-test-app.sh` runs the static checks by default and then launches
 the packaged copy. It verifies that a second copy exits, sends authenticated
