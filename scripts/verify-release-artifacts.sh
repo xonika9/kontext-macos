@@ -31,6 +31,8 @@ fi
 signature=$(python3 - \
   "$appcast_path" "$checksums_path" "$dmg_path" "$dmg_name" \
   "$canonical_version" "$display_version" "$download_url_prefix$dmg_name" <<'PY'
+import base64
+import binascii
 import re
 import sys
 import xml.etree.ElementTree as ET
@@ -51,7 +53,10 @@ def reject(message):
 try:
     root = ET.parse(appcast_path).getroot()
 except ET.ParseError as error:
-    reject(f"Update metadata is not valid XML: {error}")
+    if error.position:
+        line, column = error.position
+        reject(f"Update metadata is not valid XML (line {line}, column {column})")
+    reject("Update metadata is not valid XML")
 if root.tag != "rss":
     reject("Update metadata root element must be <rss>")
 channels = root.findall("channel")
@@ -78,9 +83,9 @@ if single_child_text(SPARKLE + "shortVersionString", "sparkle:shortVersionString
 
 def check_https(link):
     if link.startswith("http://"):
-        reject(f"Update metadata contains a plain HTTP address: {link}")
+        reject("Update metadata contains a plain HTTP address")
     if link and not link.startswith("https://"):
-        reject(f"Update metadata link is not HTTPS: {link}")
+        reject("Update metadata link is not HTTPS")
 
 
 # XML namespace declarations are not attributes or link text here, so the
@@ -105,17 +110,27 @@ expected_length = str(Path(dmg_path).stat().st_size)
 declared_length = enclosure.get("length", "").strip()
 if declared_length != expected_length:
     reject(
-        f"Update metadata enclosure length {declared_length!r} "
+        f"Update metadata enclosure length "
         f"does not match disk image size {expected_length}"
     )
 signature = enclosure.get(SPARKLE + "edSignature", "").strip()
 if not signature:
     reject("Update metadata carries no EdDSA signature")
+if not re.fullmatch(r"[A-Za-z0-9+/]{86}==", signature):
+    reject("Update metadata carries a malformed EdDSA signature")
+try:
+    decoded_signature = base64.b64decode(signature, validate=True)
+except (binascii.Error, ValueError):
+    reject("Update metadata carries a malformed EdDSA signature")
+if len(decoded_signature) != 64:
+    reject("Update metadata carries a malformed EdDSA signature")
 
 try:
     checksums = Path(checksums_path).read_text(encoding="utf-8")
-except (OSError, UnicodeDecodeError) as error:
-    reject(f"Checksums could not be read: {error}")
+except OSError:
+    reject("Checksums could not be read")
+except UnicodeDecodeError:
+    reject("Checksums are not valid UTF-8")
 if not checksums:
     reject("Checksums file is empty")
 expected_files = {dmg_name, "appcast.xml"}
@@ -126,7 +141,7 @@ for number, line in enumerate(checksums.splitlines(), start=1):
         reject(f"Checksums contain a malformed entry on line {number}")
     name = match.group(2)
     if name not in expected_files:
-        reject(f"Checksums contain an unexpected extra entry: {name}")
+        reject(f"Checksums contain an unexpected extra entry on line {number}")
     if name in seen:
         reject(f"Checksums contain a duplicate entry for: {name}")
     seen[name] = match.group(1)
@@ -138,7 +153,7 @@ PY
 [[ -n "$signature" ]] || fail "Could not read the EdDSA signature"
 
 [[ -x "$sparkle_tools/sign_update" ]] || fail "Signature verifier is missing: sign_update. Run 'swift build' first."
-"$sparkle_tools/sign_update" --verify "$dmg_path" "$signature" >/dev/null \
+"$sparkle_tools/sign_update" --verify "$dmg_path" "$signature" >/dev/null 2>&1 \
   || fail "The disk image does not match the published signature"
 
 # Sparkle's sign_update --verify checks against the Keychain key pair, so also
@@ -165,7 +180,7 @@ fi
 
 (
   cd "$release_dir"
-  shasum -a 256 --check --status SHA256SUMS
+  shasum -a 256 --check --status SHA256SUMS >/dev/null 2>&1
 ) || fail "Checksums do not match the artifacts"
 
 # A private EdDSA key is 32 bytes (new format) or 96 bytes (old format) when
@@ -175,11 +190,22 @@ command -v python3 >/dev/null 2>&1 || fail "Secret scanner is missing: python3"
 if ! offending_artifact=$(python3 - "$signature" "$public_ed_key" "${text_artifacts[@]}" <<'PY'
 import base64
 import binascii
+from pathlib import Path
 import re
 import sys
 
 signature, public_key = sys.argv[1:3]
 paths = sys.argv[3:]
+
+SECRET_PATTERNS = (
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY"),
+    re.compile(r"(?<![A-Za-z0-9_-])gh[pousr]_[A-Za-z0-9_]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])"),
+)
 
 
 def decode(token):
@@ -199,6 +225,14 @@ signature_bytes = decode(signature)
 for path in paths:
     with open(path, "r", encoding="utf-8", errors="replace") as artifact:
         text = artifact.read()
+    sanitized = text
+    for allowed in allowed_keys:
+        if allowed:
+            sanitized = sanitized.replace(allowed, "")
+    for pattern in SECRET_PATTERNS:
+        if pattern.search(sanitized):
+            print(Path(path).name)
+            sys.exit(1)
     for token in re.findall(
         r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]+={0,2}(?![A-Za-z0-9+/=])", text
     ):
@@ -213,7 +247,7 @@ for path in paths:
         if len(token) >= 100 or (
             decoded is not None and len(decoded) in (32, 96)
         ):
-            print(path)
+            print(Path(path).name)
             sys.exit(1)
 PY
 ); then
