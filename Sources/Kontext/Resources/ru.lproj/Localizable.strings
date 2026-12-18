@@ -12,6 +12,9 @@
 "settings.actions.footer" = "Включайте нужные действия и меняйте их порядок. Изменения сразу применяются в Finder.";
 "settings.actions.moveUp" = "Переместить выше";
 "settings.actions.moveDown" = "Переместить ниже";
+"settings.actions.moveUpAccessibility" = "Переместить «%@» выше";
+"settings.actions.moveDownAccessibility" = "Переместить «%@» ниже";
+"settings.actions.positionAccessibility" = "Позиция %d из %d";
 "settings.actions.saveError" = "Не удалось сохранить настройки.";
 "settings.vscode.detected" = "VS Code обнаружен";
 "settings.vscode.notInstalled" = "VS Code не найден";

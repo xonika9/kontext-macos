@@ -157,6 +157,42 @@ final class SettingsViewModel {
 
     // MARK: - Actions
 
+    enum ReorderDirection {
+        case up
+        case down
+    }
+
+    func actionTitle(for id: ActionID) -> String {
+        let fallback = Self.fallbackTitle(for: id)
+        guard let descriptor = KontextAction.descriptor(for: id) else {
+            return fallback
+        }
+        return localized(descriptor.localizationKey, fallback: fallback)
+    }
+
+    func reorderAccessibilityLabel(for id: ActionID, direction: ReorderDirection) -> String {
+        let title = actionTitle(for: id)
+        let format: String
+        switch direction {
+        case .up:
+            format = localized("settings.actions.moveUpAccessibility", fallback: "Move %@ up")
+        case .down:
+            format = localized("settings.actions.moveDownAccessibility", fallback: "Move %@ down")
+        }
+        return String(format: format, title)
+    }
+
+    func actionPositionAccessibilityValue(for id: ActionID) -> String {
+        guard let index = actions.firstIndex(where: { $0.id == id }) else {
+            return ""
+        }
+        return String(
+            format: localized("settings.actions.positionAccessibility", fallback: "Position %d of %d"),
+            Int32(index + 1),
+            Int32(actions.count)
+        )
+    }
+
     func isEnabled(_ id: ActionID) -> Bool {
         actions.first { $0.id == id }?.isEnabled ?? false
     }
@@ -337,5 +373,16 @@ final class SettingsViewModel {
 
     private func localized(_ key: String, fallback: String) -> String {
         KontextLocalization.localized(key, bundle: bundle, value: fallback)
+    }
+
+    private static func fallbackTitle(for id: ActionID) -> String {
+        switch id {
+        case .copyPath:
+            "Copy Path"
+        case .openInVSCode:
+            "Open in VS Code"
+        case .createFile:
+            "New File"
+        }
     }
 }
