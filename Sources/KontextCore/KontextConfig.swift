@@ -7,6 +7,10 @@ public struct KontextConfig: Codable, Equatable, Sendable {
     public var schemaVersion: Int
     public var actions: [ActionEntry]
 
+    public var hasUnsupportedNewerSchemaVersion: Bool {
+        schemaVersion > Self.currentSchemaVersion
+    }
+
     public static let `default` = KontextConfig(
         schemaVersion: currentSchemaVersion,
         actions: KontextAction.defaultDescriptors.map { descriptor in
@@ -104,6 +108,7 @@ public enum KontextConfigStoreError: Error, Equatable, Sendable {
     case readFailed(Int32)
     case writeFailed(Int32)
     case atomicReplaceFailed(Int32)
+    case unsupportedNewerSchemaVersion(found: Int, supported: Int)
 }
 
 public final class KontextConfigStore: @unchecked Sendable {
@@ -123,11 +128,16 @@ public final class KontextConfigStore: @unchecked Sendable {
         }
     }
 
+    private struct SchemaVersionProbe: Decodable {
+        let schemaVersion: Int?
+    }
+
     private let fileURL: URL
     private let fileManager: FileManager
     private let tempNameGenerator: @Sendable () -> String
     private let maxConfigBytes: Int
     private let onAfterRenameForTesting: (@Sendable () -> Void)?
+    private let replaceFile: @Sendable (Int32, String, String) -> Int32
     private let lock = NSLock()
     private var cachedConfig: KontextConfig?
     private var cachedStamp: FileStamp?
@@ -144,12 +154,16 @@ public final class KontextConfigStore: @unchecked Sendable {
     internal init(
         fileURL: URL,
         fileManager: FileManager = .default,
+        replaceFile: @escaping @Sendable (Int32, String, String) -> Int32 = { directory, source, destination in
+            renameat(directory, source, directory, destination) == 0 ? 0 : errno
+        },
         tempNameGenerator: @escaping @Sendable () -> String = { UUID().uuidString },
         maxConfigBytes: Int = KontextConfigStore.maxConfigBytes,
         onAfterRenameForTesting: (@Sendable () -> Void)? = nil
     ) {
         self.fileURL = fileURL
         self.fileManager = fileManager
+        self.replaceFile = replaceFile
         self.tempNameGenerator = tempNameGenerator
         self.maxConfigBytes = maxConfigBytes
         self.onAfterRenameForTesting = onAfterRenameForTesting
@@ -216,6 +230,21 @@ public final class KontextConfigStore: @unchecked Sendable {
             defer { close(dirDescriptor) }
 
             let fileName = fileURL.lastPathComponent
+            let supported = KontextConfig.currentSchemaVersion
+            do {
+                let (fd, _) = try openAndValidateForReading(in: dirDescriptor)
+                defer { close(fd) }
+                let bytes = try Self.readBounded(from: fd, maxBytes: maxConfigBytes)
+                if let version = try? JSONDecoder().decode(SchemaVersionProbe.self, from: bytes).schemaVersion,
+                   version > supported {
+                    throw KontextConfigStoreError.unsupportedNewerSchemaVersion(found: version, supported: supported)
+                }
+            } catch KontextConfigStoreError.openFailed(ENOENT) {
+                // First save.
+            }
+            if config.hasUnsupportedNewerSchemaVersion {
+                throw KontextConfigStoreError.unsupportedNewerSchemaVersion(found: config.schemaVersion, supported: supported)
+            }
             let tempName = ".\(fileName).\(tempNameGenerator()).tmp"
             let fileDescriptor = openat(
                 dirDescriptor,
@@ -254,8 +283,9 @@ public final class KontextConfigStore: @unchecked Sendable {
                 throw KontextConfigStoreError.writeFailed(writeError)
             }
 
-            if renameat(dirDescriptor, tempName, dirDescriptor, fileName) != 0 {
-                throw KontextConfigStoreError.atomicReplaceFailed(errno)
+            let replaceError = replaceFile(dirDescriptor, tempName, fileName)
+            if replaceError != 0 {
+                throw KontextConfigStoreError.atomicReplaceFailed(replaceError)
             }
             shouldRemoveTemp = false
 
@@ -265,8 +295,9 @@ public final class KontextConfigStore: @unchecked Sendable {
         }
     }
 
-    private func openAndValidateForReading() throws -> (descriptor: Int32, stamp: FileStamp) {
-        let descriptor = open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    private func openAndValidateForReading(in directory: Int32? = nil) throws -> (descriptor: Int32, stamp: FileStamp) {
+        let flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        let descriptor = directory.map { openat($0, fileURL.lastPathComponent, flags) } ?? open(fileURL.path, flags)
         guard descriptor >= 0 else {
             throw KontextConfigStoreError.openFailed(errno)
         }

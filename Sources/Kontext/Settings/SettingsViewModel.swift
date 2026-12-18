@@ -90,7 +90,15 @@ final class SettingsViewModel {
         self.bundle = bundle
         self.fileManager = fileManager
 
-        self.actions = configStore.loadCached().actions
+        let initialConfig = configStore.loadCached()
+        self.actions = initialConfig.actions
+        self.configErrorMessage = initialConfig.hasUnsupportedNewerSchemaVersion
+            ? KontextLocalization.localized(
+                "settings.actions.unsupportedSchemaError",
+                bundle: bundle,
+                value: "Settings were created by a newer version of Kontext. Saving is disabled in this version to avoid overwriting them."
+            )
+            : nil
         self.isVSCodeInstalled = vsCodeLocator.isInstalled
         self.extensionStatus = .unknown
         self.loginItemStatus = loginItem.status
@@ -213,6 +221,8 @@ final class SettingsViewModel {
             actions = updated
             configErrorMessage = nil
             notifications.postConfigChanged()
+        } catch KontextConfigStoreError.unsupportedNewerSchemaVersion {
+            configErrorMessage = unsupportedSchemaErrorMessage()
         } catch {
             configErrorMessage = localized("settings.actions.saveError", fallback: "Couldn't save settings.")
         }
@@ -267,9 +277,28 @@ final class SettingsViewModel {
     // MARK: - Refresh
 
     func refresh() {
+        refreshConfig()
         refreshVSCodeStatus()
         refreshExtensionStatus()
         refreshLoginItemStatus()
+    }
+
+    func refreshConfig() {
+        configStore.invalidateCacheStamp()
+        let config = configStore.loadCached()
+        if actions != config.actions {
+            actions = config.actions
+        }
+        configErrorMessage = config.hasUnsupportedNewerSchemaVersion
+            ? unsupportedSchemaErrorMessage()
+            : nil
+    }
+
+    private func unsupportedSchemaErrorMessage() -> String {
+        localized(
+            "settings.actions.unsupportedSchemaError",
+            fallback: "Settings were created by a newer version of Kontext. Saving is disabled in this version to avoid overwriting them."
+        )
     }
 
     func refreshVSCodeStatus() {

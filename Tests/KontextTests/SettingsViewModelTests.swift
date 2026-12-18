@@ -134,6 +134,142 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertNil(model.actionErrorMessage)
     }
 
+    func testRefreshReloadsExternalActionOrderWithoutNotifyingAndNextTogglePreservesOrder() throws {
+        let fixture = try makeFixture()
+        let model = fixture.makeModel()
+        XCTAssertEqual(model.actions, KontextConfig.default.actions)
+        XCTAssertEqual(fixture.notifications.postCount, 0)
+
+        let externalStore = KontextConfigStore(fileURL: fixture.configURL)
+        let reordered = KontextConfig(actions: [
+            ActionEntry(id: .createFile, isEnabled: false),
+            ActionEntry(id: .openInVSCode, isEnabled: true),
+            ActionEntry(id: .copyPath, isEnabled: true)
+        ])
+        try externalStore.save(reordered)
+
+        model.refresh()
+
+        XCTAssertEqual(model.actions, reordered.actions)
+        XCTAssertEqual(fixture.notifications.postCount, 0)
+        XCTAssertNil(model.configErrorMessage)
+
+        model.setEnabled(true, for: .createFile)
+
+        let expectedActions = [
+            ActionEntry(id: .createFile, isEnabled: true),
+            ActionEntry(id: .openInVSCode, isEnabled: true),
+            ActionEntry(id: .copyPath, isEnabled: true)
+        ]
+        XCTAssertEqual(model.actions, expectedActions)
+        XCTAssertEqual(try externalStore.load().actions, expectedActions)
+        XCTAssertEqual(fixture.notifications.postCount, 1)
+    }
+
+    func testNewerSchemaVersionOnDiskIsProtectedAndRecoversAfterSupportedSchemaRestored() throws {
+        let fixture = try makeFixture()
+        let v2JSON = """
+        {
+          "schemaVersion": 2,
+          "unknownFutureFlag": "preserve-me",
+          "actions": [
+            { "id": "openInVSCode", "isEnabled": true },
+            { "id": "copyPath", "isEnabled": true },
+            { "id": "createFile", "isEnabled": false }
+          ]
+        }
+        """
+        let v2Data = Data(v2JSON.utf8)
+        try v2Data.write(to: fixture.configURL)
+
+        let model = fixture.makeModel()
+        let initialActions = model.actions
+        XCTAssertEqual(initialActions.map(\.id), [.openInVSCode, .copyPath, .createFile])
+        XCTAssertNotNil(model.configErrorMessage)
+        XCTAssertEqual(fixture.notifications.postCount, 0)
+
+        model.setEnabled(true, for: .createFile)
+        model.moveActionUp(.copyPath)
+
+        XCTAssertEqual(try Data(contentsOf: fixture.configURL), v2Data)
+        XCTAssertEqual(model.actions, initialActions)
+        XCTAssertEqual(fixture.notifications.postCount, 0)
+        XCTAssertNotNil(model.configErrorMessage)
+
+        let supported = KontextConfig(actions: [
+            ActionEntry(id: .copyPath, isEnabled: true),
+            ActionEntry(id: .openInVSCode, isEnabled: true),
+            ActionEntry(id: .createFile, isEnabled: false)
+        ])
+        try JSONEncoder().encode(supported).write(to: fixture.configURL)
+
+        model.refresh()
+
+        XCTAssertNil(model.configErrorMessage)
+        XCTAssertEqual(model.actions, supported.actions)
+        XCTAssertEqual(fixture.notifications.postCount, 0)
+
+        model.setEnabled(true, for: .createFile)
+
+        XCTAssertNil(model.configErrorMessage)
+        XCTAssertTrue(model.isEnabled(.createFile))
+        XCTAssertEqual(try fixture.configStore.load().actions, model.actions)
+        XCTAssertEqual(fixture.notifications.postCount, 1)
+    }
+
+    func testExternalUpgradeToNewerSchemaAfterInitBlocksSaveWithoutOverwriting() throws {
+        let fixture = try makeFixture()
+        let model = fixture.makeModel()
+        let initialActions = model.actions
+        XCTAssertNil(model.configErrorMessage)
+
+        let v2JSON = """
+        {
+          "schemaVersion": 2,
+          "futureSection": [1, 2, 3],
+          "actions": [
+            { "id": "copyPath", "isEnabled": true }
+          ]
+        }
+        """
+        let v2Data = Data(v2JSON.utf8)
+        try v2Data.write(to: fixture.configURL)
+
+        model.setEnabled(true, for: .createFile)
+
+        XCTAssertEqual(try Data(contentsOf: fixture.configURL), v2Data)
+        XCTAssertEqual(model.actions, initialActions)
+        XCTAssertEqual(fixture.notifications.postCount, 0)
+        XCTAssertNotNil(model.configErrorMessage)
+    }
+
+    func testSimulatedRenameFailureLeavesFileModelAndNotificationCountUnchanged() throws {
+        let fixture = try makeFixture()
+        let initial = KontextConfig(actions: [
+            ActionEntry(id: .copyPath, isEnabled: true),
+            ActionEntry(id: .openInVSCode, isEnabled: true),
+            ActionEntry(id: .createFile, isEnabled: false)
+        ])
+        try fixture.configStore.save(initial)
+        let initialBytes = try Data(contentsOf: fixture.configURL)
+
+        let failingStore = KontextConfigStore(
+            fileURL: fixture.configURL,
+            replaceFile: { _, _, _ in EIO }
+        )
+        let model = fixture.makeModel(configStore: failingStore)
+        XCTAssertEqual(model.actions, initial.actions)
+
+        model.setEnabled(true, for: .createFile)
+
+        XCTAssertEqual(try Data(contentsOf: fixture.configURL), initialBytes)
+        XCTAssertEqual(model.actions, initial.actions)
+        XCTAssertEqual(fixture.notifications.postCount, 0)
+        XCTAssertNotNil(model.configErrorMessage)
+        let entries = try FileManager.default.contentsOfDirectory(atPath: fixture.directory.path)
+        XCTAssertEqual(entries, ["config.json"])
+    }
+
     // MARK: - VS Code detection
 
     func testReportsVSCodeAvailability() throws {
@@ -587,11 +723,12 @@ private struct Fixture {
     }
 
     func makeModel(
+        configStore: KontextConfigStore? = nil,
         vsCodeLocator: any VSCodeLocating = FakeVSCodeLocator(url: nil),
         updates: UpdateViewModel = UpdateViewModel()
     ) -> SettingsViewModel {
         SettingsViewModel(
-            configStore: configStore,
+            configStore: configStore ?? self.configStore,
             vsCodeLocator: vsCodeLocator,
             extensionManager: extensionManager,
             loginItem: LoginItemController(service: loginItemService),

@@ -19,6 +19,7 @@
 "settings.actions.error.destinationUnavailable" = "Не удалось создать файл: папка назначения недоступна.";
 "settings.actions.error.templateNotFound" = "Не удалось создать файл: выбранный шаблон не найден.";
 "settings.actions.error.fileCreationFailed" = "Не удалось создать файл в выбранной папке.";
+"settings.actions.unsupportedSchemaError" = "Файл настроек создан более новой версией Kontext. Чтобы не потерять данные, сохранение из этой версии отключено.";
 "settings.vscode.detected" = "VS Code обнаружен";
 "settings.vscode.notInstalled" = "VS Code не найден";
 "settings.templates.title" = "Пользовательские шаблоны";
