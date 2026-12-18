@@ -61,7 +61,7 @@ The popover opens when you click the Kontext icon in the menu bar:
 
 ### Custom templates
 
-Put regular files into `~/Library/Application Support/Kontext/Templates/` — for example `Note.md` or `Letter.txt`. The file name defines the name and extension of the created file, and the contents are copied in full. The template appears in the New File submenu under its own name after the built-in templates, in alphabetical order. Hidden files, symbolic links and nested folders are ignored. The "Open Templates Folder" button in Settings opens this folder.
+Put regular files into `~/Library/Application Support/Kontext/Templates/` — for example `Note.md` or `Letter.txt`. The file name defines the name and extension of the created file, and the contents are copied in full. The template appears in the New File submenu under its own name after the built-in templates, in alphabetical order. Hidden files, symbolic links and nested folders are ignored. The "Open Folder" button in Settings opens this folder.
 
 If the folder already contains `Untitled.md`, the first file created from the built-in Markdown template becomes `Untitled 2.md`, the next one `Untitled 3.md`. The same works for a custom template `Note.md`: `Note.md`, then `Note 2.md` and so on.
 
@@ -87,10 +87,10 @@ Updating is refused while the application runs from a mounted disk image or a qu
 
 - Everything runs locally: there is no telemetry, analytics, account or advertising. Files, paths and template contents are never sent anywhere.
 - The network is used only for optional Sparkle update checks over HTTPS. The request carries no paths, file names, settings, templates or local token.
-- Settings, the local token and templates live in `~/Library/Application Support/Kontext/`: `config.json`, `ipc.token` with permissions `0600`, and the `Templates/` folder.
-- The Finder extension is sandboxed and reads only settings, the token and templates from that folder. Copy Path runs inside the extension and writes to the system pasteboard only on an explicit click; after that the path is available to clipboard managers, Universal Clipboard and other applications.
+- Settings, the local token and templates live in `~/Library/Application Support/Kontext/`: `config.json`, `ipc.token` with permissions `0600`, and the `Templates/` folder. When a second launch forwards a command to the running copy, a temporary `pending-urls/` queue (`0700` directory, `0600` files) may also hold the local command URL containing paths and the token; the running copy only accepts entries within a 15-second freshness window, while the files themselves are deleted when the queue is drained (on launch or when notified) rather than automatically after 15 seconds.
+- If you enable "Launch at Login" for a copy in `/Applications/` and macOS's standard login-item service does not find the app, Kontext falls back to creating `~/Library/LaunchAgents/dev.gotacat.Kontext.plist` (`0600` permissions) and removes it when you turn "Launch at Login" off.
+- The Finder extension is sandboxed and reads only settings, the token and templates from `~/Library/Application Support/Kontext/`. Copy Path runs inside the extension and writes to the system pasteboard only on an explicit click; after that the path is available to clipboard managers, Universal Clipboard and other applications.
 - Open in VS Code and New File are carried out by the main application after it checks the local token and the paths.
-- The update check talks only to the update channel and sends no paths, no settings and no token.
 
 ## Signing and Gatekeeper
 
