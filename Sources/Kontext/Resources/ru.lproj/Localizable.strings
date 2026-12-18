@@ -36,6 +36,7 @@
 "settings.extension.status.unknown" = "Неизвестно";
 "settings.extension.activeDetail" = "Пункты Kontext активны в контекстном меню Finder.";
 "settings.extension.reload" = "Переустановить";
+"settings.extension.reloading" = "Переустанавливаю…";
 "settings.extension.openSystemSettings" = "Открыть системные настройки";
 "settings.extension.refresh" = "Обновить статус";
 "settings.extension.footer" = "Если пункты Kontext не видны в Finder, включите расширение в разделе «Объекты входа и расширения» системных настроек.";

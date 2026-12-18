@@ -319,10 +319,21 @@ struct SettingsView: View {
 
                 Spacer(minLength: 4)
 
-                Button(text("settings.extension.reload", "Reload")) {
+                Button {
                     model.reloadExtension()
+                } label: {
+                    if model.isReloadingExtension {
+                        HStack(spacing: 5) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text(text("settings.extension.reloading", "Reloading…"))
+                        }
+                    } else {
+                        Text(text("settings.extension.reload", "Reload"))
+                    }
                 }
                 .buttonStyle(PopoverSecondaryButtonStyle())
+                .disabled(model.isReloadingExtension)
             }
 
             Button(text("settings.extension.openSystemSettings", "Open System Settings")) {

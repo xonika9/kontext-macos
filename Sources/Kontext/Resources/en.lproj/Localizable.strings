@@ -36,6 +36,7 @@
 "settings.extension.status.unknown" = "Unknown";
 "settings.extension.activeDetail" = "Kontext actions are active in the Finder context menu.";
 "settings.extension.reload" = "Reload";
+"settings.extension.reloading" = "Reloading…";
 "settings.extension.openSystemSettings" = "Open System Settings";
 "settings.extension.refresh" = "Refresh Status";
 "settings.extension.footer" = "If Kontext items don't appear in Finder, enable the extension in System Settings under Login Items & Extensions.";

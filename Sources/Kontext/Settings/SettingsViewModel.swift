@@ -43,6 +43,7 @@ final class SettingsViewModel {
     private(set) var isVSCodeInstalled: Bool
     private(set) var extensionStatus: FinderExtensionManager.Status
     private(set) var extensionErrorMessage: String?
+    private(set) var isReloadingExtension = false
     private(set) var loginItemStatus: LoginItemController.Status
     private(set) var loginItemErrorMessage: String?
     private(set) var configErrorMessage: String?
@@ -63,6 +64,7 @@ final class SettingsViewModel {
     @ObservationIgnored private let fileManager: FileManager
     @ObservationIgnored private var extensionStatusRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var extensionReloadTask: Task<Void, Never>?
+    @ObservationIgnored private var extensionStatusGeneration: UInt64 = 0
 
     init(
         configStore: KontextConfigStore = KontextConfigStore(),
@@ -349,17 +351,24 @@ final class SettingsViewModel {
         if let reloadTask = extensionReloadTask {
             return reloadTask
         }
-        extensionStatusRefreshTask?.cancel()
+        if let refreshTask = extensionStatusRefreshTask {
+            return refreshTask
+        }
+        extensionStatusGeneration &+= 1
+        let generation = extensionStatusGeneration
         let manager = extensionManager
         let task = Task { [weak self] in
             let status = await Task.detached(priority: .utility) {
                 manager.currentStatus()
             }.value
-            guard !Task.isCancelled else {
+            guard let self else {
                 return
             }
-            if let self, self.extensionStatus != status {
-                self.extensionStatus = status
+            if self.extensionStatusGeneration == generation {
+                self.extensionStatusRefreshTask = nil
+                if !Task.isCancelled, self.extensionStatus != status {
+                    self.extensionStatus = status
+                }
             }
         }
         extensionStatusRefreshTask = task
@@ -387,6 +396,9 @@ final class SettingsViewModel {
         extensionErrorMessage = nil
         extensionStatusRefreshTask?.cancel()
         extensionStatusRefreshTask = nil
+        extensionStatusGeneration &+= 1
+        let generation = extensionStatusGeneration
+        isReloadingExtension = true
         let manager = extensionManager
         let bundleURL = appBundleURL
         let task = Task { [weak self] in
@@ -404,6 +416,10 @@ final class SettingsViewModel {
                 return
             }
             self.extensionReloadTask = nil
+            self.isReloadingExtension = false
+            guard self.extensionStatusGeneration == generation else {
+                return
+            }
             self.extensionErrorMessage = result.0 ? self.extensionRegistrationErrorMessage() : nil
             if self.extensionStatus != result.1 {
                 self.extensionStatus = result.1
