@@ -97,43 +97,72 @@ private struct RawActionEntry: Decodable {
 }
 
 public enum KontextConfigStoreError: Error, Equatable, Sendable {
+    case openFailed(Int32)
+    case statFailed(Int32)
+    case nonRegularFile
+    case fileTooLarge
+    case readFailed(Int32)
     case writeFailed(Int32)
     case atomicReplaceFailed(Int32)
 }
 
 public final class KontextConfigStore: @unchecked Sendable {
+    public static let maxConfigBytes = 64 * 1024
+
     private struct FileStamp: Equatable {
-        let modificationDate: Date?
+        let modificationSeconds: Int
+        let modificationNanoseconds: Int
         let size: UInt64
         let inode: UInt64
+
+        init(stat fileStat: stat) {
+            self.modificationSeconds = fileStat.st_mtimespec.tv_sec
+            self.modificationNanoseconds = fileStat.st_mtimespec.tv_nsec
+            self.size = UInt64(fileStat.st_size)
+            self.inode = UInt64(fileStat.st_ino)
+        }
     }
 
     private let fileURL: URL
     private let fileManager: FileManager
     private let tempNameGenerator: @Sendable () -> String
+    private let maxConfigBytes: Int
+    private let onAfterRenameForTesting: (@Sendable () -> Void)?
     private let lock = NSLock()
     private var cachedConfig: KontextConfig?
     private var cachedStamp: FileStamp?
 
-    public init(fileURL: URL = KontextConstants.configFileURL(), fileManager: FileManager = .default) {
-        self.fileURL = fileURL
-        self.fileManager = fileManager
-        self.tempNameGenerator = { UUID().uuidString }
+    public convenience init(fileURL: URL = KontextConstants.configFileURL(), fileManager: FileManager = .default) {
+        self.init(
+            fileURL: fileURL,
+            fileManager: fileManager,
+            maxConfigBytes: Self.maxConfigBytes,
+            onAfterRenameForTesting: nil
+        )
     }
 
-    init(
-        fileURL: URL = KontextConstants.configFileURL(),
+    internal init(
+        fileURL: URL,
         fileManager: FileManager = .default,
-        tempNameGenerator: @escaping @Sendable () -> String
+        tempNameGenerator: @escaping @Sendable () -> String = { UUID().uuidString },
+        maxConfigBytes: Int = KontextConfigStore.maxConfigBytes,
+        onAfterRenameForTesting: (@Sendable () -> Void)? = nil
     ) {
         self.fileURL = fileURL
         self.fileManager = fileManager
         self.tempNameGenerator = tempNameGenerator
+        self.maxConfigBytes = maxConfigBytes
+        self.onAfterRenameForTesting = onAfterRenameForTesting
     }
 
-    /// Unconditionally reads and decodes the config file. Throws on missing or malformed files.
+    /// Unconditionally reads and decodes the config file from a pinned regular-file descriptor.
+    /// Throws on missing, non-regular, symlinked, oversized, or malformed files.
     public func load() throws -> KontextConfig {
-        let data = try Data(contentsOf: fileURL)
+        let (descriptor, _) = try openAndValidateForReading()
+        defer {
+            close(descriptor)
+        }
+        let data = try Self.readBounded(from: descriptor, maxBytes: maxConfigBytes)
         return try JSONDecoder().decode(KontextConfig.self, from: data)
     }
 
@@ -141,15 +170,17 @@ public final class KontextConfigStore: @unchecked Sendable {
     /// Transient read/parse failures retain the last valid cached config; a cold failure returns `.default`.
     public func loadCached() -> KontextConfig {
         lock.withLock {
-            guard let currentStamp = fileStamp() else {
-                return cachedConfig ?? .default
-            }
-            if let cachedConfig, cachedStamp == currentStamp {
-                return cachedConfig
-            }
-
             do {
-                let data = try Data(contentsOf: fileURL)
+                let (descriptor, currentStamp) = try openAndValidateForReading()
+                defer {
+                    close(descriptor)
+                }
+
+                if let cachedConfig, cachedStamp == currentStamp {
+                    return cachedConfig
+                }
+
+                let data = try Self.readBounded(from: descriptor, maxBytes: maxConfigBytes)
                 let decoded = try JSONDecoder().decode(KontextConfig.self, from: data)
                 cachedConfig = decoded
                 cachedStamp = currentStamp
@@ -209,6 +240,13 @@ public final class KontextConfigStore: @unchecked Sendable {
             } else if !KontextConstants.writeAll(data, to: fileDescriptor) {
                 writeError = errno
             }
+            var fileStat = stat()
+            if writeError == nil, fstat(fileDescriptor, &fileStat) != 0 {
+                let code = errno
+                close(fileDescriptor)
+                throw KontextConfigStoreError.statFailed(code)
+            }
+            let writtenStamp = FileStamp(stat: fileStat)
             if close(fileDescriptor) != 0, writeError == nil {
                 writeError = errno
             }
@@ -221,18 +259,61 @@ public final class KontextConfigStore: @unchecked Sendable {
             }
             shouldRemoveTemp = false
 
-            cachedConfig = config
-            cachedStamp = fileStamp()
+            onAfterRenameForTesting?()
+            cachedConfig = normalizedConfig
+            cachedStamp = writtenStamp
         }
     }
 
-    private func fileStamp() -> FileStamp? {
-        guard let attributes = try? fileManager.attributesOfItem(atPath: fileURL.path) else {
-            return nil
+    private func openAndValidateForReading() throws -> (descriptor: Int32, stamp: FileStamp) {
+        let descriptor = open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            throw KontextConfigStoreError.openFailed(errno)
         }
-        let modificationDate = attributes[.modificationDate] as? Date
-        let size = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
-        let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
-        return FileStamp(modificationDate: modificationDate, size: size, inode: inode)
+
+        var fileStat = stat()
+        guard fstat(descriptor, &fileStat) == 0 else {
+            let errorNumber = errno
+            close(descriptor)
+            throw KontextConfigStoreError.statFailed(errorNumber)
+        }
+
+        guard (fileStat.st_mode & S_IFMT) == S_IFREG else {
+            close(descriptor)
+            throw KontextConfigStoreError.nonRegularFile
+        }
+
+        guard fileStat.st_size >= 0, fileStat.st_size <= Int64(maxConfigBytes) else {
+            close(descriptor)
+            throw KontextConfigStoreError.fileTooLarge
+        }
+
+        return (descriptor, FileStamp(stat: fileStat))
+    }
+
+    internal static func readBounded(from descriptor: Int32, maxBytes: Int) throws -> Data {
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let remaining = (maxBytes + 1) - data.count
+            if remaining <= 0 {
+                throw KontextConfigStoreError.fileTooLarge
+            }
+            let toRead = min(buffer.count, remaining)
+            let bytesRead = read(descriptor, &buffer, toRead)
+            if bytesRead > 0 {
+                data.append(contentsOf: buffer[0..<bytesRead])
+                if data.count > maxBytes {
+                    throw KontextConfigStoreError.fileTooLarge
+                }
+            } else if bytesRead == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                throw KontextConfigStoreError.readFailed(errno)
+            }
+        }
+        return data
     }
 }
