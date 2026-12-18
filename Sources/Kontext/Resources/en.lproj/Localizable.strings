@@ -12,6 +12,9 @@
 "settings.actions.footer" = "Turn actions on or off and arrange their order. Changes apply in Finder immediately.";
 "settings.actions.moveUp" = "Move Up";
 "settings.actions.moveDown" = "Move Down";
+"settings.actions.moveUpAccessibility" = "Move %@ up";
+"settings.actions.moveDownAccessibility" = "Move %@ down";
+"settings.actions.positionAccessibility" = "Position %d of %d";
 "settings.actions.saveError" = "Couldn't save settings.";
 "settings.actions.error.vsCodeNotInstalled" = "Couldn't open in VS Code because the app isn't installed.";
 "settings.actions.error.vsCodeLaunchFailed" = "Couldn't launch VS Code.";

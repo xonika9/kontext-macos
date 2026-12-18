@@ -270,6 +270,108 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertEqual(entries, ["config.json"])
     }
 
+    func testReorderAccessibilityLabelsAreDistinctAndLocalizedInEnglishAndRussian() throws {
+        let fixture = try makeFixture()
+        let cases: [(language: String, expectedTitles: [ActionID: String], upKeyword: String, downKeyword: String)] = [
+            (
+                language: "en",
+                expectedTitles: [
+                    .copyPath: "Copy Path",
+                    .openInVSCode: "Open in VS Code",
+                    .createFile: "New File"
+                ],
+                upKeyword: "up",
+                downKeyword: "down"
+            ),
+            (
+                language: "ru",
+                expectedTitles: [
+                    .copyPath: "Скопировать путь",
+                    .openInVSCode: "Открыть в VS Code",
+                    .createFile: "Создать файл"
+                ],
+                upKeyword: "выше",
+                downKeyword: "ниже"
+            )
+        ]
+
+        for testCase in cases {
+            let bundle = try hostLocalizationBundle(language: testCase.language)
+            let model = fixture.makeModel(bundle: bundle)
+            var labels: [String] = []
+
+            for entry in model.actions {
+                let expectedTitle = try XCTUnwrap(testCase.expectedTitles[entry.id])
+                XCTAssertEqual(model.actionTitle(for: entry.id), expectedTitle)
+
+                let upLabel = model.reorderAccessibilityLabel(for: entry.id, direction: .up)
+                let downLabel = model.reorderAccessibilityLabel(for: entry.id, direction: .down)
+
+                XCTAssertTrue(upLabel.contains(expectedTitle), "[\(testCase.language)] Missing title in '\(upLabel)'")
+                XCTAssertTrue(upLabel.localizedCaseInsensitiveContains(testCase.upKeyword), "[\(testCase.language)] Missing up direction in '\(upLabel)'")
+                XCTAssertTrue(downLabel.contains(expectedTitle), "[\(testCase.language)] Missing title in '\(downLabel)'")
+                XCTAssertTrue(downLabel.localizedCaseInsensitiveContains(testCase.downKeyword), "[\(testCase.language)] Missing down direction in '\(downLabel)'")
+
+                labels.append(upLabel)
+                labels.append(downLabel)
+            }
+
+            XCTAssertEqual(labels.count, 6)
+            XCTAssertEqual(
+                Set(labels).count,
+                6,
+                "[\(testCase.language)] All 6 reorder buttons must have distinct accessibility labels"
+            )
+        }
+    }
+
+    func testReorderPositionAccessibilityValueUpdatesAndPreservesBoundaryRules() throws {
+        let fixture = try makeFixture()
+        let enBundle = try hostLocalizationBundle(language: "en")
+        let ruBundle = try hostLocalizationBundle(language: "ru")
+
+        let enModel = fixture.makeModel(bundle: enBundle)
+        XCTAssertEqual(enModel.actions.map(\.id), [.copyPath, .openInVSCode, .createFile])
+        XCTAssertEqual(enModel.actionPositionAccessibilityValue(for: .copyPath), "Position 1 of 3")
+        XCTAssertEqual(enModel.actionPositionAccessibilityValue(for: .openInVSCode), "Position 2 of 3")
+        XCTAssertEqual(enModel.actionPositionAccessibilityValue(for: .createFile), "Position 3 of 3")
+        XCTAssertFalse(enModel.canMoveUp(.copyPath))
+        XCTAssertTrue(enModel.canMoveDown(.copyPath))
+        XCTAssertTrue(enModel.canMoveUp(.openInVSCode))
+        XCTAssertTrue(enModel.canMoveDown(.openInVSCode))
+        XCTAssertTrue(enModel.canMoveUp(.createFile))
+        XCTAssertFalse(enModel.canMoveDown(.createFile))
+
+        enModel.moveActionUp(.createFile)
+        XCTAssertEqual(enModel.actions.map(\.id), [.copyPath, .createFile, .openInVSCode])
+        XCTAssertEqual(enModel.actionPositionAccessibilityValue(for: .copyPath), "Position 1 of 3")
+        XCTAssertEqual(enModel.actionPositionAccessibilityValue(for: .createFile), "Position 2 of 3")
+        XCTAssertEqual(enModel.actionPositionAccessibilityValue(for: .openInVSCode), "Position 3 of 3")
+        XCTAssertFalse(enModel.canMoveUp(.copyPath))
+        XCTAssertTrue(enModel.canMoveDown(.copyPath))
+        XCTAssertTrue(enModel.canMoveUp(.createFile))
+        XCTAssertTrue(enModel.canMoveDown(.createFile))
+        XCTAssertTrue(enModel.canMoveUp(.openInVSCode))
+        XCTAssertFalse(enModel.canMoveDown(.openInVSCode))
+
+        enModel.moveActionDown(.copyPath)
+        XCTAssertEqual(enModel.actions.map(\.id), [.createFile, .copyPath, .openInVSCode])
+        XCTAssertEqual(enModel.actionPositionAccessibilityValue(for: .createFile), "Position 1 of 3")
+        XCTAssertEqual(enModel.actionPositionAccessibilityValue(for: .copyPath), "Position 2 of 3")
+        XCTAssertEqual(enModel.actionPositionAccessibilityValue(for: .openInVSCode), "Position 3 of 3")
+        XCTAssertFalse(enModel.canMoveUp(.createFile))
+        XCTAssertTrue(enModel.canMoveDown(.createFile))
+        XCTAssertTrue(enModel.canMoveUp(.copyPath))
+        XCTAssertTrue(enModel.canMoveDown(.copyPath))
+        XCTAssertTrue(enModel.canMoveUp(.openInVSCode))
+        XCTAssertFalse(enModel.canMoveDown(.openInVSCode))
+
+        let ruModel = fixture.makeModel(bundle: ruBundle)
+        XCTAssertEqual(ruModel.actionPositionAccessibilityValue(for: .createFile), "Позиция 1 из 3")
+        XCTAssertEqual(ruModel.actionPositionAccessibilityValue(for: .copyPath), "Позиция 2 из 3")
+        XCTAssertEqual(ruModel.actionPositionAccessibilityValue(for: .openInVSCode), "Позиция 3 из 3")
+    }
+
     // MARK: - VS Code detection
 
     func testReportsVSCodeAvailability() throws {
@@ -702,6 +804,17 @@ final class SettingsViewModelTests: XCTestCase {
     private func makeFixture() throws -> Fixture {
         Fixture(directory: try makeTempDirectory(prefix: "kontext-settings"))
     }
+
+    private func hostLocalizationBundle(language: String) throws -> Bundle {
+        let repositoryRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let lprojURL = repositoryRoot
+            .appendingPathComponent("Sources/Kontext/Resources", isDirectory: true)
+            .appendingPathComponent("\(language).lproj", isDirectory: true)
+        return try XCTUnwrap(Bundle(url: lprojURL), "Unable to load \(language).lproj bundle at \(lprojURL.path)")
+    }
 }
 
 @MainActor
@@ -725,7 +838,8 @@ private struct Fixture {
     func makeModel(
         configStore: KontextConfigStore? = nil,
         vsCodeLocator: any VSCodeLocating = FakeVSCodeLocator(url: nil),
-        updates: UpdateViewModel = UpdateViewModel()
+        updates: UpdateViewModel = UpdateViewModel(),
+        bundle: Bundle = .main
     ) -> SettingsViewModel {
         SettingsViewModel(
             configStore: configStore ?? self.configStore,
@@ -736,7 +850,8 @@ private struct Fixture {
             notifications: notifications,
             workspaceOpener: workspaceOpener,
             appBundleURL: Bundle.main.bundleURL,
-            templatesDirectoryURL: templatesURL
+            templatesDirectoryURL: templatesURL,
+            bundle: bundle
         )
     }
 }

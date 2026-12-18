@@ -105,8 +105,8 @@ struct SettingsView: View {
 
     private func actionRow(_ entry: ActionEntry) -> some View {
         let descriptor = KontextAction.descriptor(for: entry.id)
-        let title = descriptor.map { text($0.localizationKey, fallbackTitle(for: entry.id)) }
-            ?? fallbackTitle(for: entry.id)
+        let title = model.actionTitle(for: entry.id)
+        let positionValue = model.actionPositionAccessibilityValue(for: entry.id)
         let isVSCodeRow = entry.id == .openInVSCode
 
         return HStack(spacing: 8) {
@@ -138,7 +138,8 @@ struct SettingsView: View {
                 .buttonStyle(QuietIconButtonStyle())
                 .disabled(!model.canMoveUp(entry.id))
                 .help(text("settings.actions.moveUp", "Move Up"))
-                .accessibilityLabel(Text(text("settings.actions.moveUp", "Move Up")))
+                .accessibilityLabel(Text(model.reorderAccessibilityLabel(for: entry.id, direction: .up)))
+                .accessibilityValue(Text(positionValue))
 
                 Button {
                     model.moveActionDown(entry.id)
@@ -151,7 +152,8 @@ struct SettingsView: View {
                 .buttonStyle(QuietIconButtonStyle())
                 .disabled(!model.canMoveDown(entry.id))
                 .help(text("settings.actions.moveDown", "Move Down"))
-                .accessibilityLabel(Text(text("settings.actions.moveDown", "Move Down")))
+                .accessibilityLabel(Text(model.reorderAccessibilityLabel(for: entry.id, direction: .down)))
+                .accessibilityValue(Text(positionValue))
             }
 
             Toggle(isOn: Binding(
@@ -484,16 +486,5 @@ struct SettingsView: View {
 
     private func text(_ key: String, _ fallback: String) -> String {
         appLocalized(key, fallback: fallback)
-    }
-
-    private func fallbackTitle(for id: ActionID) -> String {
-        switch id {
-        case .copyPath:
-            "Copy Path"
-        case .openInVSCode:
-            "Open in VS Code"
-        case .createFile:
-            "New File"
-        }
     }
 }
