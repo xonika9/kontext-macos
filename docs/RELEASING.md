@@ -21,10 +21,16 @@ fields hold the same value:
   `Sources/KontextFinderSync/Resources/KontextFinderSync-Info.plist`.
 
 The version must strictly increase from release to release: a version that does
-not increase is invisible to installed copies. After fetching the public tags,
-`scripts/next-version.sh` prints the next one. `scripts/release-metadata.sh`
-rejects a non-calendar version, any disagreement between the host and extension
-plists, and a missing, empty or misdated `CHANGELOG.md` section.
+not increase is invisible to installed copies. After fetching the public tags
+(`git fetch --tags`), `scripts/next-version.sh` prints the next one and refuses
+to emit a version that does not strictly exceed every existing local `vYY.M.D.N`
+release tag. `scripts/release-metadata.sh` rejects a non-calendar version, any
+disagreement between the host and extension plists, and a missing, empty or
+misdated `CHANGELOG.md` section; `scripts/release-checks.sh` and
+`scripts/build-release-artifacts.sh` also verify before building that the
+`v<version>` tag does not already exist and strictly exceeds the highest local
+calendar tag. Because this check inspects local git tags, run `git fetch --tags`
+before preparing a release so local tags are up to date.
 
 ## Scripts
 
@@ -40,12 +46,12 @@ scripts/next-version.sh              # the next calendar version
 ```
 
 `scripts/release-checks.sh` scans tracked and untracked non-ignored text files
-for key and token patterns, runs the release-script regression tests, builds,
-runs the test suite, checks the calendar version and parity across both plists
-and the dated `CHANGELOG.md` section, packages the application and extension,
-smoke-tests the bundle including the single-instance guard, authenticated
-`kontext://run` handling and extension registration, and finally builds and
-verifies the release artifacts.
+for key and token patterns, runs the release-script regression tests, checks
+the calendar version, parity across both plists, strict monotonic increase
+against local git tags and the dated `CHANGELOG.md` section, then builds, runs
+the test suite, packages the application and extension, smoke-tests the bundle
+including the single-instance guard, authenticated `kontext://run` handling and
+extension registration, and finally builds and verifies the release artifacts.
 
 `scripts/package-app.sh` builds release binaries, assembles `dist/Kontext.app`
 with `Contents/PlugIns/KontextFinderSync.appex`, thins `Sparkle.framework` to
@@ -122,7 +128,8 @@ extension status.
 ## Cutting a version
 
 1. Record the changes in the `Unreleased` section of `CHANGELOG.md`.
-2. Fetch the public tags and take the version from `scripts/next-version.sh`.
+2. Fetch the public tags (`git fetch --tags`) and take the version from
+   `scripts/next-version.sh`.
 3. Set it in both fields of both `Kontext-Info.plist` and
    `KontextFinderSync-Info.plist`: all four values must hold the same version.
 4. Move the `Unreleased` content into a dated section

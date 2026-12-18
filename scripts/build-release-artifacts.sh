@@ -6,6 +6,7 @@ source "${0:A:h}/release-metadata.sh"
 require_sparkle_tools
 require_calendar_version
 require_matching_extension_version
+require_strictly_increasing_version || exit 1
 
 notes=$(extract_release_notes) || exit 1
 

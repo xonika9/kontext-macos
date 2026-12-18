@@ -35,17 +35,18 @@ print "no key or token patterns found"
 step "release script tests"
 (cd "$release_repo_root" && python3 scripts/test-release-scripts.py)
 
+step "version consistency"
+require_calendar_version
+require_matching_extension_version
+require_strictly_increasing_version || exit 1
+extract_release_notes >/dev/null || exit 1
+print "$canonical_version is consistent"
+
 step "swift build"
 (cd "$release_repo_root" && swift build)
 
 step "swift test"
 (cd "$release_repo_root" && swift test)
-
-step "version consistency"
-require_calendar_version
-require_matching_extension_version
-extract_release_notes >/dev/null || exit 1
-print "$canonical_version is consistent"
 
 step "package"
 "$release_repo_root/scripts/package-app.sh"

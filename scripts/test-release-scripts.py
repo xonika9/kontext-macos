@@ -668,6 +668,7 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertEqual(result.stdout, trailing_body + "\n")
 
     def test_build_release_artifacts_rejects_bad_changelog_before_touching_artifacts(self):
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         self.write_executable(self.tools / "generate_appcast", '''#!/bin/zsh
 print '<appcast/>' > "${@: -1}/appcast.xml"
 ''')
@@ -769,12 +770,155 @@ print -r -- fixture-disk-image > "$dmg_path"
             self.assertEqual(result.returncode, 0, result.stderr)
             return result.stdout.strip()
 
-        for tag in ("v1.5.0", "v26.11.1.4", "v26.11.22.7"):
+        self.assertEqual(next_version(), "26.11.2.1")
+        for tag in ("v1.5.0", "release-99", "v99.2.30.1", "99.12.31.1", "v26.11.1.4"):
             subprocess.run(git + ["tag", tag], check=True)
         self.assertEqual(next_version(), "26.11.2.1")
-        for tag in ("v26.11.2.9", "v26.11.2.10"):
-            subprocess.run(git + ["tag", tag], check=True)
+        subprocess.run(git + ["tag", "v26.11.2.9"], check=True)
+        self.assertEqual(next_version(), "26.11.2.10")
+        subprocess.run(git + ["tag", "v26.11.2.10"], check=True)
         self.assertEqual(next_version(), "26.11.2.11")
+        subprocess.run(git + ["tag", "v26.11.22.7"], check=True)
+        rejected = self.run_script("next-version.sh", env=env)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertEqual(rejected.stdout.strip(), "")
+        self.assertIn("v26.11.22.7", rejected.stderr)
+
+    def test_release_version_must_strictly_increase_against_git_tags(self):
+        git = ["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        build_marker = self.root / "build-ran"
+        fake_bin = self.prepare_release_check_repo(
+            swift_script='#!/bin/sh\ntouch "$BUILD_MARKER"\nexit 0\n',
+            write_changelog=False,
+        )
+        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "t"], check=True)
+        env = dict(
+            os.environ,
+            PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+            BUILD_MARKER=str(build_marker),
+        )
+
+        def set_version(version, date):
+            for plist_path in (self.info_plist, self.extension_info_plist):
+                values = plistlib.loads(plist_path.read_bytes())
+                values.update(CFBundleShortVersionString=version, CFBundleVersion=version)
+                plist_path.write_bytes(plistlib.dumps(values))
+            (self.root / "CHANGELOG.md").write_text(
+                f"## {version} — {date}\n\nFixture notes.\n"
+            )
+
+        # No tags: passes and runs build.
+        set_version("26.12.18.9", "2026-12-18")
+        result = self.run_script("release-checks.sh", env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(build_marker.exists())
+
+        # Unrelated / non-calendar tags and lower calendar tags are allowed.
+        for tag in ("v1.5.0", "release-99", "v99.2.30.1", "v99.13.1.1", "99.12.31.1", "v26.12.18.8"):
+            subprocess.run(git + ["tag", tag], check=True)
+        build_marker.unlink()
+        result = self.run_script("release-checks.sh", env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(build_marker.exists())
+
+        # Equal tag blocks before swift build.
+        subprocess.run(git + ["tag", "v26.12.18.9"], check=True)
+        build_marker.unlink()
+        result = self.run_script("release-checks.sh", env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("v26.12.18.9", result.stderr)
+        self.assertIn("already exists", result.stderr)
+        self.assertFalse(build_marker.exists())
+
+        # Numeric 9 -> 10 comparison: 26.12.18.10 strictly exceeds v26.12.18.9.
+        set_version("26.12.18.10", "2026-12-18")
+        result = self.run_script("release-checks.sh", env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(build_marker.exists())
+
+        # Lower version (9 vs existing 10, without tag 9) blocks before swift build.
+        subprocess.run(git + ["tag", "-d", "v26.12.18.9"], check=True, capture_output=True)
+        subprocess.run(git + ["tag", "v26.12.18.10"], check=True)
+        set_version("26.12.18.9", "2026-12-18")
+        build_marker.unlink()
+        result = self.run_script("release-checks.sh", env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("v26.12.18.10", result.stderr)
+        self.assertIn("strictly greater", result.stderr)
+        self.assertFalse(build_marker.exists())
+
+        # Future tag blocks a lower candidate before swift build.
+        subprocess.run(git + ["tag", "v27.1.1.1"], check=True)
+        set_version("26.12.18.11", "2026-12-18")
+        result = self.run_script("release-checks.sh", env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("v27.1.1.1", result.stderr)
+        self.assertIn("strictly greater", result.stderr)
+        self.assertFalse(build_marker.exists())
+
+    def test_build_release_artifacts_blocks_non_increasing_version_before_touching_artifacts(self):
+        git = ["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "t"], check=True)
+        self.write_executable(
+            self.tools / "generate_appcast", "#!/bin/sh\necho unexpected >&2\nexit 99\n"
+        )
+        self.write_executable(
+            self.scripts / "make-dmg.sh", "#!/bin/sh\necho unexpected >&2\nexit 99\n"
+        )
+        self.write_executable(
+            self.scripts / "verify-release-artifacts.sh", "#!/bin/sh\nexit 0\n"
+        )
+        (self.root / "CHANGELOG.md").write_text(
+            "## 26.11.22.1 — 2026-11-22\n\nFixture notes.\n"
+        )
+        artifacts = self.root / "dist/release"
+        artifacts.mkdir(parents=True)
+        sentinel = artifacts / "sentinel.txt"
+        sentinel.write_text("keep me\n")
+
+        for label, tag, expected_message in (
+            ("equal", "v26.11.22.1", "already exists"),
+            ("higher", "v26.11.22.2", "strictly greater"),
+        ):
+            with self.subTest(case=label):
+                subprocess.run(git + ["tag", tag], check=True)
+                result = self.run_script("build-release-artifacts.sh")
+                subprocess.run(git + ["tag", "-d", tag], check=True, capture_output=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected_message, result.stderr)
+                self.assertEqual(sentinel.read_text(), "keep me\n")
+                self.assertEqual(
+                    sorted(path.name for path in artifacts.iterdir()), ["sentinel.txt"]
+                )
+
+    def test_already_tagged_release_still_allows_artifact_and_metadata_verification(self):
+        git = ["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "t"], check=True)
+        subprocess.run(git + ["tag", f"v{HOST_VERSION}"], check=True)
+        (self.root / "CHANGELOG.md").write_text(
+            f"## {HOST_VERSION} — 2026-11-22\n\nFixture notes.\n"
+        )
+
+        # Read-only metadata check on an already-tagged commit succeeds.
+        metadata_check = subprocess.run(
+            [
+                "/bin/zsh", "-c",
+                "source scripts/release-metadata.sh; "
+                "require_calendar_version; "
+                "require_matching_extension_version; "
+                "extract_release_notes >/dev/null",
+            ],
+            cwd=self.root, text=True, capture_output=True, timeout=20,
+        )
+        self.assertEqual(metadata_check.returncode, 0, metadata_check.stdout + metadata_check.stderr)
+
+        # Re-verifying existing release artifacts still succeeds in both modes.
+        for mode, _, arguments in self.artifact_modes():
+            with self.subTest(mode=mode):
+                result = self.run_script("verify-release-artifacts.sh", *arguments)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_missing_signature_tool_blocks_verification(self):
         artifacts = self.root / "dist/release"

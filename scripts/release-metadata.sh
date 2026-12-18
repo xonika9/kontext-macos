@@ -43,17 +43,108 @@ require_sparkle_tools() {
   }
 }
 
+is_valid_calendar_date() {
+  local year=$(( 2000 + 10#$1 ))
+  local month=$(( 10#$2 ))
+  local day=$(( 10#$3 ))
+  (( month >= 1 && month <= 12 && day >= 1 )) || return 1
+  local max_day
+  case $month in
+    1|3|5|7|8|10|12) max_day=31 ;;
+    4|6|9|11) max_day=30 ;;
+    2)
+      if (( (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 )); then
+        max_day=29
+      else
+        max_day=28
+      fi
+      ;;
+  esac
+  (( day <= max_day ))
+}
+
+is_valid_calendar_version() {
+  local version=$1
+  local -a match mbegin mend
+  [[ "$version" =~ '^([0-9]{2})\.([1-9][0-9]?)\.([1-9][0-9]?)\.([1-9][0-9]*)$' ]] || return 1
+  is_valid_calendar_date "${(@)match[1,3]}"
+}
+
+calendar_version_gt() {
+  local -a left right
+  left=(${(s:.:)1})
+  right=(${(s:.:)2})
+  local i
+  for i in 1 2 3 4; do
+    if (( 10#${left[i]} != 10#${right[i]} )); then
+      (( 10#${left[i]} > 10#${right[i]} ))
+      return
+    fi
+  done
+  return 1
+}
+
+highest_calendar_version_tag() {
+  local repo_root=${1:-$release_repo_root}
+  local tags
+  tags=$(git -C "$repo_root" tag --list 2>/dev/null) || {
+    print -u2 "Could not list git tags in $repo_root"
+    return 1
+  }
+  local highest_version=""
+  local tag version
+  for tag in ${(f)tags}; do
+    [[ "$tag" == v* ]] || continue
+    version=${tag#v}
+    is_valid_calendar_version "$version" || continue
+    if [[ -z "$highest_version" ]] || calendar_version_gt "$version" "$highest_version"; then
+      highest_version=$version
+    fi
+  done
+  [[ -n "$highest_version" ]] && print -r -- "v$highest_version"
+  return 0
+}
+
 require_calendar_version() {
+  local -a match mbegin mend
   [[ "$canonical_version" =~ '^([0-9]{2})\.([1-9][0-9]?)\.([1-9][0-9]?)\.([1-9][0-9]*)$' ]] || {
     print -u2 "CFBundleVersion must be a YY.M.D.N version, got: $canonical_version"
     exit 1
   }
-  release_date=$(printf '20%s-%02d-%02d' "${(@)match[1,3]}")
-  # BSD date normalises an impossible date instead of rejecting it.
-  [[ "$(date -j -f '%Y-%m-%d' "$release_date" '+%Y-%m-%d' 2>/dev/null)" == "$release_date" ]] || {
+  is_valid_calendar_date "${(@)match[1,3]}" || {
     print -u2 "CFBundleVersion does not carry a valid date: $canonical_version"
     exit 1
   }
+  release_date=$(printf '20%s-%02d-%02d' "${(@)match[1,3]}")
+}
+
+require_strictly_increasing_version() {
+  local version=${1:-$canonical_version}
+  local repo_root=${2:-$release_repo_root}
+  is_valid_calendar_version "$version" || {
+    print -u2 "Version must be a valid YY.M.D.N calendar version, got: $version"
+    return 1
+  }
+  local target_tag="v$version"
+  local tag_check_status=0
+  git -C "$repo_root" show-ref --verify --quiet "refs/tags/$target_tag" 2>/dev/null || tag_check_status=$?
+  if (( tag_check_status == 0 )); then
+    print -u2 "Release tag $target_tag already exists; bump to a strictly newer version"
+    return 1
+  elif (( tag_check_status != 1 )); then
+    print -u2 "Could not inspect git tags in $repo_root"
+    return 1
+  fi
+
+  local highest_tag
+  highest_tag=$(highest_calendar_version_tag "$repo_root") || return 1
+  if [[ -n "$highest_tag" ]]; then
+    local highest_version=${highest_tag#v}
+    if ! calendar_version_gt "$version" "$highest_version"; then
+      print -u2 "Version $version must be strictly greater than existing release tag $highest_tag"
+      return 1
+    fi
+  fi
 }
 
 require_matching_extension_version() {
