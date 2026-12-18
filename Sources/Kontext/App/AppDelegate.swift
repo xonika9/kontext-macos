@@ -14,6 +14,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let extensionManager: FinderExtensionManager
     private let executor: ActionExecutor
     private let earlyURLInterceptor: EarlyURLInterceptor
+    private let singleInstanceGate: SingleInstanceGate
+    private let templatesDirectoryURL: URL
 
     let updates: UpdateViewModel
     let settings: SettingsViewModel
@@ -23,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var updater: SparkleUpdaterService?
     private var updaterStartup: Task<Void, Never>?
     private var extensionRegistrationTask: Task<Void, Never>?
+    private var incomingCommandTasks: [UUID: Task<Void, Never>] = [:]
     private var isTerminating = false
 
     override convenience init() {
@@ -33,7 +36,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             loginItem: LoginItemController(),
             updates: UpdateViewModel(),
             executor: ActionExecutor(),
-            earlyURLInterceptor: .shared
+            earlyURLInterceptor: .shared,
+            singleInstanceGate: .shared,
+            vsCodeLocator: VSCodeLocator(),
+            notifications: DistributedNotificationPoster(),
+            workspaceOpener: SystemWorkspaceOpener(),
+            templatesDirectoryURL: KontextConstants.templatesDirectoryURL()
         )
     }
 
@@ -44,19 +52,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         loginItem: LoginItemController,
         updates: UpdateViewModel,
         executor: ActionExecutor,
-        earlyURLInterceptor: EarlyURLInterceptor = .shared
+        earlyURLInterceptor: EarlyURLInterceptor = .shared,
+        singleInstanceGate: SingleInstanceGate = .shared,
+        vsCodeLocator: any VSCodeLocating = VSCodeLocator(),
+        notifications: any NotificationPosting = DistributedNotificationPoster(),
+        workspaceOpener: any WorkspaceOpening = SystemWorkspaceOpener(),
+        templatesDirectoryURL: URL = KontextConstants.templatesDirectoryURL()
     ) {
         self.tokenStore = tokenStore
         self.extensionManager = extensionManager
         self.executor = executor
         self.earlyURLInterceptor = earlyURLInterceptor
+        self.singleInstanceGate = singleInstanceGate
+        self.templatesDirectoryURL = templatesDirectoryURL
         self.updates = updates
         self.settings = SettingsViewModel(
             configStore: configStore,
-            vsCodeLocator: VSCodeLocator(),
+            vsCodeLocator: vsCodeLocator,
             extensionManager: extensionManager,
             loginItem: loginItem,
             updates: updates,
+            notifications: notifications,
+            workspaceOpener: workspaceOpener,
+            templatesDirectoryURL: templatesDirectoryURL,
             refreshExtensionOnInit: false
         )
         super.init()
@@ -72,11 +90,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         configureStatusItem()
         scheduleUpdaterStartup()
         registerExtensionIfNeeded()
+        attachIncomingURLHandlers()
+    }
 
-        SingleInstanceGate.shared.onActivationRequest = { [weak self] in
+    func attachIncomingURLHandlers() {
+        singleInstanceGate.onActivationRequest = { [weak self] in
             self?.activateFromAnotherInstance()
         }
-        SingleInstanceGate.shared.onForwardedURL = { [weak self] url in
+        singleInstanceGate.onForwardedURL = { [weak self] url in
             self?.handleIncomingURL(url)
         }
 
@@ -126,7 +147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func prepareSupportDirectory() {
         _ = try? tokenStore.ensureToken()
         try? FileManager.default.createDirectory(
-            at: KontextConstants.templatesDirectoryURL(),
+            at: templatesDirectoryURL,
             withIntermediateDirectories: true
         )
     }
@@ -394,14 +415,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     // MARK: - Incoming URLs
 
-    func handleIncomingURL(_ url: URL) {
+    @discardableResult
+    func handleIncomingURL(_ url: URL) -> Task<Void, Never>? {
         guard let token = tokenStore.readToken(),
               let command = try? ActionURLCodec.decode(url, expectedToken: token) else {
-            return
+            return nil
         }
+        let taskID = UUID()
         let executor = self.executor
-        Task {
+        let task = Task { [weak self] in
             await executor.execute(command)
+            self?.incomingCommandTasks.removeValue(forKey: taskID)
+        }
+        incomingCommandTasks[taskID] = task
+        return task
+    }
+
+    func waitForIncomingURLCommands() async {
+        while !incomingCommandTasks.isEmpty {
+            let tasks = Array(incomingCommandTasks.values)
+            for task in tasks {
+                await task.value
+            }
         }
     }
 

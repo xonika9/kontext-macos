@@ -1,4 +1,6 @@
 import AppKit
+import Foundation
+import KontextCore
 import XCTest
 @testable import Kontext
 
@@ -24,7 +26,7 @@ final class AppDelegatePopoverTests: XCTestCase {
     }
 
     func testMainMenuWiresSettingsAndQuitShortcuts() throws {
-        let delegate = AppDelegate()
+        let delegate = try makeIsolatedAppDelegate()
         let mainMenu = delegate.makeMainMenu()
         let appSubmenu = try XCTUnwrap(mainMenu.items.first?.submenu)
         let shortcuts = appSubmenu.items.compactMap { item -> String? in
@@ -32,6 +34,48 @@ final class AppDelegatePopoverTests: XCTestCase {
         }
         XCTAssertEqual(shortcuts, [",", "q"])
         XCTAssertTrue(appSubmenu.items.filter { !$0.isSeparatorItem }.allSatisfy { $0.target === delegate })
+    }
+
+    private func makeIsolatedAppDelegate() throws -> AppDelegate {
+        let root = try makeTempDirectory(prefix: "kontext-appdelegate-popover")
+        let templatesURL = root.appendingPathComponent("Templates", isDirectory: true)
+        let suiteName = "dev.gotacat.Kontext.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        addTeardownBlock {
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        let locator = FakeVSCodeLocator(url: nil)
+        let executor = ActionExecutor(
+            vsCodeLocator: locator,
+            launcher: PopoverStubAppLauncher(),
+            fileRevealer: PopoverStubFileRevealer(),
+            templatesDirectoryURL: templatesURL
+        )
+        let gate = SingleInstanceGate(
+            lock: InstanceLock(url: root.appendingPathComponent("instance.lock")),
+            channel: PopoverStubActivationChannel(),
+            sleep: { _ in }
+        )
+
+        return AppDelegate(
+            tokenStore: IPCTokenStore(fileURL: root.appendingPathComponent("ipc.token")),
+            configStore: KontextConfigStore(fileURL: root.appendingPathComponent("config.json")),
+            extensionManager: FinderExtensionManager(
+                runner: PopoverStubProcessRunner(),
+                userDefaults: defaults,
+                environment: [FinderExtensionManager.smokeSkipRegistrationEnvironmentKey: "1"]
+            ),
+            loginItem: LoginItemController(service: PopoverStubLoginItemService()),
+            updates: UpdateViewModel(),
+            executor: executor,
+            earlyURLInterceptor: EarlyURLInterceptor(),
+            singleInstanceGate: gate,
+            vsCodeLocator: locator,
+            notifications: PopoverStubNotificationPoster(),
+            workspaceOpener: PopoverStubWorkspaceOpener(),
+            templatesDirectoryURL: templatesURL
+        )
     }
 
     private func makeMouseEvent(
@@ -52,4 +96,42 @@ final class AppDelegatePopoverTests: XCTestCase {
             )
         )
     }
+}
+
+private struct PopoverStubProcessRunner: ProcessRunning {
+    func run(executablePath: String, arguments: [String]) throws -> ProcessResult {
+        ProcessResult(exitCode: 0)
+    }
+}
+
+@MainActor
+private final class PopoverStubLoginItemService: LoginItemServicing {
+    var status: LoginItemController.Status = .disabled
+    func register() throws {}
+    func unregister() throws {}
+    func openSystemSettings() {}
+}
+
+private struct PopoverStubNotificationPoster: NotificationPosting {
+    func postConfigChanged() {}
+}
+
+private final class PopoverStubWorkspaceOpener: WorkspaceOpening {
+    @discardableResult
+    func open(_ url: URL) -> Bool { true }
+}
+
+private struct PopoverStubAppLauncher: ExternalAppLaunching {
+    func launchVSCode(bundleIdentifier: String, applicationURL: URL, targetURLs: [URL]) async throws {}
+}
+
+private struct PopoverStubFileRevealer: FileRevealing {
+    func reveal(_ urls: [URL]) {}
+}
+
+private final class PopoverStubActivationChannel: InstanceActivationChannel, @unchecked Sendable {
+    func observeActivationRequests(_ handler: @escaping @Sendable () -> Void) {}
+    func postActivationRequest() {}
+    func observeForwardedURLs(_ handler: @escaping @Sendable (URL) -> Void) {}
+    func postForwardedURL(_ url: URL) {}
 }
