@@ -525,6 +525,22 @@ class ReleaseScriptTests(unittest.TestCase):
                 "## 26.11.21.1 — 2026-11-21\n\nOlder.\n",
                 "empty",
             ),
+            (
+                "subheadings-only",
+                "## 26.11.22.1 — 2026-11-22\n\n"
+                "### Added\n\n### Changed\n\n### Fixed\n\n### Removed\n\n"
+                "## 26.11.21.1 — 2026-11-21\n\nOlder.\n",
+                "empty",
+            ),
+            (
+                "comments-and-subheadings",
+                "## 26.11.22.1 — 2026-11-22\n\n"
+                "### Added <!-- placeholder -->\n\n"
+                "<!--\n- Draft bullet inside comment\n-->\n\n"
+                "#### Details\n\n"
+                "## 26.11.21.1 — 2026-11-21\n\nOlder.\n",
+                "empty",
+            ),
         )
         for name, changelog, message in cases:
             with self.subTest(name=name):
@@ -532,6 +548,82 @@ class ReleaseScriptTests(unittest.TestCase):
                 result = self.run_release_checks()
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
+
+    def test_extract_release_notes_requires_substantive_content_and_preserves_formatting(self):
+        def run_extract():
+            return subprocess.run(
+                [
+                    "/bin/zsh", "-c",
+                    "source scripts/release-metadata.sh; extract_release_notes",
+                ],
+                cwd=self.root, text=True, capture_output=True, timeout=20,
+            )
+
+        rejected = (
+            (
+                "empty-subheadings",
+                "## 26.11.22.1 — 2026-11-22\n\n"
+                "### Added\n\n### Changed\n\n#### Sub\n\n### Removed\n\n"
+                "## 26.11.21.1 — 2026-11-21\n\n- Older note.\n",
+            ),
+            (
+                "single-line-comment",
+                "## 26.11.22.1 — 2026-11-22\n\n"
+                "<!-- release notes TBD -->\n\n"
+                "## 26.11.21.1 — 2026-11-21\n\n- Older note.\n",
+            ),
+            (
+                "multiline-comment",
+                "## 26.11.22.1 — 2026-11-22\n\n"
+                "<!--\n- Hidden bullet\n### Hidden heading\n-->\n\n"
+                "## 26.11.21.1 — 2026-11-21\n\n- Older note.\n",
+            ),
+            (
+                "subheadings-and-comments",
+                "## 26.11.22.1 — 2026-11-22\n\n"
+                "<!-- top comment -->\n"
+                "### Главное <!-- inline comment -->\n\n"
+                "<!--\n- Commented out item\n-->\n\n"
+                "### Установка и обновление\n\n"
+                "## 26.11.21.1 — 2026-11-21\n\n- Older note.\n",
+            ),
+        )
+        for name, changelog in rejected:
+            with self.subTest(rejected=name):
+                (self.root / "CHANGELOG.md").write_text(changelog)
+                result = run_extract()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("empty", result.stderr)
+
+        expected_body = (
+            "\n"
+            "### Главное\n"
+            "\n"
+            "<!-- internal note -->\n"
+            "- First item with `code`.\n"
+            "  - Indented detail.\n"
+            "\n"
+            "### Fixed"
+        )
+        (self.root / "CHANGELOG.md").write_text(
+            "## Unreleased\n\n- Unreleased item.\n\n"
+            f"## 26.11.22.1 — 2026-11-22\n{expected_body}\n\n"
+            "## 26.11.21.1 — 2026-11-21\n\n- Older note.\n"
+        )
+        result = run_extract()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, expected_body + "\n")
+        self.assertNotIn("Unreleased", result.stdout)
+        self.assertNotIn("Older note.", result.stdout)
+
+        trailing_body = "\n<!--\ncomment\n--> - Added after comment."
+        (self.root / "CHANGELOG.md").write_text(
+            f"## 26.11.22.1 — 2026-11-22\n{trailing_body}\n"
+        )
+        result = run_extract()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, trailing_body + "\n")
 
     def test_build_release_artifacts_rejects_bad_changelog_before_touching_artifacts(self):
         self.write_executable(self.tools / "generate_appcast", '''#!/bin/zsh
@@ -571,6 +663,13 @@ print -r -- fixture-disk-image > "$dmg_path"
             (
                 "empty",
                 "## 26.11.22.1 — 2026-11-22\n\n"
+                "## 26.11.21.1 — 2026-11-21\n\nOlder notes.\n",
+                "empty",
+            ),
+            (
+                "subheadings-only",
+                "## 26.11.22.1 — 2026-11-22\n\n"
+                "### Added\n\n### Fixed\n\n"
                 "## 26.11.21.1 — 2026-11-21\n\nOlder notes.\n",
                 "empty",
             ),

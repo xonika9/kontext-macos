@@ -103,15 +103,44 @@ extract_release_notes() {
         printf "CHANGELOG.md has no section '\''%s'\''\n", heading > "/dev/stderr"
         exit 1
       }
+      in_comment = 0
+      has_content = 0
       for (i = start + 1; i <= NR; i++) {
         if (lines[i] ~ /^## /) break
         print lines[i]
+        line = lines[i]
+        visible = ""
+        while (length(line) > 0) {
+          if (in_comment) {
+            close_idx = index(line, "-->")
+            if (close_idx == 0) {
+              line = ""
+            } else {
+              line = substr(line, close_idx + 3)
+              in_comment = 0
+            }
+          } else {
+            open_idx = index(line, "<!--")
+            if (open_idx == 0) {
+              visible = visible line
+              line = ""
+            } else {
+              visible = visible substr(line, 1, open_idx - 1)
+              line = substr(line, open_idx + 4)
+              in_comment = 1
+            }
+          }
+        }
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", visible)
+        if (visible != "" && visible !~ /^###+([[:space:]]|$)/) {
+          has_content = 1
+        }
+      }
+      if (!has_content) {
+        printf "CHANGELOG.md section for %s is empty\n", version > "/dev/stderr"
+        exit 1
       }
     }
   ' "$changelog_path") || return 1
-  [[ -n "${notes//[[:space:]]/}" ]] || {
-    print -u2 "CHANGELOG.md section for $canonical_version is empty"
-    return 1
-  }
   print -r -- "$notes"
 }
