@@ -111,61 +111,46 @@ public struct IPCTokenStore {
         }
 
         let directory = fileURL.deletingLastPathComponent()
-        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let dirDescriptor = try KontextConstants.openOrCreatePrivateDirectory(
+            at: directory,
+            fileManager: fileManager
+        )
+        defer { close(dirDescriptor) }
 
         let token = Self.generateToken()
-        let tempURL = directory.appendingPathComponent(
-            ".\(fileURL.lastPathComponent).\(UUID().uuidString).tmp",
-            isDirectory: false
-        )
+        let fileName = fileURL.lastPathComponent
+        let tempName = ".\(fileName).\(UUID().uuidString).tmp"
 
-        let descriptor = open(
-            tempURL.path,
+        let descriptor = openat(
+            dirDescriptor,
+            tempName,
             O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
             0o600
         )
         guard descriptor >= 0 else {
-            throw IPCTokenStoreError.writeFailed(tempURL.path)
+            throw IPCTokenStoreError.writeFailed(tempName)
         }
         var shouldRemoveTemp = true
         defer {
             if shouldRemoveTemp {
-                unlink(tempURL.path)
+                unlinkat(dirDescriptor, tempName, 0)
             }
         }
 
         let tokenData = Data(token.utf8)
-        guard fchmod(descriptor, 0o600) == 0, Self.writeAll(tokenData, to: descriptor) else {
+        guard fchmod(descriptor, 0o600) == 0, KontextConstants.writeAll(tokenData, to: descriptor) else {
             close(descriptor)
-            throw IPCTokenStoreError.writeFailed(tempURL.path)
+            throw IPCTokenStoreError.writeFailed(tempName)
         }
-        close(descriptor)
+        guard close(descriptor) == 0 else {
+            throw IPCTokenStoreError.writeFailed(tempName)
+        }
 
-        if rename(tempURL.path, fileURL.path) != 0 {
+        if renameat(dirDescriptor, tempName, dirDescriptor, fileName) != 0 {
             throw IPCTokenStoreError.atomicReplaceFailed(errno)
         }
         shouldRemoveTemp = false
 
         return token
-    }
-
-    private static func writeAll(_ data: Data, to descriptor: Int32) -> Bool {
-        data.withUnsafeBytes { rawBuffer -> Bool in
-            guard let baseAddress = rawBuffer.bindMemory(to: UInt8.self).baseAddress else {
-                return false
-            }
-            var offset = 0
-            while offset < rawBuffer.count {
-                let written = write(descriptor, baseAddress.advanced(by: offset), rawBuffer.count - offset)
-                if written > 0 {
-                    offset += written
-                } else if written == -1 && errno == EINTR {
-                    continue
-                } else {
-                    return false
-                }
-            }
-            return true
-        }
     }
 }

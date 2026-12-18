@@ -39,17 +39,20 @@ final class InstanceLock {
             return true
         }
 
+        let dirDescriptor: Int32
         do {
-            try fileManager.createDirectory(
+            dirDescriptor = try KontextConstants.openOrCreatePrivateDirectory(
                 at: url.deletingLastPathComponent(),
-                withIntermediateDirectories: true
+                fileManager: fileManager
             )
         } catch {
             throw Failure.unavailableLockFile
         }
+        defer { close(dirDescriptor) }
 
-        let opened = open(
-            url.path,
+        let opened = openat(
+            dirDescriptor,
+            url.lastPathComponent,
             O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW,
             0o600
         )
