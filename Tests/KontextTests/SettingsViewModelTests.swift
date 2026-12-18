@@ -242,6 +242,145 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertEqual(fixture.extensionManager.openSettingsCallCount, 1)
     }
 
+    func testCoalescingConcurrentRefreshCallsInvokesSingleProbeAndAllowsSubsequentRefresh() async throws {
+        let fixture = try makeFixture()
+        let model = fixture.makeModel(refreshExtensionOnInit: false)
+        fixture.extensionManager.status = .enabled
+
+        let probeStarted = expectation(description: "First status probe starts")
+        let gate = DispatchSemaphore(value: 0)
+        fixture.extensionManager.onQueryStart = {
+            probeStarted.fulfill()
+        }
+        fixture.extensionManager.queryGate = gate
+
+        for _ in 0..<20 {
+            model.refresh()
+        }
+
+        await fulfillment(of: [probeStarted], timeout: 2)
+        XCTAssertEqual(
+            fixture.extensionManager.queryCallCount,
+            1,
+            "Concurrent refresh() calls must coalesce onto a single in-flight probe"
+        )
+
+        gate.signal()
+        await model.waitForExtensionStatusRefresh()
+
+        XCTAssertEqual(fixture.extensionManager.queryCallCount, 1)
+        XCTAssertEqual(model.extensionStatus, .enabled)
+
+        fixture.extensionManager.onQueryStart = nil
+        fixture.extensionManager.queryGate = nil
+        fixture.extensionManager.status = .disabled
+
+        model.refresh()
+        await model.waitForExtensionStatusRefresh()
+
+        XCTAssertEqual(
+            fixture.extensionManager.queryCallCount,
+            2,
+            "A refresh() after the in-flight probe finishes must start a fresh probe"
+        )
+        XCTAssertEqual(model.extensionStatus, .disabled)
+    }
+
+    func testStaleStatusResponseFinishingAfterReloadDoesNotOverwriteNewerStatus() async throws {
+        let fixture = try makeFixture()
+        let model = fixture.makeModel(refreshExtensionOnInit: false)
+
+        let staleProbeStarted = expectation(description: "Stale status probe starts")
+        let staleProbeGate = DispatchSemaphore(value: 0)
+        fixture.extensionManager.queryHandler = { callIndex in
+            switch callIndex {
+            case 1:
+                staleProbeStarted.fulfill()
+                staleProbeGate.wait()
+                return .notRegistered
+            case 2:
+                return .enabled
+            default:
+                return .disabled
+            }
+        }
+
+        let staleRefreshTask = model.refreshExtensionStatus()
+        await fulfillment(of: [staleProbeStarted], timeout: 2)
+
+        model.reloadExtension()
+        await model.waitForExtensionStatusRefresh()
+
+        XCTAssertEqual(model.extensionStatus, .enabled)
+        XCTAssertFalse(model.isReloadingExtension)
+
+        staleProbeGate.signal()
+        await staleRefreshTask.value
+
+        XCTAssertEqual(
+            model.extensionStatus,
+            .enabled,
+            "Late status response from an older generation must not overwrite a newer result"
+        )
+
+        model.refresh()
+        await model.waitForExtensionStatusRefresh()
+        XCTAssertEqual(model.extensionStatus, .disabled)
+    }
+
+    func testReloadExtensionExposesBusyStateAndResetsOnSuccessAndFailure() async throws {
+        let fixture = try makeFixture()
+        let model = fixture.makeModel(refreshExtensionOnInit: false)
+        XCTAssertFalse(model.isReloadingExtension)
+
+        let successStarted = expectation(description: "First reload enters registerAndEnable")
+        let successGate = DispatchSemaphore(value: 0)
+        fixture.extensionManager.onRegisterStart = {
+            successStarted.fulfill()
+        }
+        fixture.extensionManager.registerGate = successGate
+        fixture.extensionManager.statusAfterRegister = .enabled
+
+        model.reloadExtension()
+        XCTAssertTrue(model.isReloadingExtension)
+        await fulfillment(of: [successStarted], timeout: 2)
+        XCTAssertTrue(model.isReloadingExtension)
+
+        // Second click while busy is ignored without resetting busy state.
+        model.reloadExtension()
+        XCTAssertTrue(model.isReloadingExtension)
+
+        successGate.signal()
+        await model.waitForExtensionStatusRefresh()
+
+        XCTAssertFalse(model.isReloadingExtension)
+        XCTAssertEqual(model.extensionStatus, .enabled)
+        XCTAssertNil(model.extensionErrorMessage)
+        XCTAssertEqual(fixture.extensionManager.registerCallCount, 1)
+
+        let failureStarted = expectation(description: "Second reload enters registerAndEnable")
+        let failureGate = DispatchSemaphore(value: 0)
+        fixture.extensionManager.onRegisterStart = {
+            failureStarted.fulfill()
+        }
+        fixture.extensionManager.registerGate = failureGate
+        fixture.extensionManager.registerError = StubError(message: "Registration failed")
+        fixture.extensionManager.status = .notRegistered
+
+        model.reloadExtension()
+        XCTAssertTrue(model.isReloadingExtension)
+        await fulfillment(of: [failureStarted], timeout: 2)
+        XCTAssertTrue(model.isReloadingExtension)
+
+        failureGate.signal()
+        await model.waitForExtensionStatusRefresh()
+
+        XCTAssertFalse(model.isReloadingExtension)
+        XCTAssertEqual(model.extensionStatus, .notRegistered)
+        XCTAssertEqual(model.extensionErrorMessage, "Registration failed")
+        XCTAssertEqual(fixture.extensionManager.registerCallCount, 2)
+    }
+
     // MARK: - Login item
 
     func testLoginItemErrorIsReportedAndLeavesToggleOff() throws {
@@ -374,7 +513,8 @@ private struct Fixture {
 
     func makeModel(
         vsCodeLocator: any VSCodeLocating = FakeVSCodeLocator(url: nil),
-        updates: UpdateViewModel = UpdateViewModel()
+        updates: UpdateViewModel = UpdateViewModel(),
+        refreshExtensionOnInit: Bool = true
     ) -> SettingsViewModel {
         SettingsViewModel(
             configStore: configStore,
@@ -385,7 +525,8 @@ private struct Fixture {
             notifications: notifications,
             workspaceOpener: workspaceOpener,
             appBundleURL: Bundle.main.bundleURL,
-            templatesDirectoryURL: templatesURL
+            templatesDirectoryURL: templatesURL,
+            refreshExtensionOnInit: refreshExtensionOnInit
         )
     }
 }
@@ -451,13 +592,29 @@ private final class FinderExtensionManagerSpy: FinderExtensionManaging, @uncheck
     private var storedStatus: FinderExtensionManager.Status = .unknown
     private var storedRegisterError: Error?
     private var storedRegisterCallCount = 0
+    private var storedQueryCallCount = 0
     private var storedOpenSettingsCallCount = 0
     private var storedLastAppBundleURL: URL?
     private var storedStatusRequestsAtRegister: FinderExtensionManager.Status?
+    private var storedOnQueryStart: (@Sendable () -> Void)?
     private var storedQueryGate: DispatchSemaphore?
+    private var storedQueryHandler: (@Sendable (Int) -> FinderExtensionManager.Status)?
     private var storedOnRegisterStart: (@Sendable () -> Void)?
     private var storedRegisterGate: DispatchSemaphore?
     private var storedLastQueryWasOnMainThread: Bool?
+
+    var onQueryStart: (@Sendable () -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return storedOnQueryStart
+        }
+        set {
+            lock.lock()
+            storedOnQueryStart = newValue
+            lock.unlock()
+        }
+    }
 
     var queryGate: DispatchSemaphore? {
         get {
@@ -470,6 +627,25 @@ private final class FinderExtensionManagerSpy: FinderExtensionManaging, @uncheck
             storedQueryGate = newValue
             lock.unlock()
         }
+    }
+
+    var queryHandler: (@Sendable (Int) -> FinderExtensionManager.Status)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return storedQueryHandler
+        }
+        set {
+            lock.lock()
+            storedQueryHandler = newValue
+            lock.unlock()
+        }
+    }
+
+    var queryCallCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedQueryCallCount
     }
 
     var onRegisterStart: (@Sendable () -> Void)? {
@@ -558,10 +734,18 @@ private final class FinderExtensionManagerSpy: FinderExtensionManaging, @uncheck
 
     func currentStatus() -> FinderExtensionManager.Status {
         lock.lock()
+        storedQueryCallCount += 1
+        let callIndex = storedQueryCallCount
         let current = storedStatus
+        let onStart = storedOnQueryStart
         let gate = storedQueryGate
+        let handler = storedQueryHandler
         storedLastQueryWasOnMainThread = Thread.isMainThread
         lock.unlock()
+        if let handler {
+            return handler(callIndex)
+        }
+        onStart?()
         gate?.wait()
         return current
     }
