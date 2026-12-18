@@ -17,6 +17,7 @@
 "settings.vscode.notInstalled" = "VS Code не найден";
 "settings.templates.title" = "Пользовательские шаблоны";
 "settings.templates.open" = "Открыть папку";
+"settings.templates.openError" = "Не удалось открыть папку шаблонов.";
 
 "settings.extension.titleFormat" = "Расширение Finder: %@";
 "settings.extension.status.enabled" = "Включено";

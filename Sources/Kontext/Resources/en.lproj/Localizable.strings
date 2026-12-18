@@ -17,6 +17,7 @@
 "settings.vscode.notInstalled" = "VS Code not installed";
 "settings.templates.title" = "Custom Templates";
 "settings.templates.open" = "Open Folder";
+"settings.templates.openError" = "Couldn't open the Templates folder.";
 
 "settings.extension.titleFormat" = "Finder Extension: %@";
 "settings.extension.status.enabled" = "Enabled";
