@@ -73,7 +73,7 @@ final class ActionExecutorTests: XCTestCase {
             try await executor.openInVSCode(targets: [existing, missing])
             XCTFail("Expected targetNotFound")
         } catch {
-            XCTAssertEqual(error as? ActionExecutorError, .targetNotFound(missing.standardizedFileURL.path))
+            XCTAssertEqual(error as? ActionExecutorError, .targetNotFound)
         }
         XCTAssertTrue(launcher.calls.isEmpty)
     }
@@ -280,17 +280,14 @@ final class ActionExecutorTests: XCTestCase {
             _ = try executor.createFile(destination: file, templateID: "md")
             XCTFail("Expected destinationNotDirectory")
         } catch {
-            XCTAssertEqual(error as? ActionExecutorError, .destinationNotDirectory(file.standardizedFileURL.path))
+            XCTAssertEqual(error as? ActionExecutorError, .destinationNotDirectory)
         }
 
         do {
             _ = try executor.createFile(destination: missingDirectory, templateID: "md")
             XCTFail("Expected destinationNotFound")
         } catch {
-            XCTAssertEqual(
-                error as? ActionExecutorError,
-                .destinationNotFound(missingDirectory.standardizedFileURL.path)
-            )
+            XCTAssertEqual(error as? ActionExecutorError, .destinationNotFound)
         }
 
         XCTAssertTrue(revealer.revealedBatches.isEmpty)
@@ -308,7 +305,7 @@ final class ActionExecutorTests: XCTestCase {
             _ = try executor.createFile(destination: destination, templateID: "missing-template")
             XCTFail("Expected templateNotFound")
         } catch {
-            XCTAssertEqual(error as? ActionExecutorError, .templateNotFound("missing-template"))
+            XCTAssertEqual(error as? ActionExecutorError, .templateNotFound)
         }
 
         let contents = try FileManager.default.contentsOfDirectory(atPath: destination.path)
@@ -359,7 +356,85 @@ final class ActionExecutorTests: XCTestCase {
         XCTAssertTrue(revealer.revealedBatches.isEmpty)
     }
 
+    func testActionExecutorErrorsExcludePrivatePathsTemplatesAndSystemStrings() async throws {
+        let root = try makeTempDirectory()
+        let executor = makeExecutor(root: root)
+
+        let missingTargetMarker = "secret-missing-target"
+        let missingTarget = root.appendingPathComponent("\(missingTargetMarker).txt")
+        do {
+            try await executor.openInVSCode(targets: [missingTarget])
+            XCTFail("Expected targetNotFound")
+        } catch {
+            XCTAssertEqual(error as? ActionExecutorError, .targetNotFound)
+            assertErrorExcludesMarker(error, marker: missingTargetMarker)
+        }
+
+        let missingDestMarker = "secret-missing-dest"
+        let missingDest = root.appendingPathComponent(missingDestMarker, isDirectory: true)
+        do {
+            _ = try executor.createFile(destination: missingDest, templateID: "md")
+            XCTFail("Expected destinationNotFound")
+        } catch {
+            XCTAssertEqual(error as? ActionExecutorError, .destinationNotFound)
+            assertErrorExcludesMarker(error, marker: missingDestMarker)
+        }
+
+        let fileDestMarker = "secret-file-dest"
+        let fileDest = root.appendingPathComponent("\(fileDestMarker).txt")
+        try Data().write(to: fileDest)
+        do {
+            _ = try executor.createFile(destination: fileDest, templateID: "md")
+            XCTFail("Expected destinationNotDirectory")
+        } catch {
+            XCTAssertEqual(error as? ActionExecutorError, .destinationNotDirectory)
+            assertErrorExcludesMarker(error, marker: fileDestMarker)
+        }
+
+        let validDest = root.appendingPathComponent("ValidDest", isDirectory: true)
+        try FileManager.default.createDirectory(at: validDest, withIntermediateDirectories: true)
+        let templateMarker = "secret-private-template.md"
+        do {
+            _ = try executor.createFile(destination: validDest, templateID: templateMarker)
+            XCTFail("Expected templateNotFound")
+        } catch {
+            XCTAssertEqual(error as? ActionExecutorError, .templateNotFound)
+            assertErrorExcludesMarker(error, marker: templateMarker)
+        }
+
+        let readOnlyMarker = "secret-readonly-dest"
+        let readOnlyDest = root.appendingPathComponent(readOnlyMarker, isDirectory: true)
+        try FileManager.default.createDirectory(at: readOnlyDest, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: readOnlyDest.path)
+        addTeardownBlock {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: readOnlyDest.path)
+        }
+        do {
+            _ = try executor.createFile(destination: readOnlyDest, templateID: "txt")
+            XCTFail("Expected creationFailed")
+        } catch {
+            XCTAssertEqual(error as? ActionExecutorError, .creationFailed)
+            assertErrorExcludesMarker(error, marker: readOnlyMarker)
+            assertErrorExcludesMarker(error, marker: "Untitled.txt")
+        }
+
+        let launchError: Error = ActionExecutorError.launchFailed
+        XCTAssertEqual(launchError as? ActionExecutorError, .launchFailed)
+        XCTAssertNotEqual(ActionExecutorError.launchFailed, .creationFailed)
+    }
+
     // MARK: - Helpers
+
+    private func assertErrorExcludesMarker(
+        _ error: Error,
+        marker: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        XCTAssertFalse(String(describing: error).contains(marker), "String(describing:) leaked marker", file: file, line: line)
+        XCTAssertFalse(String(reflecting: error).contains(marker), "String(reflecting:) leaked marker", file: file, line: line)
+        XCTAssertFalse(error.localizedDescription.contains(marker), "localizedDescription leaked marker", file: file, line: line)
+    }
 
     private func makeExecutor(
         locator: any VSCodeLocating = FakeVSCodeLocator(

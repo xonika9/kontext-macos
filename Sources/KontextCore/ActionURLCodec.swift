@@ -17,15 +17,15 @@ public struct KontextCommand: Equatable, Sendable {
 public enum ActionURLCodecError: Error, Equatable, Sendable {
     case encodingFailed
     case malformedURL
-    case invalidScheme(String?)
-    case invalidHost(String?)
+    case invalidScheme
+    case invalidHost
     case urlTooLarge(Int)
-    case invalidAction(String?)
+    case invalidAction
     case missingToken
     case tokenMismatch
     case missingTargets
-    case invalidTarget(String)
-    case pathTraversal(String)
+    case invalidTarget
+    case pathTraversal
 }
 
 public enum ActionURLCodec {
@@ -71,10 +71,10 @@ public enum ActionURLCodec {
             throw ActionURLCodecError.malformedURL
         }
         guard components.scheme == KontextConstants.urlScheme else {
-            throw ActionURLCodecError.invalidScheme(components.scheme)
+            throw ActionURLCodecError.invalidScheme
         }
         guard components.host == KontextConstants.urlHost else {
-            throw ActionURLCodecError.invalidHost(components.host)
+            throw ActionURLCodecError.invalidHost
         }
 
         try validateURLSize(url)
@@ -101,7 +101,7 @@ public enum ActionURLCodec {
         }
 
         guard let actionRaw, let action = ActionID(rawValue: actionRaw) else {
-            throw ActionURLCodecError.invalidAction(actionRaw)
+            throw ActionURLCodecError.invalidAction
         }
 
         let token = tokenValue ?? ""
@@ -148,10 +148,10 @@ public enum ActionURLCodec {
 
     private static func validateTargetPath(_ path: String) throws {
         guard path.hasPrefix("/") else {
-            throw ActionURLCodecError.invalidTarget(path)
+            throw ActionURLCodecError.invalidTarget
         }
         if path.split(separator: "/", omittingEmptySubsequences: true).contains("..") {
-            throw ActionURLCodecError.pathTraversal(path)
+            throw ActionURLCodecError.pathTraversal
         }
     }
 }

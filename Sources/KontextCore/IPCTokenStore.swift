@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 public enum IPCTokenStoreError: Error, Equatable, Sendable {
-    case writeFailed(String)
+    case writeFailed(Int32)
     case atomicReplaceFailed(Int32)
 }
 
@@ -125,7 +125,7 @@ public struct IPCTokenStore {
             0o600
         )
         guard descriptor >= 0 else {
-            throw IPCTokenStoreError.writeFailed(tempURL.path)
+            throw IPCTokenStoreError.writeFailed(errno)
         }
         var shouldRemoveTemp = true
         defer {
@@ -136,8 +136,9 @@ public struct IPCTokenStore {
 
         let tokenData = Data(token.utf8)
         guard fchmod(descriptor, 0o600) == 0, Self.writeAll(tokenData, to: descriptor) else {
+            let errorCode = errno
             close(descriptor)
-            throw IPCTokenStoreError.writeFailed(tempURL.path)
+            throw IPCTokenStoreError.writeFailed(errorCode)
         }
         close(descriptor)
 

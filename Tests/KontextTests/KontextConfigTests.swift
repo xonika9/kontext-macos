@@ -285,4 +285,44 @@ final class KontextConfigTests: XCTestCase {
         XCTAssertFalse(IPCTokenStore.constantTimeEquals("secret-token", "short"))
         XCTAssertFalse(IPCTokenStore.constantTimeEquals("short", "secret-token"))
     }
+
+    func testEnsureTokenErrorsExcludePrivatePathsAndPreserveErrorCodes() throws {
+        let directory = try makeTempDirectory()
+        let writeMarker = "secret-token-write-dir"
+        let readOnlyDir = directory.appendingPathComponent(writeMarker, isDirectory: true)
+        try FileManager.default.createDirectory(at: readOnlyDir, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: readOnlyDir.path)
+        addTeardownBlock {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: readOnlyDir.path)
+        }
+
+        let unwritableStore = IPCTokenStore(fileURL: readOnlyDir.appendingPathComponent("ipc.token"))
+        XCTAssertThrowsError(try unwritableStore.ensureToken()) { error in
+            guard case .writeFailed(let code) = error as? IPCTokenStoreError else {
+                return XCTFail("Expected IPCTokenStoreError.writeFailed, got \(error)")
+            }
+            XCTAssertEqual(code, EACCES)
+            for representation in [String(describing: error), String(reflecting: error), error.localizedDescription] {
+                XCTAssertFalse(representation.contains(writeMarker))
+                XCTAssertFalse(representation.contains("ipc.token"))
+            }
+        }
+
+        let replaceMarker = "secret-token-replace-dir"
+        let replaceParent = directory.appendingPathComponent(replaceMarker, isDirectory: true)
+        let directoryAtTokenPath = replaceParent.appendingPathComponent("ipc.token", isDirectory: true)
+        try FileManager.default.createDirectory(at: directoryAtTokenPath, withIntermediateDirectories: true)
+
+        let replaceStore = IPCTokenStore(fileURL: directoryAtTokenPath)
+        XCTAssertThrowsError(try replaceStore.ensureToken()) { error in
+            guard case .atomicReplaceFailed(let code) = error as? IPCTokenStoreError else {
+                return XCTFail("Expected IPCTokenStoreError.atomicReplaceFailed, got \(error)")
+            }
+            XCTAssertEqual(code, EISDIR)
+            for representation in [String(describing: error), String(reflecting: error), error.localizedDescription] {
+                XCTAssertFalse(representation.contains(replaceMarker))
+                XCTAssertFalse(representation.contains("ipc.token"))
+            }
+        }
+    }
 }

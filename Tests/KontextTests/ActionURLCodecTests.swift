@@ -109,7 +109,7 @@ final class ActionURLCodecTests: XCTestCase {
         let url = makeURL(scheme: "https", action: "copyPath", token: token, targets: ["/tmp"])
 
         XCTAssertThrowsError(try ActionURLCodec.decode(url)) { error in
-            XCTAssertEqual(error as? ActionURLCodecError, .invalidScheme("https"))
+            XCTAssertEqual(error as? ActionURLCodecError, .invalidScheme)
         }
     }
 
@@ -117,19 +117,19 @@ final class ActionURLCodecTests: XCTestCase {
         let url = makeURL(host: "other", action: "copyPath", token: token, targets: ["/tmp"])
 
         XCTAssertThrowsError(try ActionURLCodec.decode(url)) { error in
-            XCTAssertEqual(error as? ActionURLCodecError, .invalidHost("other"))
+            XCTAssertEqual(error as? ActionURLCodecError, .invalidHost)
         }
     }
 
     func testRejectsUnknownAndMissingActionID() {
         let unknownURL = makeURL(action: "runShell", token: token, targets: ["/tmp"])
         XCTAssertThrowsError(try ActionURLCodec.decode(unknownURL)) { error in
-            XCTAssertEqual(error as? ActionURLCodecError, .invalidAction("runShell"))
+            XCTAssertEqual(error as? ActionURLCodecError, .invalidAction)
         }
 
         let missingActionURL = makeURL(action: nil, token: token, targets: ["/tmp"])
         XCTAssertThrowsError(try ActionURLCodec.decode(missingActionURL)) { error in
-            XCTAssertEqual(error as? ActionURLCodecError, .invalidAction(nil))
+            XCTAssertEqual(error as? ActionURLCodecError, .invalidAction)
         }
     }
 
@@ -178,7 +178,7 @@ final class ActionURLCodecTests: XCTestCase {
     func testRejectsRelativePaths() {
         let url = makeURL(action: "openInVSCode", token: token, targets: ["relative/path.txt"])
         XCTAssertThrowsError(try ActionURLCodec.decode(url, expectedToken: token)) { error in
-            XCTAssertEqual(error as? ActionURLCodecError, .invalidTarget("relative/path.txt"))
+            XCTAssertEqual(error as? ActionURLCodecError, .invalidTarget)
         }
 
         XCTAssertThrowsError(
@@ -192,12 +192,12 @@ final class ActionURLCodecTests: XCTestCase {
         let traversal = "/Users/example/Documents/../../etc/passwd"
         let url = makeURL(action: "openInVSCode", token: token, targets: [traversal])
         XCTAssertThrowsError(try ActionURLCodec.decode(url, expectedToken: token)) { error in
-            XCTAssertEqual(error as? ActionURLCodecError, .pathTraversal(traversal))
+            XCTAssertEqual(error as? ActionURLCodecError, .pathTraversal)
         }
 
         let rawTraversalURL = makeURL(action: "openInVSCode", token: token, targets: ["/tmp/.."])
         XCTAssertThrowsError(try ActionURLCodec.decode(rawTraversalURL, expectedToken: token)) { error in
-            XCTAssertEqual(error as? ActionURLCodecError, .pathTraversal("/tmp/.."))
+            XCTAssertEqual(error as? ActionURLCodecError, .pathTraversal)
         }
     }
 
@@ -238,7 +238,76 @@ final class ActionURLCodecTests: XCTestCase {
         XCTAssertEqual(decoded.targets.first?.path, base)
     }
 
+    func testErrorsExcludePrivateMarkersFromDescriptionsAndReflection() {
+        let cases: [(URL, ActionURLCodecError, String)] = [
+            (
+                makeURL(scheme: "secret-scheme-marker", action: "copyPath", token: token, targets: ["/tmp"]),
+                .invalidScheme,
+                "secret-scheme-marker"
+            ),
+            (
+                makeURL(host: "secret-host-marker", action: "copyPath", token: token, targets: ["/tmp"]),
+                .invalidHost,
+                "secret-host-marker"
+            ),
+            (
+                makeURL(action: "secret-action-marker", token: token, targets: ["/tmp"]),
+                .invalidAction,
+                "secret-action-marker"
+            ),
+            (
+                makeURL(action: "openInVSCode", token: token, targets: ["secret-relative-marker/file.txt"]),
+                .invalidTarget,
+                "secret-relative-marker"
+            ),
+            (
+                makeURL(action: "openInVSCode", token: token, targets: ["/Users/secret-traversal-marker/../etc/passwd"]),
+                .pathTraversal,
+                "secret-traversal-marker"
+            )
+        ]
+
+        for (url, expectedError, marker) in cases {
+            XCTAssertThrowsError(try ActionURLCodec.decode(url, expectedToken: token)) { error in
+                XCTAssertEqual(error as? ActionURLCodecError, expectedError)
+                assertErrorExcludesMarker(error, marker: marker)
+                assertErrorExcludesMarker(error, marker: token)
+            }
+        }
+
+        let secretTokenMarker = String(repeating: "deadbeef", count: 8)
+        let wrongTokenURL = makeURL(action: "copyPath", token: secretTokenMarker, targets: ["/tmp"])
+        XCTAssertThrowsError(try ActionURLCodec.decode(wrongTokenURL, expectedToken: token)) { error in
+            XCTAssertEqual(error as? ActionURLCodecError, .tokenMismatch)
+            assertErrorExcludesMarker(error, marker: secretTokenMarker)
+            assertErrorExcludesMarker(error, marker: token)
+        }
+
+        let oversizedMarker = "secret-oversized-marker"
+        let hugePath = "/Users/\(oversizedMarker)/" + String(repeating: "a", count: ActionURLCodec.maxEncodedURLBytes + 1024)
+        let oversizedURL = makeURL(action: "openInVSCode", token: token, targets: [hugePath])
+        XCTAssertThrowsError(try ActionURLCodec.decode(oversizedURL, expectedToken: token)) { error in
+            guard case .urlTooLarge(let byteCount) = error as? ActionURLCodecError else {
+                return XCTFail("Expected urlTooLarge, got \(error)")
+            }
+            XCTAssertGreaterThan(byteCount, ActionURLCodec.maxEncodedURLBytes)
+            assertErrorExcludesMarker(error, marker: oversizedMarker)
+            assertErrorExcludesMarker(error, marker: token)
+        }
+    }
+
     // MARK: - Helpers
+
+    private func assertErrorExcludesMarker(
+        _ error: Error,
+        marker: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        XCTAssertFalse(String(describing: error).contains(marker), "String(describing:) leaked marker", file: file, line: line)
+        XCTAssertFalse(String(reflecting: error).contains(marker), "String(reflecting:) leaked marker", file: file, line: line)
+        XCTAssertFalse(error.localizedDescription.contains(marker), "localizedDescription leaked marker", file: file, line: line)
+    }
 
     private func makeURL(
         scheme: String = "kontext",

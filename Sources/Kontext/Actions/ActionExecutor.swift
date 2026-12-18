@@ -5,13 +5,13 @@ import KontextCore
 
 enum ActionExecutorError: Error, Equatable, Sendable {
     case noTargets
-    case targetNotFound(String)
+    case targetNotFound
     case vsCodeNotInstalled
-    case destinationNotFound(String)
-    case destinationNotDirectory(String)
-    case templateNotFound(String)
-    case creationFailed(String)
-    case launchFailed(String)
+    case destinationNotFound
+    case destinationNotDirectory
+    case templateNotFound
+    case creationFailed
+    case launchFailed
 }
 
 protocol ExternalAppLaunching: Sendable {
@@ -70,8 +70,8 @@ struct SystemExternalAppLauncher: ExternalAppLaunching {
                 withApplicationAt: applicationURL,
                 configuration: configuration
             ) { _, error in
-                if let error {
-                    continuation.resume(throwing: ActionExecutorError.launchFailed(error.localizedDescription))
+                if error != nil {
+                    continuation.resume(throwing: ActionExecutorError.launchFailed)
                 } else {
                     continuation.resume()
                 }
@@ -141,7 +141,7 @@ final class ActionExecutor: @unchecked Sendable {
         let standardizedTargets = targets.map(\.standardizedFileURL)
         for target in standardizedTargets {
             guard target.isFileURL, fileManager.fileExists(atPath: target.path) else {
-                throw ActionExecutorError.targetNotFound(target.path)
+                throw ActionExecutorError.targetNotFound
             }
         }
 
@@ -161,10 +161,10 @@ final class ActionExecutor: @unchecked Sendable {
         let directory = destination.standardizedFileURL
         var isDirectory: ObjCBool = false
         guard fileManager.fileExists(atPath: directory.path, isDirectory: &isDirectory) else {
-            throw ActionExecutorError.destinationNotFound(directory.path)
+            throw ActionExecutorError.destinationNotFound
         }
         guard isDirectory.boolValue else {
-            throw ActionExecutorError.destinationNotDirectory(directory.path)
+            throw ActionExecutorError.destinationNotDirectory
         }
 
         let resolvedTemplate = Self.resolveTemplate(
@@ -175,7 +175,7 @@ final class ActionExecutor: @unchecked Sendable {
             in: templateCatalog.templates(in: templatesDirectoryURL)
         )
         guard let template = resolvedTemplate else {
-            throw ActionExecutorError.templateNotFound(templateID)
+            throw ActionExecutorError.templateNotFound
         }
 
         let createdURL = try createUniqueFile(for: template, in: directory)
@@ -192,10 +192,9 @@ final class ActionExecutor: @unchecked Sendable {
         } else if let sourceURL = template.sourceURL {
             customSourceURL = sourceURL
         } else {
-            throw ActionExecutorError.creationFailed(directory.path)
+            throw ActionExecutorError.creationFailed
         }
 
-        var lastCandidate = directory
         for index in 1...Self.maximumCreationAttempts {
             let candidate = FileTemplateCatalog.candidateURL(
                 in: directory,
@@ -203,7 +202,6 @@ final class ActionExecutor: @unchecked Sendable {
                 fileExtension: template.fileExtension,
                 index: index
             )
-            lastCandidate = candidate
             do {
                 if let customSourceURL {
                     try fileManager.copyItem(at: customSourceURL, to: candidate)
@@ -213,11 +211,11 @@ final class ActionExecutor: @unchecked Sendable {
                 return candidate
             } catch {
                 guard Self.isFileExistsError(error) else {
-                    throw ActionExecutorError.creationFailed(candidate.path)
+                    throw ActionExecutorError.creationFailed
                 }
             }
         }
-        throw ActionExecutorError.creationFailed(lastCandidate.path)
+        throw ActionExecutorError.creationFailed
     }
 
     private static func isFileExistsError(_ error: Error) -> Bool {

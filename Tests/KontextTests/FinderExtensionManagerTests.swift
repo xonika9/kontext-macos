@@ -130,14 +130,43 @@ final class FinderExtensionManagerTests: XCTestCase {
         XCTAssertThrowsError(try manager.registerAndEnable(appBundleURL: appBundleURL)) { error in
             XCTAssertEqual(
                 error as? FinderExtensionManagerError,
-                .commandFailed(
-                    executablePath: FinderExtensionManager.lsregisterPath,
-                    arguments: ["-f", appBundleURL.path],
-                    exitCode: 2
-                )
+                .commandFailed(step: .registerAppBundle, exitCode: 2)
             )
         }
         XCTAssertEqual(runner.invocations.count, 1)
+    }
+
+    func testRegisterAndEnableErrorsExcludePathsAndDistinguishSteps() {
+        let marker = "secret-user-downloads-marker"
+        let appBundleURL = URL(fileURLWithPath: "/Users/\(marker)/Downloads/Kontext.app", isDirectory: true)
+
+        let scenarios: [([ProcessResult], FinderExtensionManagerError.Step, Int32)] = [
+            ([ProcessResult(exitCode: 2)], .registerAppBundle, 2),
+            ([ProcessResult(exitCode: 0), ProcessResult(exitCode: 3)], .addExtension, 3),
+            ([ProcessResult(exitCode: 0), ProcessResult(exitCode: 0), ProcessResult(exitCode: 4)], .enableExtension, 4)
+        ]
+
+        for (results, expectedStep, expectedExitCode) in scenarios {
+            let runner = ProcessRunnerSpy()
+            for result in results {
+                runner.enqueue(result)
+            }
+            let manager = makeManager(runner: runner)
+
+            XCTAssertThrowsError(try manager.registerAndEnable(appBundleURL: appBundleURL)) { error in
+                XCTAssertEqual(
+                    error as? FinderExtensionManagerError,
+                    .commandFailed(step: expectedStep, exitCode: expectedExitCode)
+                )
+                for representation in [String(describing: error), String(reflecting: error), error.localizedDescription] {
+                    XCTAssertFalse(representation.contains(marker))
+                    XCTAssertFalse(representation.contains("Kontext.app"))
+                    XCTAssertFalse(representation.contains("KontextFinderSync.appex"))
+                    XCTAssertFalse(representation.contains(FinderExtensionManager.lsregisterPath))
+                    XCTAssertFalse(representation.contains(FinderExtensionManager.pluginkitPath))
+                }
+            }
+        }
     }
 
     // MARK: - ensureRegisteredIfNeeded
