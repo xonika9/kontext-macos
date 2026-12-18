@@ -225,17 +225,88 @@ final class ActionURLCodecTests: XCTestCase {
     }
 
     func testMaximumLimitBoundaryIsAcceptedWhenWithinLimit() throws {
-        let base = "/tmp/" + String(repeating: "x", count: ActionURLCodec.maxEncodedURLBytes - 128)
+        let baseURL = try ActionURLCodec.encode(
+            KontextCommand(
+                action: .copyPath,
+                targets: [URL(fileURLWithPath: "/")],
+                token: token
+            )
+        )
+        let paddingCount = ActionURLCodec.maxEncodedURLBytes - baseURL.absoluteString.utf8.count
+        let exactPath = "/" + String(repeating: "x", count: paddingCount)
         let command = KontextCommand(
             action: .copyPath,
-            targets: [URL(fileURLWithPath: base)],
+            targets: [URL(fileURLWithPath: exactPath)],
             token: token
         )
 
         let url = try ActionURLCodec.encode(command)
-        XCTAssertLessThanOrEqual(url.absoluteString.utf8.count, ActionURLCodec.maxEncodedURLBytes)
+        XCTAssertEqual(url.absoluteString.utf8.count, ActionURLCodec.maxEncodedURLBytes)
+        XCTAssertTrue(ActionURLCodec.isWithinSizeLimit(url))
+        XCTAssertTrue(ActionURLCodec.isWithinSizeLimit(url.absoluteString))
+
         let decoded = try ActionURLCodec.decode(url, expectedToken: token)
-        XCTAssertEqual(decoded.targets.first?.path, base)
+        XCTAssertEqual(decoded.targets.first?.path, exactPath)
+    }
+
+    func testURLOneByteOverLimitIsRejectedByEncodeDecodeAndSizeCheck() throws {
+        let baseURL = try ActionURLCodec.encode(
+            KontextCommand(
+                action: .copyPath,
+                targets: [URL(fileURLWithPath: "/")],
+                token: token
+            )
+        )
+        let overByOnePath = "/" + String(
+            repeating: "x",
+            count: ActionURLCodec.maxEncodedURLBytes - baseURL.absoluteString.utf8.count + 1
+        )
+
+        XCTAssertThrowsError(
+            try ActionURLCodec.encode(
+                KontextCommand(
+                    action: .copyPath,
+                    targets: [URL(fileURLWithPath: overByOnePath)],
+                    token: token
+                )
+            )
+        ) { error in
+            XCTAssertEqual(error as? ActionURLCodecError, .urlTooLarge(ActionURLCodec.maxEncodedURLBytes + 1))
+        }
+
+        let overByOneURL = makeURL(action: "copyPath", token: token, targets: [overByOnePath])
+        XCTAssertEqual(overByOneURL.absoluteString.utf8.count, ActionURLCodec.maxEncodedURLBytes + 1)
+        XCTAssertFalse(ActionURLCodec.isWithinSizeLimit(overByOneURL))
+        XCTAssertFalse(ActionURLCodec.isWithinSizeLimit(overByOneURL.absoluteString))
+
+        XCTAssertThrowsError(try ActionURLCodec.decode(overByOneURL, expectedToken: token)) { error in
+            XCTAssertEqual(error as? ActionURLCodecError, .urlTooLarge(ActionURLCodec.maxEncodedURLBytes + 1))
+        }
+    }
+
+    func testOversizedForeignSchemeURLThrowsSizeLimitErrorBeforeSchemeCheck() {
+        let prefix = "https://example.com/"
+        let oversizedForeignString = prefix + String(
+            repeating: "a",
+            count: ActionURLCodec.maxEncodedURLBytes - prefix.utf8.count + 1
+        )
+        let oversizedForeignURL = URL(string: oversizedForeignString)!
+        XCTAssertEqual(oversizedForeignURL.absoluteString.utf8.count, ActionURLCodec.maxEncodedURLBytes + 1)
+
+        XCTAssertThrowsError(try ActionURLCodec.decode(oversizedForeignURL)) { error in
+            XCTAssertEqual(error as? ActionURLCodecError, .urlTooLarge(ActionURLCodec.maxEncodedURLBytes + 1))
+        }
+    }
+
+    func testSizeLimitUsesUTF8ByteCountForMultiByteStrings() {
+        // "ж" is 2 UTF-8 bytes.
+        let exactMultiByte = String(repeating: "ж", count: ActionURLCodec.maxEncodedURLBytes / 2)
+        XCTAssertEqual(exactMultiByte.utf8.count, ActionURLCodec.maxEncodedURLBytes)
+        XCTAssertTrue(ActionURLCodec.isWithinSizeLimit(exactMultiByte))
+
+        let overByOneByte = exactMultiByte + "a"
+        XCTAssertEqual(overByOneByte.utf8.count, ActionURLCodec.maxEncodedURLBytes + 1)
+        XCTAssertFalse(ActionURLCodec.isWithinSizeLimit(overByOneByte))
     }
 
     func testErrorsExcludePrivateMarkersFromDescriptionsAndReflection() {

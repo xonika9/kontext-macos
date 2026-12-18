@@ -36,7 +36,14 @@ final class EarlyURLInterceptor: NSObject, @unchecked Sendable {
         withReplyEvent reply: NSAppleEventDescriptor
     ) {
         _ = reply
-        guard let value = event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue,
+        guard let value = event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue else {
+            return
+        }
+        receiveRawURLString(value)
+    }
+
+    func receiveRawURLString(_ value: String) {
+        guard ActionURLCodec.isWithinSizeLimit(value),
               let url = URL(string: value) else {
             return
         }
@@ -44,7 +51,8 @@ final class EarlyURLInterceptor: NSObject, @unchecked Sendable {
     }
 
     func receive(_ url: URL) {
-        guard url.scheme?.lowercased() == KontextConstants.urlScheme else {
+        guard ActionURLCodec.isWithinSizeLimit(url),
+              url.scheme?.lowercased() == KontextConstants.urlScheme else {
             return
         }
         let callback: (@Sendable (URL) -> Void)? = lock.withLock {

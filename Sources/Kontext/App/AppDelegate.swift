@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private let tokenStore: IPCTokenStore
+    private let tokenReader: () -> String?
     private let extensionManager: FinderExtensionManager
     private let executor: ActionExecutor
     private let earlyURLInterceptor: EarlyURLInterceptor
@@ -57,9 +58,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         vsCodeLocator: any VSCodeLocating = VSCodeLocator(),
         notifications: any NotificationPosting = DistributedNotificationPoster(),
         workspaceOpener: any WorkspaceOpening = SystemWorkspaceOpener(),
-        templatesDirectoryURL: URL = KontextConstants.templatesDirectoryURL()
+        templatesDirectoryURL: URL = KontextConstants.templatesDirectoryURL(),
+        tokenReader: (() -> String?)? = nil
     ) {
         self.tokenStore = tokenStore
+        self.tokenReader = tokenReader ?? { tokenStore.readToken() }
         self.extensionManager = extensionManager
         self.executor = executor
         self.earlyURLInterceptor = earlyURLInterceptor
@@ -417,7 +420,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @discardableResult
     func handleIncomingURL(_ url: URL) -> Task<Void, Never>? {
-        guard let token = tokenStore.readToken(),
+        guard ActionURLCodec.isWithinSizeLimit(url),
+              let token = tokenReader(),
               let command = try? ActionURLCodec.decode(url, expectedToken: token) else {
             return nil
         }

@@ -40,6 +40,14 @@ public enum ActionURLCodec {
         static let template = "template"
     }
 
+    public static func isWithinSizeLimit(_ rawURL: String) -> Bool {
+        rawURL.utf8.count <= maxEncodedURLBytes
+    }
+
+    public static func isWithinSizeLimit(_ url: URL) -> Bool {
+        isWithinSizeLimit(url.absoluteString)
+    }
+
     public static func encode(_ command: KontextCommand) throws -> URL {
         try validateTargets(command.targets)
         guard !command.token.isEmpty else {
@@ -70,6 +78,8 @@ public enum ActionURLCodec {
     }
 
     public static func decode(_ url: URL, expectedToken: String? = nil) throws -> KontextCommand {
+        try validateURLSize(url)
+
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             throw ActionURLCodecError.malformedURL
         }
@@ -79,8 +89,6 @@ public enum ActionURLCodec {
         guard components.host == KontextConstants.urlHost else {
             throw ActionURLCodecError.invalidHost
         }
-
-        try validateURLSize(url)
 
         let queryItems = components.queryItems ?? []
         var hasAction = false
