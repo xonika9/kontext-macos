@@ -48,6 +48,7 @@ final class SettingsViewModel {
     private(set) var loginItemStatus: LoginItemController.Status
     private(set) var loginItemErrorMessage: String?
     private(set) var configErrorMessage: String?
+    private(set) var actionErrorMessage: String?
 
     let updates: UpdateViewModel
     let templatesDirectoryURL: URL
@@ -215,6 +216,52 @@ final class SettingsViewModel {
             notifications.postConfigChanged()
         } catch {
             configErrorMessage = localized("settings.actions.saveError", fallback: "Couldn't save settings.")
+        }
+    }
+
+    func recordActionOutcome(_ outcome: ActionExecutionOutcome) {
+        switch outcome {
+        case .ignored:
+            return
+        case .succeeded:
+            actionErrorMessage = nil
+        case let .failed(failure):
+            actionErrorMessage = message(for: failure)
+        }
+    }
+
+    private func message(for failure: ActionExecutionFailure) -> String {
+        switch failure {
+        case .vsCodeNotInstalled:
+            return localized(
+                "settings.actions.error.vsCodeNotInstalled",
+                fallback: "Couldn't open in VS Code because the app isn't installed."
+            )
+        case .vsCodeLaunchFailed:
+            return localized(
+                "settings.actions.error.vsCodeLaunchFailed",
+                fallback: "Couldn't launch VS Code."
+            )
+        case .targetUnavailable:
+            return localized(
+                "settings.actions.error.targetUnavailable",
+                fallback: "The selected item is no longer available."
+            )
+        case .destinationUnavailable:
+            return localized(
+                "settings.actions.error.destinationUnavailable",
+                fallback: "Couldn't create the file because the destination folder is unavailable."
+            )
+        case .templateNotFound:
+            return localized(
+                "settings.actions.error.templateNotFound",
+                fallback: "Couldn't create the file because the selected template wasn't found."
+            )
+        case .fileCreationFailed:
+            return localized(
+                "settings.actions.error.fileCreationFailed",
+                fallback: "Couldn't create the file in the selected folder."
+            )
         }
     }
 

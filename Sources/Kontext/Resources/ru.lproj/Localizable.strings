@@ -13,6 +13,12 @@
 "settings.actions.moveUp" = "Переместить выше";
 "settings.actions.moveDown" = "Переместить ниже";
 "settings.actions.saveError" = "Не удалось сохранить настройки.";
+"settings.actions.error.vsCodeNotInstalled" = "Не удалось открыть в VS Code: приложение не установлено.";
+"settings.actions.error.vsCodeLaunchFailed" = "Не удалось запустить VS Code.";
+"settings.actions.error.targetUnavailable" = "Выбранный объект больше недоступен.";
+"settings.actions.error.destinationUnavailable" = "Не удалось создать файл: папка назначения недоступна.";
+"settings.actions.error.templateNotFound" = "Не удалось создать файл: выбранный шаблон не найден.";
+"settings.actions.error.fileCreationFailed" = "Не удалось создать файл в выбранной папке.";
 "settings.vscode.detected" = "VS Code обнаружен";
 "settings.vscode.notInstalled" = "VS Code не найден";
 "settings.templates.title" = "Пользовательские шаблоны";

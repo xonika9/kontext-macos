@@ -428,7 +428,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let taskID = UUID()
         let executor = self.executor
         let task = Task { [weak self] in
-            await executor.execute(command)
+            let outcome = await executor.execute(command)
+            if let self, !self.isTerminating {
+                self.settings.recordActionOutcome(outcome)
+            }
             self?.incomingCommandTasks.removeValue(forKey: taskID)
         }
         incomingCommandTasks[taskID] = task

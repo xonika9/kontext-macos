@@ -13,6 +13,12 @@
 "settings.actions.moveUp" = "Move Up";
 "settings.actions.moveDown" = "Move Down";
 "settings.actions.saveError" = "Couldn't save settings.";
+"settings.actions.error.vsCodeNotInstalled" = "Couldn't open in VS Code because the app isn't installed.";
+"settings.actions.error.vsCodeLaunchFailed" = "Couldn't launch VS Code.";
+"settings.actions.error.targetUnavailable" = "The selected item is no longer available.";
+"settings.actions.error.destinationUnavailable" = "Couldn't create the file because the destination folder is unavailable.";
+"settings.actions.error.templateNotFound" = "Couldn't create the file because the selected template wasn't found.";
+"settings.actions.error.fileCreationFailed" = "Couldn't create the file in the selected folder.";
 "settings.vscode.detected" = "VS Code detected";
 "settings.vscode.notInstalled" = "VS Code not installed";
 "settings.templates.title" = "Custom Templates";

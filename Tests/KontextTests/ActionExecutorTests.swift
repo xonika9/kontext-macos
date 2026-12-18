@@ -574,7 +574,7 @@ final class ActionExecutorTests: XCTestCase {
             _ = try executor.createFile(destination: destination, templateID: "custom:Note")
             XCTFail("Expected templateNotFound for missing custom:Note")
         } catch {
-            XCTAssertEqual(error as? ActionExecutorError, .templateNotFound("custom:Note"))
+            XCTAssertEqual(error as? ActionExecutorError, .templateNotFound)
         }
 
         let contentsAfterFailure = try FileManager.default.contentsOfDirectory(atPath: destination.path)
@@ -623,7 +623,7 @@ final class ActionExecutorTests: XCTestCase {
             _ = try executor.createFile(destination: destination, templateID: "custom:Untitled.txt")
             XCTFail("Expected templateNotFound for missing custom:Untitled.txt")
         } catch {
-            XCTAssertEqual(error as? ActionExecutorError, .templateNotFound("custom:Untitled.txt"))
+            XCTAssertEqual(error as? ActionExecutorError, .templateNotFound)
         }
 
         XCTAssertEqual(revealer.revealedBatches, [[builtInTxt], [builtInMd], [legacyCustom]])
@@ -642,8 +642,9 @@ final class ActionExecutorTests: XCTestCase {
             targets: [URL(fileURLWithPath: "/nonexistent/path/ignored.txt")],
             token: String(repeating: "a", count: 64)
         )
-        await executor.execute(command)
+        let outcome = await executor.execute(command)
 
+        XCTAssertEqual(outcome, .ignored)
         XCTAssertTrue(launcher.calls.isEmpty)
         XCTAssertTrue(revealer.revealedBatches.isEmpty)
     }
@@ -665,8 +666,9 @@ final class ActionExecutorTests: XCTestCase {
             templateID: "md",
             token: String(repeating: "a", count: 64)
         )
-        await executor.execute(command)
+        let outcome = await executor.execute(command)
 
+        XCTAssertEqual(outcome, .ignored)
         let contents = try FileManager.default.contentsOfDirectory(atPath: destination.path)
         XCTAssertTrue(contents.isEmpty, "createFile IPC must reject commands with more than one target")
         XCTAssertTrue(revealer.revealedBatches.isEmpty)
@@ -739,6 +741,54 @@ final class ActionExecutorTests: XCTestCase {
         XCTAssertNotEqual(ActionExecutorError.launchFailed, .creationFailed)
     }
 
+    func testExecuteReportsTypedOutcomesForFailuresAndSuccess() async throws {
+        let root = try makeTempDirectory()
+        let destination = root.appendingPathComponent("Destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let token = String(repeating: "a", count: 64)
+
+        let missingVSCodeExecutor = makeExecutor(locator: FakeVSCodeLocator(url: nil), root: root)
+        let vsCodeMissingOutcome = await missingVSCodeExecutor.execute(
+            KontextCommand(action: .openInVSCode, targets: [destination], token: token)
+        )
+        XCTAssertEqual(vsCodeMissingOutcome, .failed(.vsCodeNotInstalled))
+
+        let failingLauncher = FakeAppLauncher(
+            error: ActionExecutorError.launchFailed
+        )
+        let launchFailExecutor = makeExecutor(launcher: failingLauncher, root: root)
+        let launchFailOutcome = await launchFailExecutor.execute(
+            KontextCommand(action: .openInVSCode, targets: [destination], token: token)
+        )
+        XCTAssertEqual(launchFailOutcome, .failed(.vsCodeLaunchFailed))
+
+        let missingTemplateOutcome = await launchFailExecutor.execute(
+            KontextCommand(
+                action: .createFile,
+                targets: [destination],
+                templateID: "missing-secret-template",
+                token: token
+            )
+        )
+        XCTAssertEqual(missingTemplateOutcome, .failed(.templateNotFound))
+
+        let readOnlyDir = root.appendingPathComponent("ReadOnly", isDirectory: true)
+        try FileManager.default.createDirectory(at: readOnlyDir, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: readOnlyDir.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: readOnlyDir.path)
+        }
+        let writeFailOutcome = await launchFailExecutor.execute(
+            KontextCommand(action: .createFile, targets: [readOnlyDir], templateID: "txt", token: token)
+        )
+        XCTAssertEqual(writeFailOutcome, .failed(.fileCreationFailed))
+
+        let successOutcome = await launchFailExecutor.execute(
+            KontextCommand(action: .createFile, targets: [destination], templateID: "txt", token: token)
+        )
+        XCTAssertEqual(successOutcome, .succeeded)
+    }
+
     // MARK: - Helpers
 
     private func assertErrorExcludesMarker(
@@ -791,6 +841,11 @@ private struct LaunchCall: Equatable, Sendable {
 private final class FakeAppLauncher: ExternalAppLaunching, @unchecked Sendable {
     private let mutex = NSLock()
     private var recordedCalls: [LaunchCall] = []
+    private let launchError: Error?
+
+    init(error: Error? = nil) {
+        self.launchError = error
+    }
 
     var calls: [LaunchCall] {
         mutex.lock()
@@ -810,6 +865,9 @@ private final class FakeAppLauncher: ExternalAppLaunching, @unchecked Sendable {
                 targetURLs: targetURLs
             )
         )
+        if let launchError {
+            throw launchError
+        }
     }
 
     private func record(_ call: LaunchCall) {
