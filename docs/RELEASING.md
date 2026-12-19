@@ -46,12 +46,13 @@ scripts/next-version.sh              # the next calendar version
 ```
 
 `scripts/release-checks.sh` scans tracked and untracked non-ignored text files
-for key and token patterns, runs the release-script regression tests, checks
-the calendar version, parity across both plists, strict monotonic increase
-against local git tags and the dated `CHANGELOG.md` section, then builds, runs
-the test suite, packages the application and extension, smoke-tests the bundle
-including the single-instance guard, authenticated `kontext://run` handling and
-extension registration, and finally builds and verifies the release artifacts.
+for key, token and local home-path patterns, runs the release-script regression
+tests, checks the calendar version, parity across both plists, strict monotonic
+increase against local git tags and the dated `CHANGELOG.md` section, then
+builds, runs the test suite, packages the application and extension, smoke-tests
+the bundle including the single-instance guard, authenticated `kontext://run`
+handling and extension registration, and finally builds and verifies the release
+artifacts.
 
 `scripts/package-app.sh` builds release binaries, assembles `dist/Kontext.app`
 with `Contents/PlugIns/KontextFinderSync.appex`, thins `Sparkle.framework` to
