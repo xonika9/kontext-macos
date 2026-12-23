@@ -35,6 +35,25 @@ final class AppDelegatePopoverTests: XCTestCase {
         XCTAssertTrue(appSubmenu.items.filter { !$0.isSeparatorItem }.allSatisfy { $0.target === delegate })
     }
 
+    func testPopoverFollowsAppAppearanceChanges() throws {
+        let app = NSApplication.shared
+        let previousAppearance = app.appearance
+        defer { app.appearance = previousAppearance }
+        app.appearance = NSAppearance(named: .aqua)
+
+        let delegate = try makeIsolatedAppDelegate()
+        delegate.configurePopover()
+        XCTAssertEqual(delegate.popover.appearance?.name, .aqua)
+        XCTAssertEqual(delegate.popover.contentSize, NSSize(width: 420, height: 500))
+
+        app.appearance = NSAppearance(named: .darkAqua)
+        XCTAssertEqual(delegate.popover.appearance?.name, .darkAqua)
+
+        delegate.installPopoverContentIfNeeded()
+        let root = try XCTUnwrap(delegate.popover.contentViewController).view
+        XCTAssertNil(root.appearance)
+    }
+
     private func makeMouseEvent(
         type: NSEvent.EventType,
         modifiers: NSEvent.ModifierFlags

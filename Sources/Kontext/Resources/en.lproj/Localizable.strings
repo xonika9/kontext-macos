@@ -36,7 +36,7 @@
 "settings.templates.open" = "Open Folder";
 "settings.templates.openError" = "Couldn't open the Templates folder.";
 
-"settings.extension.titleFormat" = "Finder Extension: %@";
+"settings.extension.section" = "Finder Extension";
 "settings.extension.status.enabled" = "Enabled";
 "settings.extension.status.disabled" = "Disabled";
 "settings.extension.status.notRegistered" = "Not Registered";
@@ -49,6 +49,7 @@
 "settings.extension.footer" = "If Kontext items don't appear in Finder, enable the extension in System Settings under Login Items & Extensions.";
 "settings.extension.autoRegistrationFailed" = "Couldn't automatically register the Finder extension at launch. Click Reload or enable Kontext in System Settings.";
 
+"settings.general.section" = "System";
 "settings.general.launchAtLogin" = "Launch at Login";
 "settings.general.loginItem.disabled" = "Launch at login is off";
 "settings.general.loginItem.enabled" = "Icon will appear in the menu bar";

@@ -25,7 +25,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let updates: UpdateViewModel
     let settings: SettingsViewModel
 
-    private let popover = NSPopover()
+    let popover = NSPopover()
+    private var appearanceObservation: NSKeyValueObservation?
     private var statusItem: NSStatusItem?
     private var updater: SparkleUpdaterService?
     private var updaterStartup: Task<Void, Never>?
@@ -352,8 +353,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     // MARK: - Popover
 
-    private func configurePopover() {
-        popover.appearance = NSAppearance(named: .aqua)
+    func configurePopover() {
+        // Without this a popover inherits the menu bar appearance, which follows the
+        // wallpaper instead of the system theme.
+        appearanceObservation = NSApplication.shared.observe(
+            \.effectiveAppearance,
+            options: [.initial]
+        ) { [weak self] application, _ in
+            MainActor.assumeIsolated {
+                self?.popover.appearance = application.effectiveAppearance
+            }
+        }
         popover.behavior = .transient
         popover.animates = true
         popover.delegate = self
@@ -363,7 +373,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         )
     }
 
-    private func installPopoverContentIfNeeded() {
+    func installPopoverContentIfNeeded() {
         guard popover.contentViewController == nil else {
             return
         }
@@ -375,7 +385,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
             )
         )
-        controller.view.appearance = NSAppearance(named: .aqua)
         popover.contentViewController = controller
     }
 

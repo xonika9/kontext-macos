@@ -36,7 +36,7 @@
 "settings.templates.open" = "Открыть папку";
 "settings.templates.openError" = "Не удалось открыть папку шаблонов.";
 
-"settings.extension.titleFormat" = "Расширение Finder: %@";
+"settings.extension.section" = "Расширение Finder";
 "settings.extension.status.enabled" = "Включено";
 "settings.extension.status.disabled" = "Отключено";
 "settings.extension.status.notRegistered" = "Не зарегистрировано";
@@ -49,6 +49,7 @@
 "settings.extension.footer" = "Если пункты Kontext не видны в Finder, включите расширение в разделе «Объекты входа и расширения» системных настроек.";
 "settings.extension.autoRegistrationFailed" = "Не удалось автоматически зарегистрировать расширение Finder при запуске. Нажмите «Переустановить» или включите Kontext в системных настройках.";
 
+"settings.general.section" = "Система";
 "settings.general.launchAtLogin" = "Запускать при входе";
 "settings.general.loginItem.disabled" = "Автозапуск выключен";
 "settings.general.loginItem.enabled" = "Значок появится в строке меню";

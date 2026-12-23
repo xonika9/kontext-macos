@@ -10,18 +10,17 @@ struct SettingsView: View {
             header
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: AppSpacing.section) {
                     if let message = model.ipcTokenErrorMessage {
                         ipcTokenWarningBanner(message: message)
                     }
                     actionsSection
-                    loginItemRow
-                    extensionPanel
-                    updatePanel
+                    extensionSection
+                    generalSection
                 }
+                .popoverScrollContent()
                 .padding(.top, PopoverLayout.contentTopInset)
-                .padding(.horizontal, 16)
-                .padding(.bottom, 12)
+                .padding(.bottom, AppSpacing.gutter)
             }
 
             footer
@@ -41,17 +40,13 @@ struct SettingsView: View {
             title: "Kontext",
             subtitle: text("popover.subtitle", "Finder context menu"),
             trailing: {
-                Button {
+                HeaderIconButton(
+                    systemImage: "arrow.clockwise",
+                    help: text("settings.extension.refresh", "Refresh Status"),
+                    accessibilityLabel: text("settings.extension.refresh", "Refresh Status")
+                ) {
                     model.refresh()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 13, weight: .medium))
-                        .frame(width: 30, height: 30)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(QuietIconButtonStyle())
-                .help(text("settings.extension.refresh", "Refresh Status"))
-                .accessibilityLabel(Text(text("settings.extension.refresh", "Refresh Status")))
             }
         )
     }
@@ -65,11 +60,11 @@ struct SettingsView: View {
                     "settings.startup.ipcTokenErrorTitle",
                     "Some Finder actions are unavailable"
                 ))
-                .font(.system(size: 11, weight: .semibold))
+                .font(AppFont.row)
                 .foregroundStyle(AppTheme.danger)
 
                 Text(message)
-                    .font(.system(size: 10))
+                    .font(AppFont.helper)
                     .foregroundStyle(AppTheme.text)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -79,56 +74,46 @@ struct SettingsView: View {
             Button(text("settings.startup.retry", "Retry")) {
                 model.retryIPCTokenPreparation()
             }
-            .buttonStyle(PopoverSecondaryButtonStyle())
+            .buttonStyle(AppButtonStyle(.secondary))
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 9)
-        .background(AppTheme.dangerSoft, in: RoundedRectangle(cornerRadius: 10))
-        .padding(.bottom, 12)
+        .settingsRowPadding()
+        .background(AppTheme.dangerSoft, in: RoundedRectangle(cornerRadius: AppRadius.card))
     }
 
     // MARK: - Finder Menu Actions
 
     private var actionsSection: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text(text("settings.actions.section", "Finder Menu Actions"))
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(AppTheme.textSoft)
-                .padding(.bottom, 5)
+        VStack(alignment: .leading, spacing: AppSpacing.labelToCard) {
+            SectionLabel(text("settings.actions.section", "Finder Menu Actions"))
 
-            VStack(spacing: 0) {
+            SettingsCard {
                 ForEach(Array(model.actions.enumerated()), id: \.element.id) { index, entry in
                     if index > 0 {
-                        cardDivider
+                        CardDivider()
                     }
                     actionRow(entry)
                 }
 
-                cardDivider
+                CardDivider()
                 templatesRow
             }
-            .background(AppTheme.surface, in: RoundedRectangle(cornerRadius: 10))
 
             Text(text(
                 "settings.actions.footer",
                 "Turn actions on or off and arrange their order. Changes apply in Finder immediately."
             ))
-            .font(.system(size: 10))
+            .font(AppFont.helper)
             .foregroundStyle(AppTheme.textFaint)
             .fixedSize(horizontal: false, vertical: true)
-            .padding(.top, 5)
 
             if let message = model.configErrorMessage {
                 errorText(message)
-                    .padding(.top, 4)
             }
 
             if let message = model.actionErrorMessage {
                 errorText(message)
-                    .padding(.top, 4)
             }
         }
-        .padding(.bottom, 12)
     }
 
     private func actionRow(_ entry: ActionEntry) -> some View {
@@ -144,7 +129,7 @@ struct SettingsView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(AppFont.row)
                     .foregroundStyle(AppTheme.text)
                 if isVSCodeRow {
                     vsCodeStatusBadge
@@ -164,14 +149,10 @@ struct SettingsView: View {
             )) {
                 EmptyView()
             }
-            .labelsHidden()
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .tint(AppTheme.accent)
+            .appSwitch()
             .accessibilityLabel(Text(title))
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .settingsRowPadding()
     }
 
     private func reorderButton(
@@ -208,7 +189,7 @@ struct SettingsView: View {
             Text(model.isVSCodeInstalled
                 ? text("settings.vscode.detected", "VS Code detected")
                 : text("settings.vscode.notInstalled", "VS Code not installed"))
-                .font(.system(size: 10))
+                .font(AppFont.helper)
                 .foregroundStyle(model.isVSCodeInstalled ? AppTheme.textSoft : AppTheme.textFaint)
         }
     }
@@ -222,7 +203,7 @@ struct SettingsView: View {
                     .frame(width: 18)
 
                 Text(text("settings.templates.title", "Custom Templates"))
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(AppFont.row)
                     .foregroundStyle(AppTheme.text)
 
                 Spacer(minLength: 8)
@@ -230,38 +211,39 @@ struct SettingsView: View {
                 Button(text("settings.templates.open", "Open Folder")) {
                     model.openTemplatesFolder()
                 }
-                .buttonStyle(PopoverSecondaryButtonStyle())
+                .buttonStyle(AppButtonStyle(.secondary))
             }
 
             if let message = model.templatesErrorMessage {
                 errorText(message)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .settingsRowPadding()
     }
 
-    private var cardDivider: some View {
-        Hairline()
-            .padding(.horizontal, 10)
-    }
+    // MARK: - General
 
-    // MARK: - Launch at Login
+    private var generalSection: some View {
+        VStack(alignment: .leading, spacing: AppSpacing.labelToCard) {
+            SectionLabel(text("settings.general.section", "System"))
+
+            SettingsCard {
+                loginItemRow
+                CardDivider()
+                updateRow
+            }
+        }
+    }
 
     private var loginItemRow: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 18) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(text("settings.general.launchAtLogin", "Launch at Login"))
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(AppTheme.text)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                SettingsRowText(
+                    title: text("settings.general.launchAtLogin", "Launch at Login"),
+                    detail: loginItemDescription
+                )
 
-                    Text(loginItemDescription)
-                        .font(.system(size: 10))
-                        .foregroundStyle(AppTheme.textFaint)
-                }
-
-                Spacer()
+                Spacer(minLength: 6)
 
                 Toggle(
                     text("settings.general.launchAtLogin", "Launch at Login"),
@@ -270,34 +252,21 @@ struct SettingsView: View {
                         set: { model.setLaunchAtLogin($0) }
                     )
                 )
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .tint(AppTheme.accent)
+                .appSwitch()
                 .disabled(model.loginItemStatus == .unavailable)
             }
-            .frame(minHeight: 42)
 
             if model.loginItemRequiresApproval {
                 linkButton(text("settings.general.openLoginItems", "Approve in System Settings")) {
                     model.openLoginItemSettings()
                 }
-                .padding(.bottom, 6)
             }
 
             if let message = model.loginItemErrorMessage {
                 errorText(message)
-                    .padding(.bottom, 6)
             }
         }
-        .padding(.vertical, 2)
-        .overlay(alignment: .top) {
-            Hairline()
-        }
-        .overlay(alignment: .bottom) {
-            Hairline()
-        }
-        .padding(.bottom, 12)
+        .settingsRowPadding()
     }
 
     private var loginItemDescription: String {
@@ -315,21 +284,26 @@ struct SettingsView: View {
 
     // MARK: - Finder Extension
 
-    private var extensionPanel: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(alignment: .center, spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(extensionPanelTitle)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(extensionTitleColor)
+    private var extensionSection: some View {
+        VStack(alignment: .leading, spacing: AppSpacing.labelToCard) {
+            SectionLabel(text("settings.extension.section", "Finder Extension"))
 
-                    Text(extensionPanelDetail)
-                        .font(.system(size: 10))
-                        .foregroundStyle(AppTheme.textSoft)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+            SettingsCard {
+                extensionRow
+            }
+        }
+    }
 
-                Spacer(minLength: 4)
+    private var extensionRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 10) {
+                SettingsRowText(
+                    title: model.extensionStatusText,
+                    detail: extensionDetail,
+                    titleColor: extensionTitleColor
+                )
+
+                Spacer(minLength: 6)
 
                 Button {
                     model.reloadExtension()
@@ -344,7 +318,7 @@ struct SettingsView: View {
                         Text(text("settings.extension.reload", "Reload"))
                     }
                 }
-                .buttonStyle(PopoverSecondaryButtonStyle())
+                .buttonStyle(AppButtonStyle(.secondary))
                 .disabled(model.isReloadingExtension)
             }
 
@@ -356,19 +330,10 @@ struct SettingsView: View {
                 errorText(message)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 9)
-        .background(AppTheme.surface, in: RoundedRectangle(cornerRadius: 10))
+        .settingsRowPadding()
     }
 
-    private var extensionPanelTitle: String {
-        String(
-            format: text("settings.extension.titleFormat", "Finder Extension: %@"),
-            model.extensionStatusText.lowercased()
-        )
-    }
-
-    private var extensionPanelDetail: String {
+    private var extensionDetail: String {
         if model.extensionStatus == .enabled {
             return text(
                 "settings.extension.activeDetail",
@@ -394,20 +359,11 @@ struct SettingsView: View {
 
     // MARK: - Updates
 
-    private var updatePanel: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(updateTitle)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(updateTitleColor)
+    private var updateRow: some View {
+        HStack(spacing: 10) {
+            SettingsRowText(title: updateTitle, detail: updateDetail, titleColor: updateTitleColor)
 
-                Text(updateDetail)
-                    .font(.system(size: 10))
-                    .foregroundStyle(AppTheme.textSoft)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Spacer()
+            Spacer(minLength: 6)
 
             Button(
                 model.updates.state == .checking
@@ -416,14 +372,10 @@ struct SettingsView: View {
             ) {
                 model.checkForUpdates()
             }
-            .buttonStyle(PopoverSecondaryButtonStyle())
+            .buttonStyle(AppButtonStyle(.secondary))
             .disabled(!model.canCheckForUpdates)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 9)
-        .frame(minHeight: 48)
-        .background(AppTheme.surface, in: RoundedRectangle(cornerRadius: 10))
-        .padding(.top, 10)
+        .settingsRowPadding()
     }
 
     private var updateTitle: String {
@@ -479,7 +431,7 @@ struct SettingsView: View {
     private var footer: some View {
         HStack(spacing: 8) {
             Text(AppMetadata.menuHeader)
-                .font(.system(size: 10))
+                .font(AppFont.helper)
                 .foregroundStyle(AppTheme.textFaint)
 
             Spacer()
@@ -489,8 +441,9 @@ struct SettingsView: View {
             }
             .buttonStyle(QuietQuitButtonStyle())
         }
-        .padding(.horizontal, 16)
-        .frame(height: 44)
+        .padding(.leading, AppSpacing.gutter)
+        .padding(.trailing, AppSpacing.gutter - 8)
+        .frame(height: AppSpacing.footerHeight)
         .overlay(alignment: .top) {
             Hairline()
         }
@@ -500,14 +453,14 @@ struct SettingsView: View {
 
     private func errorText(_ message: String) -> some View {
         Text(message)
-            .font(.system(size: 10))
+            .font(AppFont.helper)
             .foregroundStyle(AppTheme.danger)
             .fixedSize(horizontal: false, vertical: true)
     }
 
     private func linkButton(_ title: String, action: @escaping () -> Void) -> some View {
         Button(title, action: action)
-            .buttonStyle(AccentLinkButtonStyle())
+            .buttonStyle(AppLinkButtonStyle())
     }
 
     private func text(_ key: String, _ fallback: String) -> String {
