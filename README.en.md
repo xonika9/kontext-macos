@@ -1,4 +1,8 @@
 <p align="center">
+  <img src="assets/kontext-hero.jpg" alt="Kontext: the full path in one click" width="100%">
+</p>
+
+<p align="center">
   Language: <a href="README.md">Русский</a> · <strong>English</strong>
 </p>
 
@@ -17,6 +21,19 @@ A Finder utility that adds useful actions on files and folders to the right-clic
 - Lives in the menu bar and stays out of the Dock. Actions can be turned on or off and reordered right inside the menu-bar popover; changes apply in Finder immediately, without a restart.
 - The interface, the menu-bar menu and the Finder menu are localized into Russian and English and follow the system language.
 - Updates arrive through [Sparkle](https://sparkle-project.org) over HTTPS with EdDSA signature verification.
+
+> I publish field notes on AI models and developer tooling in [Контролируемые галлюцинации](https://t.me/+DOZWlhI4r4EyYjgy), a Russian-language Telegram channel.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/kontext-settings-dark.png">
+    <img src="assets/kontext-settings-light.png" alt="Kontext settings: Finder menu actions and the extension status" width="420">
+  </picture>
+</p>
+
+<p align="center">
+  <sub>Pick the actions here. Use them right in Finder.</sub>
+</p>
 
 ## Installation
 
@@ -40,7 +57,7 @@ Keep Kontext in Applications: updates cannot be installed from a mounted disk im
 
 ## Usage
 
-The Kontext icon appears in the menu bar. Left-clicking opens the popover anchored under the icon; right-clicking (or Control-clicking) opens a short context menu with the version, "Settings…" and "Quit".
+The Kontext icon appears in the menu bar. Left-clicking opens the popover anchored under the icon; right-clicking (or Control-clicking) opens a short context menu with the version, "Settings…" (`⌘,`) and "Quit" (`⌘Q`).
 
 In Finder, right-click a file, a folder, several selected items or empty space inside a folder:
 
@@ -56,7 +73,7 @@ The popover opens when you click the Kontext icon in the menu bar:
 
 - **Finder Menu Actions** — turn actions on or off and arrange them in the order you prefer with the arrow buttons. Next to "Open in VS Code" you can see whether VS Code was found. The "Open Folder" button for custom templates lives here too.
 - **Finder Extension** — extension status, the "Reload" button and an "Open System Settings" link. Use the refresh button in the header to recheck status at any time.
-- **System** — the Launch at Login switch and the update check. If macOS needs your approval for launch at login, a link to System Settings appears right underneath. Updates show the "Check" button and the state of the last check.
+- **System** — the Launch at Login switch and the update check. If macOS needs your approval for launch at login, a link to System Settings appears right underneath. Updates show the "Check for Updates" button and the state of the last check.
 
 ### Custom templates
 
@@ -71,7 +88,7 @@ Two habits worth knowing in advance:
 
 ## Updates
 
-The "Check" button lives in the Updates card of the popover; next to it you can see whether a check is running, the latest version is installed, a new version is available or the check failed. Just after launch, the card may briefly show that updates are being prepared; checking is unavailable until preparation finishes. Automatic updates do not require opening the popover. Once a day the application consults the channel quietly and never interrupts your work — the update window only opens on an explicit click.
+The "Check for Updates" button lives in Settings, in the System section; next to it you can see whether a check is running, the latest version is installed, a new version is available or the check failed. Just after launch, update preparation may appear briefly; checking is unavailable until it finishes. Once a day the application quietly checks the channel on its own and never interrupts your work; the update window only opens on an explicit click.
 
 Updates run on [Sparkle](https://sparkle-project.org), the standard update mechanism for macOS applications distributed outside the App Store:
 
@@ -124,6 +141,13 @@ The bundle lands in `dist/Kontext.app`. The full smoke test launches the package
 Bug reports, reproducible compatibility findings and focused improvements are welcome — start with [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities through [SECURITY.md](SECURITY.md) rather than a public issue. Conduct is covered by the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 Version history lives in [CHANGELOG.md](CHANGELOG.md).
+
+## Related apps
+
+This app has siblings with the same look and habits:
+
+- [Bufer](https://github.com/xonika9/bufer-macos): clipboard history with search, previews and actions.
+- [Rusifikator](https://github.com/xonika9/rusifikator-macos): turns a voice transcript into clean Russian prose.
 
 ## License
 

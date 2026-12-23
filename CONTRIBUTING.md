@@ -97,7 +97,8 @@ without a very good reason stated in the pull request.
   resource bundles or secret material. File paths, file contents, templates and
   the IPC token never reach logs, diagnostics or error text.
 
-`AGENTS.md` holds the full set.
+`AGENTS.md` holds the full set; `DESIGN.md` owns the visual, interaction and
+wording constraints.
 
 ## Pull requests
 
@@ -109,6 +110,9 @@ without a very good reason stated in the pull request.
   excuse for skipping it.
 - Describe what you verified and what you did not. An honest gap is fine; a
   claim that does not hold is not.
+- Bufer, Kontext and Rusifikator share one design system. When you change a
+  shared file or the family section of `DESIGN.md`, say so, so the siblings can
+  follow.
 - User-visible changes belong in the `Unreleased` section of `CHANGELOG.md`.
 
 Releases are cut by the maintainer; see [docs/RELEASING.md](docs/RELEASING.md).

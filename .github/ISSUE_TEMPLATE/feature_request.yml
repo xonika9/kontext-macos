@@ -32,3 +32,4 @@ body:
       label: Scope
       options:
         - label: This keeps Kontext focused on Finder context-menu actions and does not add a second unrelated product to it.
+          required: true

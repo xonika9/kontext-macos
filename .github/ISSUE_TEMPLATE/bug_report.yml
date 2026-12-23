@@ -14,7 +14,7 @@ body:
     id: version
     attributes:
       label: Application version
-      description: Click the Kontext icon in the menu bar; the version is at the top of the menu.
+      description: Right-click the Kontext icon in the menu bar; the version is at the top of the menu.
       placeholder: "26.12.17.1"
     validations:
       required: true
@@ -72,6 +72,13 @@ body:
         - Other
     validations:
       required: true
+  - type: checkboxes
+    id: sensitive
+    attributes:
+      label: Sensitive data check
+      options:
+        - label: I removed personal file paths, file names, template contents and the local IPC token.
+          required: true
   - type: textarea
     id: extra
     attributes:

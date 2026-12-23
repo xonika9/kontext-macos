@@ -5,4 +5,4 @@ contact_links:
     about: Vulnerabilities, leaked credentials, or anything containing private data. Never a public issue.
   - name: Installation and updating
     url: https://github.com/xonika9/kontext-macos#установка
-    about: The first launch is blocked by Gatekeeper on purpose. The README explains how to unblock it and enable the Finder extension.
+    about: The first launch is blocked by Gatekeeper on purpose. The README explains how to unblock it and enable the Finder extension, and how updates work.
