@@ -2665,7 +2665,7 @@ if parsed.scheme != "kontext" or parsed.netloc != "run":
 token_path = home / "Library/Application Support/Kontext/ipc.token"
 token = token_path.read_text().strip() if token_path.exists() else ""
 supplied = query.get("token", [""])[0]
-if not token or supplied != token:
+if (not token or supplied != token) and os.environ.get("FAKE_DISPATCHER_IGNORE_TOKEN") != "1":
     log("open_rejected")
     maybe_kill_primary()
     sys.exit(0)
@@ -2702,7 +2702,9 @@ case "$1" in
     printf '%s\n' "$2" > "$state/pluginkit.added"
     ;;
   -r)
-    rm -f "$state/pluginkit.added"
+    if [ "${FAKE_PLUGINKIT_STALE_AFTER_REMOVE:-0}" != "1" ]; then
+      rm -f "$state/pluginkit.added"
+    fi
     ;;
   -m)
     id=""
@@ -3044,6 +3046,23 @@ exit 0
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("Application exited while handling a kontext URL", result.stderr)
                 self.assertTrue(self.wait_not_running(self.read_pid("primary.pid")))
+
+    def test_smoke_test_rejects_bad_token_file_creation_and_stale_pluginkit_registration(self):
+        result = self.run_smoke(
+            "normal", extra_env={"FAKE_DISPATCHER_IGNORE_TOKEN": "1"}
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid token created a file", result.stderr)
+        self.assertTrue(self.wait_not_running(self.read_pid("primary.pid")))
+
+        for entry in list(self.state.iterdir()):
+            entry.unlink()
+        stale_result = self.run_smoke(
+            "normal", extra_env={"FAKE_PLUGINKIT_STALE_AFTER_REMOVE": "1"}
+        )
+        self.assertNotEqual(stale_result.returncode, 0)
+        self.assertIn("Stale Finder extension registration remains in pluginkit", stale_result.stderr)
+        self.assertTrue(self.wait_not_running(self.read_pid("primary.pid")))
 
     def test_concurrent_foreign_launch_is_never_signaled(self):
         result = self.run_smoke("concurrent_foreign")

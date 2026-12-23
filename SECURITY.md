@@ -56,8 +56,8 @@ Out of scope, though still worth telling us about:
 - There is no telemetry. The network is used only for optional Sparkle update
   checks over HTTPS, and those requests carry no file paths, file names,
   settings, templates or tokens.
-- Update metadata and artifacts are fetched over HTTPS and verified by an
-  EdDSA signature before installation.
+- Update metadata and disk images are fetched over HTTPS only, and the disk
+  image is verified by an EdDSA signature before extraction and installation.
 - The private signing key exists only in the maintainer's Keychain — never in
   the repository, the artifacts, the logs, or the shipped application.
 

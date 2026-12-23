@@ -33,6 +33,23 @@ case .secondary:
     exit(EXIT_SUCCESS)
 
 case .failed:
+    fputs("Kontext could not access its application support directory.\n", stderr)
+    if ProcessInfo.processInfo.environment["KONTEXT_SMOKE_SKIP_REGISTRATION"] != "1" {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        app.activate()
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = appLocalized(
+            "startup.lockError.title",
+            fallback: "Couldn't launch Kontext"
+        )
+        alert.informativeText = appLocalized(
+            "startup.lockError.message",
+            fallback: "Kontext couldn't access its support folder. Check permissions for your Application Support folder and try launching again."
+        )
+        alert.runModal()
+    }
     exit(EXIT_FAILURE)
 
 case .primary:

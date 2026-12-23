@@ -8,6 +8,9 @@
 
 "popover.subtitle" = "Меню в Finder";
 
+"startup.lockError.title" = "Не удалось запустить Kontext";
+"startup.lockError.message" = "Kontext не смог получить доступ к своей служебной папке. Проверьте права доступа к папке Application Support и попробуйте запустить приложение снова.";
+
 "settings.startup.ipcTokenErrorTitle" = "Часть действий в Finder недоступна";
 "settings.startup.ipcTokenError" = "Не удалось подготовить связь между Finder и Kontext. «Скопировать путь» работает, но «Открыть в VS Code» и «Создать файл» недоступны. Повторите попытку или перезапустите Kontext.";
 "settings.startup.retry" = "Повторить";

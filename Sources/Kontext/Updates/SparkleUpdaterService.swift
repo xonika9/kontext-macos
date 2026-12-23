@@ -59,6 +59,28 @@ private final class SparkleDelegateBridge: NSObject, SPUUpdaterDelegate,
 
     nonisolated var supportsGentleScheduledUpdateReminders: Bool { true }
 
+    nonisolated func standardUserDriverShouldHandleShowingScheduledUpdate(
+        _ update: SUAppcastItem,
+        andInImmediateFocus immediateFocus: Bool
+    ) -> Bool {
+        _ = update
+        _ = immediateFocus
+        return false
+    }
+
+    nonisolated func standardUserDriverWillHandleShowingUpdate(
+        _ handleShowingUpdate: Bool,
+        forUpdate update: SUAppcastItem,
+        state: SPUUserUpdateState
+    ) {
+        _ = state
+        guard !handleShowingUpdate else { return }
+        let version = update.displayVersionString
+        Task { @MainActor [weak self] in
+            self?.report(.foundUpdate(version: version))
+        }
+    }
+
     func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
         report(.foundUpdate(version: item.displayVersionString))
     }

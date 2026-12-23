@@ -8,6 +8,9 @@
 
 "popover.subtitle" = "Finder context menu";
 
+"startup.lockError.title" = "Couldn't launch Kontext";
+"startup.lockError.message" = "Kontext couldn't access its support folder. Check permissions for your Application Support folder and try launching again.";
+
 "settings.startup.ipcTokenErrorTitle" = "Some Finder actions are unavailable";
 "settings.startup.ipcTokenError" = "Couldn't prepare the connection between Finder and Kontext. Copy Path still works, but Open in VS Code and New File are unavailable. Retry or restart Kontext.";
 "settings.startup.retry" = "Retry";

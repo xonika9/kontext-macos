@@ -223,11 +223,86 @@ final class LoginItemControllerTests: XCTestCase {
         XCTAssertEqual(systemService.unregisterCount, 1)
         XCTAssertEqual(try Data(contentsOf: plistURL), foreignData)
     }
+
+    func testMainAppLoginItemServiceMapsSystemStatusAndFallbackCorrectly() throws {
+        let tempDir = try makeTempDirectory(prefix: "KontextMainAppStatus")
+        let (fallback, _, _) = makeService(in: tempDir)
+
+        let casesWithoutFallback: [(SMAppService.Status, LoginItemController.Status)] = [
+            (.notRegistered, .disabled),
+            (.enabled, .enabled),
+            (.requiresApproval, .requiresApproval),
+            (.notFound, .unavailable)
+        ]
+        for (systemStatus, expected) in casesWithoutFallback {
+            let mainService = MainAppLoginItemService(
+                service: StubSystemLoginItemService(status: systemStatus),
+                fallback: nil
+            )
+            XCTAssertEqual(mainService.status, expected)
+        }
+
+        let casesWithDisabledFallback: [(SMAppService.Status, LoginItemController.Status)] = [
+            (.notRegistered, .disabled),
+            (.enabled, .enabled),
+            (.requiresApproval, .requiresApproval),
+            (.notFound, .disabled)
+        ]
+        for (systemStatus, expected) in casesWithDisabledFallback {
+            let mainService = MainAppLoginItemService(
+                service: StubSystemLoginItemService(status: systemStatus),
+                fallback: fallback
+            )
+            XCTAssertEqual(mainService.status, expected)
+        }
+
+        try fallback.register()
+        XCTAssertEqual(
+            MainAppLoginItemService(
+                service: StubSystemLoginItemService(status: .notRegistered),
+                fallback: fallback
+            ).status,
+            .enabled
+        )
+        XCTAssertEqual(
+            MainAppLoginItemService(
+                service: StubSystemLoginItemService(status: .notFound),
+                fallback: fallback
+            ).status,
+            .enabled
+        )
+    }
+
+    func testMainAppLoginItemServiceRegisterUsesFallbackWhenNotFoundAndThrowsWithoutOne() throws {
+        let tempDir = try makeTempDirectory(prefix: "KontextMainAppRegister")
+        let (fallback, _, _) = makeService(in: tempDir)
+
+        let noFallbackService = MainAppLoginItemService(
+            service: StubSystemLoginItemService(status: .notFound),
+            fallback: nil
+        )
+        XCTAssertThrowsError(try noFallbackService.register()) { error in
+            XCTAssertEqual(error as? LoginItemError, .applicationMustBeInstalled)
+        }
+
+        let notFoundSystem = StubSystemLoginItemService(status: .notFound)
+        let withFallbackService = MainAppLoginItemService(service: notFoundSystem, fallback: fallback)
+        try withFallbackService.register()
+        XCTAssertEqual(fallback.status, .enabled)
+        XCTAssertEqual(notFoundSystem.registerCount, 0)
+
+        let notRegisteredSystem = StubSystemLoginItemService(status: .notRegistered)
+        let directService = MainAppLoginItemService(service: notRegisteredSystem, fallback: nil)
+        try directService.register()
+        XCTAssertEqual(notRegisteredSystem.registerCount, 1)
+        XCTAssertEqual(directService.status, .enabled)
+    }
 }
 
 @MainActor
 private final class StubSystemLoginItemService: SystemLoginItemServicing {
     var status: SMAppService.Status
+    private(set) var registerCount = 0
     private(set) var unregisterCount = 0
 
     init(status: SMAppService.Status) {
@@ -235,6 +310,7 @@ private final class StubSystemLoginItemService: SystemLoginItemServicing {
     }
 
     func register() throws {
+        registerCount += 1
         status = .enabled
     }
 

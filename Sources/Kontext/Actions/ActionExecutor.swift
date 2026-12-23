@@ -38,6 +38,79 @@ protocol ExternalAppLaunching: Sendable {
 }
 
 struct SystemExternalAppLauncher: ExternalAppLaunching {
+    private enum OpenCommandResult {
+        case succeeded
+        case failed
+        case timedOut
+    }
+
+    private final class OpenCommandState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var finished = false
+        private var timedOut = false
+        private var continuation: CheckedContinuation<OpenCommandResult, Never>?
+        private var timer: DispatchSourceTimer?
+
+        func start(
+            continuation: CheckedContinuation<OpenCommandResult, Never>,
+            timeout: TimeInterval,
+            onTimeout: @escaping @Sendable () -> Void
+        ) {
+            lock.withLock {
+                self.continuation = continuation
+                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+                timer.schedule(deadline: .now() + timeout)
+                timer.setEventHandler { [weak self] in
+                    guard let self else { return }
+                    let shouldTimeout = self.lock.withLock { () -> Bool in
+                        guard !self.finished else { return false }
+                        self.timedOut = true
+                        return true
+                    }
+                    if shouldTimeout {
+                        onTimeout()
+                    }
+                }
+                self.timer = timer
+                timer.resume()
+            }
+        }
+
+        func finish(with result: OpenCommandResult) {
+            let resumed: CheckedContinuation<OpenCommandResult, Never>? = lock.withLock {
+                guard !finished else { return nil }
+                finished = true
+                timer?.cancel()
+                timer = nil
+                let continuation = self.continuation
+                self.continuation = nil
+                return continuation
+            }
+            resumed?.resume(returning: result)
+        }
+
+        var didTimeOut: Bool {
+            lock.withLock { timedOut }
+        }
+    }
+
+    static let defaultOpenTimeout: TimeInterval = 15
+    static let defaultKillGracePeriod: TimeInterval = 0.5
+
+    private let openExecutableURL: URL
+    private let openTimeout: TimeInterval
+    private let killGracePeriod: TimeInterval
+
+    init(
+        openExecutableURL: URL = URL(fileURLWithPath: "/usr/bin/open"),
+        openTimeout: TimeInterval = defaultOpenTimeout,
+        killGracePeriod: TimeInterval = defaultKillGracePeriod
+    ) {
+        self.openExecutableURL = openExecutableURL
+        self.openTimeout = openTimeout
+        self.killGracePeriod = killGracePeriod
+    }
+
     private static var launchEnvironment: [String: String] {
         var environment = ProcessInfo.processInfo.environment
         // Electron apps (including VS Code) exit immediately as plain Node if
@@ -51,28 +124,59 @@ struct SystemExternalAppLauncher: ExternalAppLaunching {
         applicationURL: URL,
         targetURLs: [URL]
     ) async throws {
-        if await runOpenCommand(bundleIdentifier: bundleIdentifier, targetURLs: targetURLs) {
+        switch await runOpenCommand(bundleIdentifier: bundleIdentifier, targetURLs: targetURLs) {
+        case .succeeded:
             return
+        case .timedOut:
+            throw ActionExecutorError.launchFailed
+        case .failed:
+            try await openViaWorkspace(applicationURL: applicationURL, targetURLs: targetURLs)
         }
-        try await openViaWorkspace(applicationURL: applicationURL, targetURLs: targetURLs)
     }
 
-    private func runOpenCommand(bundleIdentifier: String, targetURLs: [URL]) async -> Bool {
+    private func runOpenCommand(
+        bundleIdentifier: String,
+        targetURLs: [URL]
+    ) async -> OpenCommandResult {
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        process.executableURL = openExecutableURL
         process.arguments = ["-b", bundleIdentifier] + targetURLs.map(\.path)
         process.environment = Self.launchEnvironment
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
+
+        let state = OpenCommandState()
+        let timeout = openTimeout
+        let killGrace = killGracePeriod
+
         return await withCheckedContinuation { continuation in
+            state.start(continuation: continuation, timeout: timeout) {
+                if process.isRunning {
+                    process.terminate()
+                }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + killGrace) {
+                    if process.isRunning {
+                        let pid = process.processIdentifier
+                        if pid > 0 {
+                            _ = Darwin.kill(pid, SIGKILL)
+                        }
+                    }
+                    state.finish(with: .timedOut)
+                }
+            }
             process.terminationHandler = { terminated in
-                continuation.resume(returning: terminated.terminationStatus == 0)
+                let result: OpenCommandResult = if state.didTimeOut {
+                    .timedOut
+                } else {
+                    terminated.terminationStatus == 0 ? .succeeded : .failed
+                }
+                state.finish(with: result)
             }
             do {
                 try process.run()
             } catch {
                 process.terminationHandler = nil
-                continuation.resume(returning: false)
+                state.finish(with: .failed)
             }
         }
     }

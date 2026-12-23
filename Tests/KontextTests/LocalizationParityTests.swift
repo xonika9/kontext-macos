@@ -41,7 +41,60 @@ final class LocalizationParityTests: XCTestCase {
         }
     }
 
+    func testAllLiteralLocalizationKeysInSourcesExistInTables() throws {
+        let hostTables = tables(in: hostResources)
+        let extensionTables = tables(in: extensionResources)
+
+        let hostKeys = try extractLiteralKeys(
+            in: repositoryRoot.appendingPathComponent("Sources/Kontext", isDirectory: true),
+            patterns: [
+                #"\bappLocalized\(\s*"([^"]+)""#,
+                #"\bKontextLocalization\.localized\(\s*"([^"]+)""#,
+                #"\btext\(\s*"([^"]+)"\s*,"#
+            ]
+        )
+        XCTAssertFalse(hostKeys.isEmpty, "Expected to discover host localization keys in Sources/Kontext")
+        for key in hostKeys.sorted() {
+            assertKey(key, existsIn: hostTables, location: "Host")
+        }
+
+        let extensionKeys = try extractLiteralKeys(
+            in: repositoryRoot.appendingPathComponent("Sources/KontextFinderSync", isDirectory: true),
+            patterns: [
+                #"\blocalized\(\s*"([^"]+)""#,
+                #"\bKontextLocalization\.localized\(\s*"([^"]+)""#
+            ]
+        )
+        XCTAssertFalse(extensionKeys.isEmpty, "Expected to discover extension localization keys in Sources/KontextFinderSync")
+        for key in extensionKeys.sorted() {
+            assertKey(key, existsIn: extensionTables, location: "Extension")
+        }
+    }
+
     // MARK: - Helpers
+
+    private func extractLiteralKeys(in directory: URL, patterns: [String]) throws -> Set<String> {
+        let regexes = try patterns.map { try NSRegularExpression(pattern: $0) }
+        var keys: Set<String> = []
+        guard let enumerator = FileManager.default.enumerator(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey]
+        ) else {
+            return keys
+        }
+        for case let fileURL as URL in enumerator where fileURL.pathExtension == "swift" {
+            let source = try String(contentsOf: fileURL, encoding: .utf8)
+            let range = NSRange(source.startIndex..<source.endIndex, in: source)
+            for regex in regexes {
+                for match in regex.matches(in: source, range: range) {
+                    if let keyRange = Range(match.range(at: 1), in: source) {
+                        keys.insert(String(source[keyRange]))
+                    }
+                }
+            }
+        }
+        return keys
+    }
 
     private func assertParity(
         in resources: URL,

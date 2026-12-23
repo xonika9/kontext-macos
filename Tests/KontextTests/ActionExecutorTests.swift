@@ -665,6 +665,32 @@ final class ActionExecutorTests: XCTestCase {
         XCTAssertEqual(successOutcome, .succeeded)
     }
 
+    func testSystemExternalAppLauncherTimesOutAndTerminatesHangingOpenProcess() async throws {
+        let root = try makeTempDirectory(prefix: "KontextOpenTimeout")
+        let hangingScript = root.appendingPathComponent("hang-open.sh")
+        let script = "#!/bin/sh\nsleep 10\n"
+        try Data(script.utf8).write(to: hangingScript)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: hangingScript.path)
+
+        let launcher = SystemExternalAppLauncher(
+            openExecutableURL: hangingScript,
+            openTimeout: 0.1,
+            killGracePeriod: 0.1
+        )
+        let started = Date()
+        do {
+            try await launcher.launchVSCode(
+                bundleIdentifier: "com.microsoft.VSCode",
+                applicationURL: root.appendingPathComponent("Missing.app", isDirectory: true),
+                targetURLs: [root]
+            )
+            XCTFail("Expected launchFailed on open timeout")
+        } catch let error as ActionExecutorError {
+            XCTAssertEqual(error, .launchFailed)
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2.0)
+    }
+
     // MARK: - Helpers
 
     private func makeDirectory(_ name: String, in root: URL) throws -> URL {
