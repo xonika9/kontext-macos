@@ -93,7 +93,7 @@ Publication is complete only when all of the following hold, each read from the 
 - `appcast.xml` is reachable at the feed address in `SUFeedURL` and names the released version;
 - download the three published attachments into a separate temporary directory and run `scripts/verify-release-artifacts.sh <download-directory>` successfully against those files; a pass against local `dist/release` is not publication evidence;
 - the host app and the Finder extension in the disk image report the same version, the extension keeps its sandbox entitlements and every binary is `arm64` only;
-- an installed previous version reports the new version through «Проверить» ("Check") in the Updates card of the Settings popover;
+- an installed previous version reports the new version through «Проверить обновления» ("Check for Updates") in the System section of Settings;
 - every required check passed.
 
 The final report states the version, the commit, the tag, the release link, the published artifacts, the check results, the state of the update channel, and the remaining limits — including that the build has no Developer ID and no notarisation.
