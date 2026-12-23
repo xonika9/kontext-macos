@@ -36,30 +36,24 @@ private final class PipeDrainState: @unchecked Sendable {
     private var cancelled = false
 
     var isCancelled: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return cancelled
+        lock.withLock { cancelled }
     }
 
     func markCancelled() {
-        lock.lock()
-        cancelled = true
-        lock.unlock()
+        lock.withLock { cancelled = true }
     }
 
     func append(_ bytes: UnsafeRawBufferPointer) {
         guard !bytes.isEmpty else {
             return
         }
-        lock.lock()
-        buffer.append(bytes.bindMemory(to: UInt8.self))
-        lock.unlock()
+        lock.withLock {
+            buffer.append(bytes.bindMemory(to: UInt8.self))
+        }
     }
 
     func snapshotData() -> Data {
-        lock.lock()
-        defer { lock.unlock() }
-        return buffer
+        lock.withLock { buffer }
     }
 }
 
@@ -104,7 +98,6 @@ struct SystemProcessRunner: ProcessRunning {
             throw error
         }
 
-        // Close the parent's write end immediately so EOF arrives as soon as the child closes stdout.
         try? writeHandle.close()
 
         let readFD = readHandle.fileDescriptor
@@ -188,7 +181,6 @@ struct SystemProcessRunner: ProcessRunning {
             return
         }
 
-        // Terminate only the exact child process spawned by this invocation.
         process.terminate()
         if exitSemaphore.wait(timeout: .now() + terminationGracePeriod) == .success {
             return
@@ -255,6 +247,10 @@ final class FinderExtensionManager: @unchecked Sendable {
         self.appBundleURL = appBundleURL
     }
 
+    static func appExtensionURL(in appBundleURL: URL) -> URL {
+        appBundleURL.appendingPathComponent(appExtensionRelativePath, isDirectory: true)
+    }
+
     func currentStatus() -> Status {
         let result: ProcessResult
         do {
@@ -268,13 +264,10 @@ final class FinderExtensionManager: @unchecked Sendable {
         guard result.exitCode == 0 else {
             return .unknown
         }
-        let expectedExtensionURL = appBundleURL
-            .standardizedFileURL
-            .appendingPathComponent(Self.appExtensionRelativePath, isDirectory: true)
         return Self.parseStatus(
             from: result.standardOutput,
             extensionBundleIdentifier: extensionBundleIdentifier,
-            expectedExtensionURL: expectedExtensionURL
+            expectedExtensionURL: Self.appExtensionURL(in: appBundleURL.standardizedFileURL)
         )
     }
 
@@ -296,23 +289,16 @@ final class FinderExtensionManager: @unchecked Sendable {
             return .notRegistered
         }
 
-        let pathRecords = records.filter { $0.path != nil }
-        let pathlessRecords = records.filter { $0.path == nil }
-
-        guard let expectedExtensionURL else {
+        guard let expectedExtensionURL, records.contains(where: { $0.path != nil }) else {
             return records.count == 1 ? records[0].status : .unknown
         }
 
-        if pathRecords.isEmpty {
-            return records.count == 1 ? records[0].status : .unknown
+        guard records.allSatisfy({ $0.path != nil }) else {
+            return .unknown
         }
 
         let expectedPath = canonicalPath(for: expectedExtensionURL)
-        let matchingRecords = pathRecords.filter { $0.path == expectedPath }
-
-        guard pathlessRecords.isEmpty else {
-            return .unknown
-        }
+        let matchingRecords = records.filter { $0.path == expectedPath }
 
         guard let firstMatch = matchingRecords.first else {
             return .notRegistered
@@ -417,10 +403,7 @@ final class FinderExtensionManager: @unchecked Sendable {
 
     func registerAndEnable(appBundleURL: URL) throws {
         let bundleURL = appBundleURL.standardizedFileURL
-        let appexURL = bundleURL.appendingPathComponent(
-            Self.appExtensionRelativePath,
-            isDirectory: true
-        )
+        let appexURL = Self.appExtensionURL(in: bundleURL)
 
         try runChecked(
             step: .registerAppBundle,
@@ -462,8 +445,6 @@ final class FinderExtensionManager: @unchecked Sendable {
             return false
         }
 
-        // Clear any stale marker before re-registering so a temporary copy (DMG or
-        // App Translocation) invalidates an earlier permanent installation's marker.
         userDefaults.removeObject(forKey: Self.lastRegisteredVersionKey)
         try registerAndEnable(appBundleURL: bundleURL)
         if Self.shouldPersistRegistrationMarker(for: bundleURL) {

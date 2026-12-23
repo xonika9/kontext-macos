@@ -239,9 +239,7 @@ public final class KontextConfigStore: @unchecked Sendable {
                    version > supported {
                     throw KontextConfigStoreError.unsupportedNewerSchemaVersion(found: version, supported: supported)
                 }
-            } catch KontextConfigStoreError.openFailed(ENOENT) {
-                // First save.
-            }
+            } catch KontextConfigStoreError.openFailed(ENOENT) {}
             if config.hasUnsupportedNewerSchemaVersion {
                 throw KontextConfigStoreError.unsupportedNewerSchemaVersion(found: config.schemaVersion, supported: supported)
             }

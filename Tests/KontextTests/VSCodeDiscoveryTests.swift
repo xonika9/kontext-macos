@@ -177,13 +177,10 @@ final class VSCodeDiscoveryTests: XCTestCase {
             XCTAssertEqual(hostLocator.locateVSCode(), discovery.locateApplication())
             XCTAssertEqual(hostLocator.isInstalled, scenario.expected != nil)
         }
+    }
 
-        // Verify FinderSync delegates VS Code lookup to VSCodeDiscovery rather than duplicating it.
-        let repoRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let finderSyncURL = repoRoot.appendingPathComponent("Sources/KontextFinderSync/FinderSync.swift")
+    func testFinderSyncDelegatesLookupToVSCodeDiscovery() throws {
+        let finderSyncURL = repositoryRoot.appendingPathComponent("Sources/KontextFinderSync/FinderSync.swift")
         let source = try String(contentsOf: finderSyncURL, encoding: .utf8)
         XCTAssertTrue(source.contains("VSCodeDiscovery"))
         XCTAssertFalse(source.contains("urlForApplication(withBundleIdentifier:"))
@@ -203,11 +200,7 @@ final class VSCodeDiscoveryTests: XCTestCase {
             "CFBundleIdentifier": bundleIdentifier,
             "CFBundleName": name
         ]
-        let data = try PropertyListSerialization.data(
-            fromPropertyList: plist,
-            format: .xml,
-            options: 0
-        )
+        let data = try encodePlist(plist)
         try data.write(to: contentsURL.appendingPathComponent("Info.plist", isDirectory: false))
         return appURL
     }

@@ -9,9 +9,6 @@ step() {
 }
 
 step "no secrets in the working tree"
-# git grep uses POSIX regular expressions, so no \b here: the pattern would be
-# rejected and a rejected pattern finds nothing, which reads exactly like a
-# clean tree. --untracked covers new non-ignored files before they are added.
 set +e
 secret_hits=$(git -C "$release_repo_root" grep -lIE --untracked \
   -e '-----BEGIN [A-Z ]*PRIVATE KEY' \
@@ -21,20 +18,16 @@ secret_hits=$(git -C "$release_repo_root" grep -lIE --untracked \
   -- . 2>/dev/null)
 secret_status=$?
 set -e
-(( secret_status <= 1 )) || {
-  print -u2 "The secret scan could not run (exit $secret_status)."
-  exit 1
-}
+(( secret_status <= 1 )) \
+  || fail "The secret scan could not run (exit $secret_status)."
 [[ -z "$secret_hits" ]] || {
   print -u2 "The working tree contains something that looks like a secret:"
   print -u2 "$secret_hits"
   exit 1
 }
 
-command -v python3 >/dev/null 2>&1 || {
-  print -u2 "The repository hygiene scanner is missing: python3"
-  exit 1
-}
+command -v python3 >/dev/null 2>&1 \
+  || fail "The repository hygiene scanner is missing: python3"
 set +e
 hygiene_hits=$(python3 - "$release_repo_root" "$public_ed_key" <<'PY'
 import base64
@@ -50,11 +43,12 @@ canonical_public_key = sys.argv[2]
 
 ALLOWED_TEST_PUBLIC_KEY_SHA256 = {
     "scripts/test-release-scripts.py": {
-        # Documented synthetic EdDSA public keys used by release-script tests.
         "23ac2a78d1b81bd17e170abb39d27f2f48ca77852103bc0ae455c068a528e05a",
         "c86d576737a9f34fe146e2ccd0e9faa515f244357804f7976169c9dbb783c4eb",
     },
 }
+SPARKLE_PRIVATE_KEY_BYTES = 32
+SPARKLE_LEGACY_PRIVATE_KEY_BYTES = 96
 ALLOWED_HOME_PLACEHOLDERS = {"example", "user", "username", "shared"}
 
 BASE64_KEY_RE = re.compile(
@@ -104,7 +98,9 @@ for raw_rel in listed.stdout.split(b"\0"):
             if len(token) == 128 and token.isalpha() and not token.isupper():
                 continue
             decoded = decode_base64(token)
-            if decoded is None or len(decoded) not in (32, 96):
+            if decoded is None or len(decoded) not in (
+                SPARKLE_PRIVATE_KEY_BYTES, SPARKLE_LEGACY_PRIVATE_KEY_BYTES
+            ):
                 continue
             if canonical_public_key_bytes is not None and decoded == canonical_public_key_bytes:
                 continue
@@ -131,8 +127,7 @@ PY
 hygiene_status=$?
 set -e
 if (( hygiene_status == 2 )); then
-  print -u2 "The repository hygiene scan could not run."
-  exit 1
+  fail "The repository hygiene scan could not run."
 elif (( hygiene_status != 0 )); then
   print -u2 "The working tree contains disallowed private-key exports or local home paths:"
   print -u2 "$hygiene_hits"

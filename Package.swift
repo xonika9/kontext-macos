@@ -20,7 +20,6 @@ let package = Package(
             path: "Sources/KontextCore",
             swiftSettings: [
                 .swiftLanguageMode(.v6),
-                // Shared code is linked into the sandboxed Finder Sync appex.
                 .unsafeFlags(["-application-extension"])
             ]
         ),

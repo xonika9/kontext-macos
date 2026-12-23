@@ -22,12 +22,21 @@ final class LoginItemControllerTests: XCTestCase {
         return (service, plistURL, executableURL)
     }
 
-    private func encodePlist(_ dictionary: [String: Any]) throws -> Data {
-        try PropertyListSerialization.data(
-            fromPropertyList: dictionary,
-            format: .xml,
-            options: 0
-        )
+    private func launchAgentPlist(
+        _ overrides: [String: Any] = [:],
+        omitting omittedKey: String? = nil
+    ) throws -> Data {
+        var plist: [String: Any] = [
+            "Label": bundleIdentifier,
+            "ProgramArguments": ["/Applications/Kontext.app/Contents/MacOS/Kontext"],
+            "RunAtLoad": true,
+            "LimitLoadToSessionType": "Aqua"
+        ]
+        plist.merge(overrides) { _, override in override }
+        if let omittedKey {
+            plist[omittedKey] = nil
+        }
+        return try encodePlist(plist)
     }
 
     private func assertForeignPlistPreserved(
@@ -61,8 +70,7 @@ final class LoginItemControllerTests: XCTestCase {
         try service.register()
         XCTAssertEqual(service.status, .enabled)
 
-        var fileStat = stat()
-        XCTAssertEqual(lstat(plistURL.path, &fileStat), 0)
+        let fileStat = try lstatItem(at: plistURL)
         XCTAssertEqual(fileStat.st_mode & S_IFMT, S_IFREG)
         XCTAssertEqual(fileStat.st_uid, getuid())
         XCTAssertEqual(fileStat.st_mode & 0o777, 0o600)
@@ -80,84 +88,46 @@ final class LoginItemControllerTests: XCTestCase {
         XCTAssertEqual(parsed["RunAtLoad"] as? Bool, true)
         XCTAssertEqual(parsed["LimitLoadToSessionType"] as? String, "Aqua")
 
-        // Re-registering an owned plist succeeds and keeps 0600 permissions.
         try service.register()
         XCTAssertEqual(service.status, .enabled)
-        XCTAssertEqual(lstat(plistURL.path, &fileStat), 0)
-        XCTAssertEqual(fileStat.st_mode & 0o777, 0o600)
+        XCTAssertEqual(try posixPermissions(at: plistURL), 0o600)
 
         try service.unregister()
         XCTAssertEqual(service.status, .disabled)
         XCTAssertFalse(FileManager.default.fileExists(atPath: plistURL.path))
 
-        // Unregistering again when missing is a no-op.
         try service.unregister()
         XCTAssertEqual(service.status, .disabled)
     }
 
     func testForeignPlistWithAlteredCommandIsPreserved() throws {
-        let data = try encodePlist([
-            "Label": bundleIdentifier,
-            "ProgramArguments": ["/usr/bin/env", "sh"],
-            "RunAtLoad": true,
-            "LimitLoadToSessionType": "Aqua"
-        ])
+        let data = try launchAgentPlist(["ProgramArguments": ["/usr/bin/env", "sh"]])
         try assertForeignPlistPreserved(data: data)
     }
 
     func testForeignPlistWithRelocatedExecutablePathIsPreserved() throws {
-        let data = try encodePlist([
-            "Label": bundleIdentifier,
-            "ProgramArguments": ["/Applications/Kontext-Other.app/Contents/MacOS/Kontext"],
-            "RunAtLoad": true,
-            "LimitLoadToSessionType": "Aqua"
-        ])
+        let data = try launchAgentPlist(["ProgramArguments": ["/Applications/Kontext-Other.app/Contents/MacOS/Kontext"]])
         try assertForeignPlistPreserved(data: data)
     }
 
     func testForeignPlistWithAlteredArgumentsIsPreserved() throws {
-        let data = try encodePlist([
-            "Label": bundleIdentifier,
-            "ProgramArguments": ["/Applications/Kontext.app/Contents/MacOS/Kontext", "--extra-arg"],
-            "RunAtLoad": true,
-            "LimitLoadToSessionType": "Aqua"
-        ])
+        let data = try launchAgentPlist(["ProgramArguments": ["/Applications/Kontext.app/Contents/MacOS/Kontext", "--extra-arg"]])
         try assertForeignPlistPreserved(data: data)
     }
 
     func testForeignPlistWithUnexpectedExtraKeysIsPreserved() throws {
-        let data = try encodePlist([
-            "Label": bundleIdentifier,
-            "ProgramArguments": ["/Applications/Kontext.app/Contents/MacOS/Kontext"],
-            "RunAtLoad": true,
-            "LimitLoadToSessionType": "Aqua",
-            "KeepAlive": true
-        ])
+        let data = try launchAgentPlist(["KeepAlive": true])
         try assertForeignPlistPreserved(data: data)
     }
 
     func testForeignPlistWithMissingExpectedKeyOrWrongValuesIsPreserved() throws {
-        let missingSessionType = try encodePlist([
-            "Label": bundleIdentifier,
-            "ProgramArguments": ["/Applications/Kontext.app/Contents/MacOS/Kontext"],
-            "RunAtLoad": true
-        ])
+        let missingSessionType = try launchAgentPlist(omitting: "LimitLoadToSessionType")
         try assertForeignPlistPreserved(data: missingSessionType)
 
-        let wrongSessionType = try encodePlist([
-            "Label": bundleIdentifier,
-            "ProgramArguments": ["/Applications/Kontext.app/Contents/MacOS/Kontext"],
-            "RunAtLoad": true,
-            "LimitLoadToSessionType": "Background"
-        ])
+        let wrongSessionType = try launchAgentPlist(["LimitLoadToSessionType": "Background"])
         try assertForeignPlistPreserved(data: wrongSessionType)
 
-        let numericRunAtLoad = try encodePlist([
-            "Label": bundleIdentifier,
-            "ProgramArguments": ["/Applications/Kontext.app/Contents/MacOS/Kontext"],
-            "RunAtLoad": 1,
-            "LimitLoadToSessionType": "Aqua"
-        ])
+        let numericRunAtLoad = try launchAgentPlist(["RunAtLoad": 1])
         try assertForeignPlistPreserved(data: numericRunAtLoad)
 
         let corruptData = Data("not a valid plist".utf8)
@@ -166,15 +136,10 @@ final class LoginItemControllerTests: XCTestCase {
 
     func testSymlinkToValidPlistIsRejectedAndTargetUntouched() throws {
         let tempDir = try makeTempDirectory(prefix: "KontextLoginItemSymlink")
-        let (service, plistURL, executableURL) = makeService(in: tempDir)
+        let (service, plistURL, _) = makeService(in: tempDir)
 
         let targetURL = tempDir.appendingPathComponent("real-target.plist", isDirectory: false)
-        let targetData = try encodePlist([
-            "Label": bundleIdentifier,
-            "ProgramArguments": [executableURL.path],
-            "RunAtLoad": true,
-            "LimitLoadToSessionType": "Aqua"
-        ])
+        let targetData = try launchAgentPlist()
         try targetData.write(to: targetURL, options: .atomic)
         try FileManager.default.createSymbolicLink(at: plistURL, withDestinationURL: targetURL)
 
@@ -183,14 +148,11 @@ final class LoginItemControllerTests: XCTestCase {
         XCTAssertThrowsError(try service.register()) { error in
             XCTAssertEqual(error as? LoginItemError, .foreignLaunchAgent)
         }
-        var linkStat = stat()
-        XCTAssertEqual(lstat(plistURL.path, &linkStat), 0)
-        XCTAssertEqual(linkStat.st_mode & S_IFMT, S_IFLNK)
+        XCTAssertEqual(try lstatItem(at: plistURL).st_mode & S_IFMT, S_IFLNK)
         XCTAssertEqual(try Data(contentsOf: targetURL), targetData)
 
         try service.unregister()
-        XCTAssertEqual(lstat(plistURL.path, &linkStat), 0)
-        XCTAssertEqual(linkStat.st_mode & S_IFMT, S_IFLNK)
+        XCTAssertEqual(try lstatItem(at: plistURL).st_mode & S_IFMT, S_IFLNK)
         XCTAssertEqual(try Data(contentsOf: targetURL), targetData)
     }
 
@@ -206,14 +168,11 @@ final class LoginItemControllerTests: XCTestCase {
             XCTAssertEqual(error as? LoginItemError, .foreignLaunchAgent)
         }
 
-        var linkStat = stat()
-        XCTAssertEqual(lstat(plistURL.path, &linkStat), 0)
-        XCTAssertEqual(linkStat.st_mode & S_IFMT, S_IFLNK)
+        XCTAssertEqual(try lstatItem(at: plistURL).st_mode & S_IFMT, S_IFLNK)
         XCTAssertFalse(FileManager.default.fileExists(atPath: missingTarget.path))
 
         try service.unregister()
-        XCTAssertEqual(lstat(plistURL.path, &linkStat), 0)
-        XCTAssertEqual(linkStat.st_mode & S_IFMT, S_IFLNK)
+        XCTAssertEqual(try lstatItem(at: plistURL).st_mode & S_IFMT, S_IFLNK)
     }
 
     func testDirectoryAtPlistPathIsRejectedAndPreserved() throws {
@@ -231,9 +190,7 @@ final class LoginItemControllerTests: XCTestCase {
         }
         try service.unregister()
 
-        var dirStat = stat()
-        XCTAssertEqual(lstat(plistURL.path, &dirStat), 0)
-        XCTAssertEqual(dirStat.st_mode & S_IFMT, S_IFDIR)
+        XCTAssertEqual(try lstatItem(at: plistURL).st_mode & S_IFMT, S_IFDIR)
         XCTAssertEqual(try Data(contentsOf: sentinelURL), sentinelData)
     }
 
@@ -249,20 +206,13 @@ final class LoginItemControllerTests: XCTestCase {
         }
         try service.unregister()
 
-        var fifoStat = stat()
-        XCTAssertEqual(lstat(plistURL.path, &fifoStat), 0)
-        XCTAssertEqual(fifoStat.st_mode & S_IFMT, S_IFIFO)
+        XCTAssertEqual(try lstatItem(at: plistURL).st_mode & S_IFMT, S_IFIFO)
     }
 
     func testMainAppLoginItemServicePreservesForeignFallbackWhenUnregisteringSystemService() throws {
         let tempDir = try makeTempDirectory(prefix: "KontextMainAppLoginItem")
         let (fallback, plistURL, _) = makeService(in: tempDir)
-        let foreignData = try encodePlist([
-            "Label": bundleIdentifier,
-            "ProgramArguments": ["/bin/echo", "foreign"],
-            "RunAtLoad": true,
-            "LimitLoadToSessionType": "Aqua"
-        ])
+        let foreignData = try launchAgentPlist(["ProgramArguments": ["/bin/echo", "foreign"]])
         try foreignData.write(to: plistURL, options: .atomic)
 
         let systemService = StubSystemLoginItemService(status: .enabled)
@@ -278,7 +228,6 @@ final class LoginItemControllerTests: XCTestCase {
 @MainActor
 private final class StubSystemLoginItemService: SystemLoginItemServicing {
     var status: SMAppService.Status
-    private(set) var registerCount = 0
     private(set) var unregisterCount = 0
 
     init(status: SMAppService.Status) {
@@ -286,7 +235,6 @@ private final class StubSystemLoginItemService: SystemLoginItemServicing {
     }
 
     func register() throws {
-        registerCount += 1
         status = .enabled
     }
 

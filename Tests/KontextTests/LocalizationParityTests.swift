@@ -3,17 +3,12 @@ import XCTest
 @testable import KontextCore
 
 final class LocalizationParityTests: XCTestCase {
-    private static let repositoryRoot = URL(fileURLWithPath: #filePath)
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-        .deletingLastPathComponent()
-
     private var hostResources: URL {
-        Self.repositoryRoot.appendingPathComponent("Sources/Kontext/Resources", isDirectory: true)
+        repositoryRoot.appendingPathComponent("Sources/Kontext/Resources", isDirectory: true)
     }
 
     private var extensionResources: URL {
-        Self.repositoryRoot.appendingPathComponent("Sources/KontextFinderSync/Resources", isDirectory: true)
+        repositoryRoot.appendingPathComponent("Sources/KontextFinderSync/Resources", isDirectory: true)
     }
 
     func testHostLocalizationsHaveIdenticalNonEmptyKeys() {
@@ -38,8 +33,7 @@ final class LocalizationParityTests: XCTestCase {
         let extensionTables = tables(in: extensionResources)
 
         for template in FileTemplateCatalog.builtInTemplates {
-            let key = try? XCTUnwrap(template.localizationKey)
-            guard let key else {
+            guard let key = template.localizationKey else {
                 XCTFail("Built-in template \(template.id) is missing a localization key")
                 continue
             }
@@ -314,109 +308,90 @@ private enum StringsFileScanner {
         var seenKeys: Set<String> = []
         var duplicateKeys: [String] = []
 
+        func advance() {
+            index = scalars.index(after: index)
+        }
+
+        func consume(_ prefix: String) -> Bool {
+            guard scalars[index...].starts(with: prefix.unicodeScalars) else {
+                return false
+            }
+            index = scalars.index(index, offsetBy: prefix.unicodeScalars.count)
+            return true
+        }
+
         func skipTrivia() throws {
             while index < end {
-                let scalar = scalars[index]
-                if scalar.properties.isWhitespace {
-                    index = scalars.index(after: index)
-                    continue
-                }
-                if scalar == "/" {
-                    let next = scalars.index(after: index)
-                    if next < end, scalars[next] == "/" {
-                        index = scalars.index(after: next)
-                        while index < end, scalars[index] != "\n", scalars[index] != "\r" {
-                            index = scalars.index(after: index)
-                        }
-                        continue
+                if scalars[index].properties.isWhitespace {
+                    advance()
+                } else if consume("//") {
+                    while index < end, scalars[index] != "\n", scalars[index] != "\r" {
+                        advance()
                     }
-                    if next < end, scalars[next] == "*" {
-                        index = scalars.index(after: next)
-                        var closed = false
-                        while index < end {
-                            if scalars[index] == "*" {
-                                let afterStar = scalars.index(after: index)
-                                if afterStar < end, scalars[afterStar] == "/" {
-                                    index = scalars.index(after: afterStar)
-                                    closed = true
-                                    break
-                                }
-                            }
-                            index = scalars.index(after: index)
-                        }
-                        if !closed {
+                } else if consume("/*") {
+                    while !consume("*/") {
+                        guard index < end else {
                             throw ParseError.unterminatedComment
                         }
-                        continue
+                        advance()
                     }
+                } else {
+                    return
                 }
-                break
+            }
+        }
+
+        func consumeDigits(upTo limit: Int, where isDigit: (UnicodeScalar) -> Bool) -> String {
+            var digits = ""
+            while digits.count < limit, index < end, isDigit(scalars[index]) {
+                digits.unicodeScalars.append(scalars[index])
+                advance()
+            }
+            return digits
+        }
+
+        func parseEscape() throws -> String {
+            guard index < end else {
+                throw ParseError.unterminatedString
+            }
+            let escaped = scalars[index]
+            if ("0"..."7").contains(escaped) {
+                let octal = consumeDigits(upTo: 3) { ("0"..."7").contains($0) }
+                return UInt32(octal, radix: 8).flatMap(UnicodeScalar.init).map { String($0) } ?? ""
+            }
+            advance()
+            switch escaped {
+            case "n":
+                return "\n"
+            case "r":
+                return "\r"
+            case "t":
+                return "\t"
+            case "U":
+                let hex = consumeDigits(upTo: 4, where: isHexDigit)
+                guard hex.count == 4, let unicode = UInt32(hex, radix: 16).flatMap(UnicodeScalar.init) else {
+                    return "U" + hex
+                }
+                return String(unicode)
+            default:
+                return String(escaped)
             }
         }
 
         func parseQuotedString() throws -> String {
-            index = scalars.index(after: index) // consume opening '"'
-            var output = String.UnicodeScalarView()
+            advance()
+            var output = ""
             while index < end {
                 let scalar = scalars[index]
-                if scalar == "\"" {
-                    index = scalars.index(after: index)
-                    return String(output)
+                advance()
+                switch scalar {
+                case "\"":
+                    return output
+                case "\\":
+                    output += try parseEscape()
+                default:
+                    output.unicodeScalars.append(scalar)
                 }
-                if scalar == "\\" {
-                    index = scalars.index(after: index)
-                    guard index < end else {
-                        throw ParseError.unterminatedString
-                    }
-                    let escaped = scalars[index]
-                    switch escaped {
-                    case "\\":
-                        output.append("\\")
-                        index = scalars.index(after: index)
-                    case "\"":
-                        output.append("\"")
-                        index = scalars.index(after: index)
-                    case "n":
-                        output.append("\n")
-                        index = scalars.index(after: index)
-                    case "r":
-                        output.append("\r")
-                        index = scalars.index(after: index)
-                    case "t":
-                        output.append("\t")
-                        index = scalars.index(after: index)
-                    case "U":
-                        index = scalars.index(after: index)
-                        var hex = ""
-                        for _ in 0..<4 {
-                            guard index < end, isHexDigit(scalars[index]) else { break }
-                            hex.unicodeScalars.append(scalars[index])
-                            index = scalars.index(after: index)
-                        }
-                        if hex.count == 4, let code = UInt32(hex, radix: 16), let unicode = UnicodeScalar(code) {
-                            output.append(unicode)
-                        } else {
-                            output.append("U")
-                            output.append(contentsOf: hex.unicodeScalars)
-                        }
-                    case "0"..."7":
-                        var octal = ""
-                        for _ in 0..<3 {
-                            guard index < end, scalars[index] >= "0", scalars[index] <= "7" else { break }
-                            octal.unicodeScalars.append(scalars[index])
-                            index = scalars.index(after: index)
-                        }
-                        if let code = UInt32(octal, radix: 8), let unicode = UnicodeScalar(code) {
-                            output.append(unicode)
-                        }
-                    default:
-                        output.append(escaped)
-                        index = scalars.index(after: index)
-                    }
-                    continue
-                }
-                output.append(scalar)
-                index = scalars.index(after: index)
             }
             throw ParseError.unterminatedString
         }
@@ -612,12 +587,10 @@ private enum FormatSpecifierValidator {
 
             let explicitPosition = try consumePositionalIndex(specStart: specStart)
 
-            // Flags
             while index < end, isFlag(scalars[index]) {
                 index = scalars.index(after: index)
             }
 
-            // Width
             if index < end, scalars[index] == "*" {
                 index = scalars.index(after: index)
                 let widthPosition = try consumePositionalIndex(specStart: specStart)
@@ -628,7 +601,6 @@ private enum FormatSpecifierValidator {
                 }
             }
 
-            // Precision
             if index < end, scalars[index] == "." {
                 index = scalars.index(after: index)
                 if index < end, scalars[index] == "*" {
@@ -642,10 +614,8 @@ private enum FormatSpecifierValidator {
                 }
             }
 
-            // Length modifier
             let length = consumeLengthModifier(in: scalars, index: &index)
 
-            // Conversion specifier
             guard index < end else {
                 throw ValidationError.malformedSpecifier(String(scalars[specStart..<index]))
             }

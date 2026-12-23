@@ -8,7 +8,7 @@ final class SelectionResolverTests: XCTestCase {
     private let folderURL = URL(fileURLWithPath: "/Users/example/Documents/projects/agent-skills", isDirectory: true)
     private let fileURL = URL(fileURLWithPath: "/Users/example/Documents/projects/agent-skills/README.md", isDirectory: false)
 
-    func testAEFolderRightClickReturnsClickedFolderNotParent() {
+    func testFolderRightClickReturnsClickedFolderNotParent() {
         let targets = SelectionResolver.resolveTargets(
             menuKind: .items,
             selectedItemURLs: [folderURL],
@@ -22,7 +22,7 @@ final class SelectionResolverTests: XCTestCase {
         )
     }
 
-    func testAEFileRightClickReturnsFullFilePathIncludingFilename() {
+    func testFileRightClickReturnsFullFilePathIncludingFilename() {
         let targets = SelectionResolver.resolveTargets(
             menuKind: .items,
             selectedItemURLs: [fileURL],
@@ -36,7 +36,7 @@ final class SelectionResolverTests: XCTestCase {
         )
     }
 
-    func testAEEmptyContainerSpaceReturnsContainerFolder() {
+    func testEmptyContainerSpaceReturnsContainerFolder() {
         let targets = SelectionResolver.resolveTargets(
             menuKind: .container,
             selectedItemURLs: [],
@@ -186,10 +186,7 @@ final class SelectionResolverTests: XCTestCase {
     }
 
     func testDefaultTargetKindAndCreationDirectoryForRealAndVanishedItems() throws {
-        let tempRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("kontext-selection-resolver-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let tempRoot = try makeTempDirectory(prefix: "kontext-selection-resolver")
 
         let existingFolder = tempRoot.appendingPathComponent("folder", isDirectory: true)
         try FileManager.default.createDirectory(at: existingFolder, withIntermediateDirectories: true)
@@ -233,12 +230,9 @@ final class SelectionResolverTests: XCTestCase {
     func testDefaultTargetKindUsesFinderHintsOnPermissionRefusal() throws {
         try XCTSkipIf(geteuid() == 0, "Root bypasses directory search permission checks")
 
-        let tempRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("kontext-selection-eacces-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        let tempRoot = try makeTempDirectory(prefix: "kontext-selection-eacces")
         defer {
             try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tempRoot.path)
-            try? FileManager.default.removeItem(at: tempRoot)
         }
 
         let inaccessibleFile = tempRoot.appendingPathComponent("secret.txt", isDirectory: false)

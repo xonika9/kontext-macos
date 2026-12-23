@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum TemplateDirectoryStamp: Equatable, Sendable {
@@ -29,8 +30,6 @@ public final class TemplateCache: @unchecked Sendable {
     }
 
     public func loadTemplates() -> [FileTemplate] {
-        // Capture generation before reading disk metadata or enumerating so any
-        // concurrent invalidation or newer commit prevents a stale overwrite.
         let startGeneration = lock.withLock { generation }
 
         let stamp = stampProvider(templatesDirectoryURL)
@@ -65,20 +64,16 @@ public final class TemplateCache: @unchecked Sendable {
         }
     }
 
-    public static func directoryStamp(
-        for directory: URL,
-        fileManager: FileManager = .default
-    ) -> TemplateDirectoryStamp? {
-        do {
-            let attributes = try fileManager.attributesOfItem(atPath: directory.path)
-            let modificationDate = attributes[.modificationDate] as? Date
-            let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
-            return .present(modificationDate: modificationDate, inode: inode)
-        } catch {
-            if FileTemplateCatalog.isMissingDirectoryError(error) {
-                return .missing
-            }
-            return nil
+    public static func directoryStamp(for directory: URL) -> TemplateDirectoryStamp? {
+        var info = stat()
+        guard lstat(directory.path, &info) == 0 else {
+            return errno == ENOENT ? .missing : nil
         }
+        let modificationTime = TimeInterval(info.st_mtimespec.tv_sec)
+            + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000
+        return .present(
+            modificationDate: Date(timeIntervalSince1970: modificationTime),
+            inode: UInt64(info.st_ino)
+        )
     }
 }

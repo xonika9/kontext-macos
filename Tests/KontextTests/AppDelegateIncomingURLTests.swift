@@ -9,7 +9,6 @@ final class AppDelegateIncomingURLTests: XCTestCase {
         let root = try makeTempDirectory(prefix: "kontext-incoming-url")
         let tokenStore = IPCTokenStore(fileURL: root.appendingPathComponent("ipc.token"))
         let token = try tokenStore.ensureToken()
-        let configStore = KontextConfigStore(fileURL: root.appendingPathComponent("config.json"))
 
         let secretFolderName = "SECRET_FOLDER_MARKER_9911"
         let destination = root.appendingPathComponent(secretFolderName, isDirectory: true)
@@ -26,7 +25,7 @@ final class AppDelegateIncomingURLTests: XCTestCase {
         let secretTemplateName = "SECRET_TEMPLATE_MARKER_7733"
         let secretLaunchDetail = "SECRET_LAUNCH_DETAIL_8844"
 
-        let launcher = StubAppLauncher(error: NSError(
+        let launcher = FakeAppLauncher(error: NSError(
             domain: "TestLauncher", code: 1, userInfo: [NSLocalizedDescriptionKey: secretLaunchDetail]
         ))
         let executor = ActionExecutor(
@@ -34,21 +33,12 @@ final class AppDelegateIncomingURLTests: XCTestCase {
                 url: URL(fileURLWithPath: "/Applications/Visual Studio Code.app", isDirectory: true)
             ),
             launcher: launcher,
-            fileRevealer: NoOpFileRevealer(),
+            fileRevealer: FakeFileRevealer(),
             templatesDirectoryURL: root.appendingPathComponent("Templates", isDirectory: true)
         )
-        let delegate = AppDelegate(
-            tokenStore: tokenStore,
-            configStore: configStore,
-            extensionManager: FinderExtensionManager(),
-            loginItem: LoginItemController(),
-            updates: UpdateViewModel(),
-            executor: executor,
-            earlyURLInterceptor: EarlyURLInterceptor()
-        )
+        let delegate = try makeIsolatedAppDelegate(root: root, tokenStore: tokenStore, executor: executor)
         XCTAssertNil(delegate.settings.actionErrorMessage)
 
-        // 1. Editor launch failure
         let launchURL = try ActionURLCodec.encode(
             KontextCommand(action: .openInVSCode, targets: [destination], token: token)
         )
@@ -59,7 +49,6 @@ final class AppDelegateIncomingURLTests: XCTestCase {
             forbidden: [secretFolderName, destination.path, secretLaunchDetail, token]
         )
 
-        // 2. Missing template
         let missingTemplateURL = try ActionURLCodec.encode(
             KontextCommand(
                 action: .createFile,
@@ -75,7 +64,6 @@ final class AppDelegateIncomingURLTests: XCTestCase {
             forbidden: [secretFolderName, destination.path, secretTemplateName, token]
         )
 
-        // 3. File write failure
         let writeFailURL = try ActionURLCodec.encode(
             KontextCommand(
                 action: .createFile,
@@ -97,7 +85,6 @@ final class AppDelegateIncomingURLTests: XCTestCase {
             "Editor launch failure, missing template, and write failure must surface distinct messages"
         )
 
-        // 4. Subsequent successful action clears the error message
         let successURL = try ActionURLCodec.encode(
             KontextCommand(
                 action: .createFile,
@@ -114,25 +101,16 @@ final class AppDelegateIncomingURLTests: XCTestCase {
         let root = try makeTempDirectory(prefix: "kontext-incoming-ignore")
         let tokenStore = IPCTokenStore(fileURL: root.appendingPathComponent("ipc.token"))
         let token = try tokenStore.ensureToken()
-        let configStore = KontextConfigStore(fileURL: root.appendingPathComponent("config.json"))
         let destination = root.appendingPathComponent("Folder", isDirectory: true)
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
 
         let executor = ActionExecutor(
             vsCodeLocator: FakeVSCodeLocator(url: nil),
-            launcher: StubAppLauncher(error: nil),
-            fileRevealer: NoOpFileRevealer(),
+            launcher: FakeAppLauncher(),
+            fileRevealer: FakeFileRevealer(),
             templatesDirectoryURL: root.appendingPathComponent("Templates", isDirectory: true)
         )
-        let delegate = AppDelegate(
-            tokenStore: tokenStore,
-            configStore: configStore,
-            extensionManager: FinderExtensionManager(),
-            loginItem: LoginItemController(),
-            updates: UpdateViewModel(),
-            executor: executor,
-            earlyURLInterceptor: EarlyURLInterceptor()
-        )
+        let delegate = try makeIsolatedAppDelegate(root: root, tokenStore: tokenStore, executor: executor)
 
         let badTokenURL = try ActionURLCodec.encode(
             KontextCommand(action: .openInVSCode, targets: [destination], token: String(repeating: "0", count: 64))
@@ -149,7 +127,6 @@ final class AppDelegateIncomingURLTests: XCTestCase {
             KontextCommand(action: .copyPath, targets: [destination], token: token)
         )
 
-        // When no error is present, none of these set an error.
         XCTAssertNil(delegate.handleIncomingURL(badTokenURL))
         XCTAssertNil(delegate.settings.actionErrorMessage)
 
@@ -159,14 +136,12 @@ final class AppDelegateIncomingURLTests: XCTestCase {
         await delegate.handleIncomingURL(copyPathURL)?.value
         XCTAssertNil(delegate.settings.actionErrorMessage)
 
-        // Trigger a real action failure (VS Code not installed).
         let vsCodeMissingURL = try ActionURLCodec.encode(
             KontextCommand(action: .openInVSCode, targets: [destination], token: token)
         )
         await delegate.handleIncomingURL(vsCodeMissingURL)?.value
         let existingError = try XCTUnwrap(delegate.settings.actionErrorMessage)
 
-        // When an error is already present, none of these alter or clear it.
         XCTAssertNil(delegate.handleIncomingURL(badTokenURL))
         XCTAssertEqual(delegate.settings.actionErrorMessage, existingError)
 
@@ -184,40 +159,13 @@ final class AppDelegateIncomingURLTests: XCTestCase {
         line: UInt = #line
     ) {
         XCTAssertFalse(message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, file: file, line: line)
-        for token in forbidden {
+        for fragment in forbidden {
             XCTAssertFalse(
-                message.contains(token),
-                "Action error message must not leak sensitive detail '\(token)': \(message)",
+                message.contains(fragment),
+                "Action error message must not leak sensitive detail '\(fragment)': \(message)",
                 file: file,
                 line: line
             )
         }
-    }
-}
-
-private final class StubAppLauncher: ExternalAppLaunching, @unchecked Sendable {
-    let error: Error?
-
-    init(error: Error?) {
-        self.error = error
-    }
-
-    func launchVSCode(
-        bundleIdentifier: String,
-        applicationURL: URL,
-        targetURLs: [URL]
-    ) async throws {
-        _ = bundleIdentifier
-        _ = applicationURL
-        _ = targetURLs
-        if let error {
-            throw error
-        }
-    }
-}
-
-private struct NoOpFileRevealer: FileRevealing {
-    func reveal(_ urls: [URL]) {
-        _ = urls
     }
 }

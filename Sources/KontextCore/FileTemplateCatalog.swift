@@ -193,25 +193,4 @@ public enum FileTemplateCatalog {
             index += 1
         }
     }
-
-    public static func nextAvailableURL(
-        in directory: URL,
-        baseName: String,
-        fileExtension: String,
-        fileManager: FileManager = .default
-    ) -> URL {
-        var index = 1
-        while true {
-            let candidate = candidateURL(
-                in: directory,
-                baseName: baseName,
-                fileExtension: fileExtension,
-                index: index
-            )
-            if !fileManager.fileExists(atPath: candidate.path) {
-                return candidate
-            }
-            index += 1
-        }
-    }
 }

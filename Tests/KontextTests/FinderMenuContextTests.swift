@@ -17,7 +17,6 @@ final class FinderMenuContextTests: XCTestCase {
 
         let store = FinderMenuContextStore()
 
-        // Menu A opens on items with one template order.
         let menuA = try XCTUnwrap(
             store.registerMenu(
                 menuKind: .items,
@@ -25,7 +24,6 @@ final class FinderMenuContextTests: XCTestCase {
             )
         )
 
-        // Menu B opens later from toolbar with a different template order.
         let menuB = try XCTUnwrap(
             store.registerMenu(
                 menuKind: .toolbar,
@@ -33,15 +31,12 @@ final class FinderMenuContextTests: XCTestCase {
             )
         )
 
-        // Simulate configDidChange invalidation while Menu A is still open.
         configStore.invalidateCacheStamp()
 
-        // Selection changes before the user clicks an item in Menu A.
         let freshSelection = [freshFileURL]
         let freshTargeted = parentURL
         XCTAssertNotEqual(freshSelection, [initialFileURL])
 
-        // Copy Path from Menu A resolves Menu A's .items kind with the fresh selection.
         let copyContext = try XCTUnwrap(
             store.resolve(tag: menuA.copyPathTag, expectedAction: .copyPath)
         )
@@ -53,7 +48,6 @@ final class FinderMenuContextTests: XCTestCase {
         )
         XCTAssertEqual(copyTargets, [freshFileURL])
 
-        // Open in VS Code from Menu A resolves Menu A's .items kind with the fresh selection.
         let vsCodeContext = try XCTUnwrap(
             store.resolve(tag: menuA.openInVSCodeTag, expectedAction: .openInVSCode)
         )
@@ -65,7 +59,6 @@ final class FinderMenuContextTests: XCTestCase {
         )
         XCTAssertEqual(vsCodeTargets, [freshFileURL])
 
-        // New File from Menu A resolves Menu A's exact template ID and .items kind with the fresh selection.
         let alphaTag = try XCTUnwrap(menuA.tag(forTemplateID: "custom:alpha.py"))
         let createContext = try XCTUnwrap(
             store.resolve(tag: alphaTag, expectedAction: .createFile)
@@ -82,7 +75,6 @@ final class FinderMenuContextTests: XCTestCase {
         )
         XCTAssertEqual(creationDirectory, folderURL)
 
-        // Menu B still resolves its own .toolbar menu kind and templates independently.
         let menuBCopyContext = try XCTUnwrap(
             store.resolve(tag: menuB.copyPathTag, expectedAction: .copyPath)
         )
@@ -109,21 +101,17 @@ final class FinderMenuContextTests: XCTestCase {
 
         let menu1 = try XCTUnwrap(store.registerMenu(menuKind: .items, templateIDs: ["txt", "md"]))
         let menu2 = try XCTUnwrap(store.registerMenu(menuKind: .container, templateIDs: ["md"]))
-        XCTAssertEqual(store.snapshotCount, 2)
-        XCTAssertEqual(store.trackedTagCount, 4 + 3)
+        XCTAssertEqual(store.resolve(tag: menu1.copyPathTag)?.menuKind, .items)
+        XCTAssertEqual(store.resolve(tag: menu2.copyPathTag)?.menuKind, .container)
 
         let menu3 = try XCTUnwrap(store.registerMenu(menuKind: .toolbar, templateIDs: ["txt"]))
-        XCTAssertEqual(store.snapshotCount, 2)
-        XCTAssertEqual(store.trackedTagCount, 3 + 3)
 
-        // Every tag from Menu 1 was evicted and resolves safely to nil.
         XCTAssertNil(store.resolve(tag: menu1.copyPathTag))
         XCTAssertNil(store.resolve(tag: menu1.openInVSCodeTag))
         for item in menu1.templateItems {
             XCTAssertNil(store.resolve(tag: item.tag))
         }
 
-        // Menu 2 and Menu 3 remain valid.
         XCTAssertEqual(store.resolve(tag: menu2.copyPathTag)?.menuKind, .container)
         XCTAssertEqual(store.resolve(tag: try XCTUnwrap(menu2.tag(forTemplateID: "md")))?.templateID, "md")
         XCTAssertEqual(store.resolve(tag: menu3.openInVSCodeTag)?.menuKind, .toolbar)
@@ -152,7 +140,6 @@ final class FinderMenuContextTests: XCTestCase {
         let existingMenu = try XCTUnwrap(store.registerMenu(menuKind: .items, templateIDs: ["txt"]))
 
         XCTAssertNil(store.registerMenu(menuKind: .sidebar, templateIDs: ["txt"]))
-        XCTAssertEqual(store.snapshotCount, 1)
         XCTAssertEqual(
             store.resolve(tag: existingMenu.copyPathTag, expectedAction: .copyPath),
             FinderMenuActionContext(menuKind: .items, action: .copyPath, templateID: nil)
@@ -162,6 +149,7 @@ final class FinderMenuContextTests: XCTestCase {
     func testConcurrentRegistrationsAndResolutionsRemainConsistent() {
         let store = FinderMenuContextStore(maxSnapshots: 64)
         let iterations = 48
+        let registrations = LockedTestState<[(FinderMenuRegistration, String)]>([])
 
         DispatchQueue.concurrentPerform(iterations: iterations) { index in
             let kind: MenuKind = index.isMultiple(of: 2) ? .items : .container
@@ -171,17 +159,41 @@ final class FinderMenuContextTests: XCTestCase {
                 return
             }
 
-            if let copyContext = store.resolve(tag: registration.copyPathTag, expectedAction: .copyPath) {
-                XCTAssertEqual(copyContext.menuKind, kind)
-                XCTAssertNil(copyContext.templateID)
-            }
-            if let templateTag = registration.tag(forTemplateID: templateID),
-               let createContext = store.resolve(tag: templateTag, expectedAction: .createFile) {
-                XCTAssertEqual(createContext.menuKind, kind)
-                XCTAssertEqual(createContext.templateID, templateID)
-            }
+            Self.assertResolves(registration, templateID: templateID, in: store)
+            registrations.withLock { $0.append((registration, templateID)) }
         }
 
-        XCTAssertEqual(store.snapshotCount, iterations)
+        XCTAssertEqual(registrations.value.count, iterations)
+        for (registration, templateID) in registrations.value {
+            Self.assertResolves(registration, templateID: templateID, in: store)
+        }
+    }
+
+    private static func assertResolves(
+        _ registration: FinderMenuRegistration,
+        templateID: String,
+        in store: FinderMenuContextStore,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let menuKind = registration.menuKind
+        XCTAssertEqual(
+            store.resolve(tag: registration.copyPathTag),
+            FinderMenuActionContext(menuKind: menuKind, action: .copyPath),
+            file: file,
+            line: line
+        )
+        XCTAssertEqual(
+            store.resolve(tag: registration.openInVSCodeTag),
+            FinderMenuActionContext(menuKind: menuKind, action: .openInVSCode),
+            file: file,
+            line: line
+        )
+        XCTAssertEqual(
+            registration.tag(forTemplateID: templateID).flatMap { store.resolve(tag: $0) },
+            FinderMenuActionContext(menuKind: menuKind, action: .createFile, templateID: templateID),
+            file: file,
+            line: line
+        )
     }
 }

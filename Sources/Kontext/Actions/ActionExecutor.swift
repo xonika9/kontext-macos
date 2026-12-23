@@ -38,6 +38,14 @@ protocol ExternalAppLaunching: Sendable {
 }
 
 struct SystemExternalAppLauncher: ExternalAppLaunching {
+    private static var launchEnvironment: [String: String] {
+        var environment = ProcessInfo.processInfo.environment
+        // Electron apps (including VS Code) exit immediately as plain Node if
+        // launched with ELECTRON_RUN_AS_NODE inherited from a developer host.
+        environment.removeValue(forKey: "ELECTRON_RUN_AS_NODE")
+        return environment
+    }
+
     func launchVSCode(
         bundleIdentifier: String,
         applicationURL: URL,
@@ -53,11 +61,7 @@ struct SystemExternalAppLauncher: ExternalAppLaunching {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         process.arguments = ["-b", bundleIdentifier] + targetURLs.map(\.path)
-        var environment = ProcessInfo.processInfo.environment
-        // Electron apps (including VS Code) exit immediately as plain Node if
-        // launched with ELECTRON_RUN_AS_NODE inherited from a developer host.
-        environment.removeValue(forKey: "ELECTRON_RUN_AS_NODE")
-        process.environment = environment
+        process.environment = Self.launchEnvironment
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         return await withCheckedContinuation { continuation in
@@ -76,9 +80,7 @@ struct SystemExternalAppLauncher: ExternalAppLaunching {
     private func openViaWorkspace(applicationURL: URL, targetURLs: [URL]) async throws {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
-        var environment = ProcessInfo.processInfo.environment
-        environment.removeValue(forKey: "ELECTRON_RUN_AS_NODE")
-        configuration.environment = environment
+        configuration.environment = Self.launchEnvironment
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             NSWorkspace.shared.open(
                 targetURLs,
@@ -377,7 +379,6 @@ final class ActionExecutor: @unchecked Sendable {
     func execute(_ command: KontextCommand) async -> ActionExecutionOutcome {
         switch command.action {
         case .copyPath:
-            // Copy Path executes directly inside the Finder extension on explicit user action.
             return .ignored
         case .openInVSCode:
             do {
@@ -427,8 +428,6 @@ final class ActionExecutor: @unchecked Sendable {
         if let match = FileTemplateCatalog.template(withID: templateID, in: templates) {
             return match
         }
-        // Canonical custom template IDs must match by exact ID so a deleted
-        // custom template cannot fall back to a file literally named "custom:…".
         if templateID.hasPrefix(FileTemplateCatalog.customIDPrefix) {
             return nil
         }

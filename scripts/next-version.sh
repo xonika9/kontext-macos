@@ -14,5 +14,5 @@ for tag in ${(f)tags}; do
 done
 
 candidate="$today.$(( last + 1 ))"
-require_strictly_increasing_version "$candidate" "$release_repo_root" || exit 1
+require_strictly_increasing_version "$candidate" || exit 1
 print "$candidate"

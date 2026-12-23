@@ -2,18 +2,15 @@
 
 set -euo pipefail
 
-repo_root=${0:A:h:h}
-cd "$repo_root"
+source "${0:A:h}/release-metadata.sh"
+cd "$release_repo_root"
 
 swift build -c release
 bin_path=$(swift build -c release --show-bin-path)
 executable_path="$bin_path/Kontext"
 extension_executable_path="$bin_path/KontextFinderSync"
 sparkle_framework_path="$bin_path/Sparkle.framework"
-info_plist_path="$repo_root/Sources/Kontext/Resources/Kontext-Info.plist"
-extension_info_plist_path="$repo_root/Sources/KontextFinderSync/Resources/KontextFinderSync-Info.plist"
-extension_entitlements_path="$repo_root/Sources/KontextFinderSync/Resources/KontextFinderSync.entitlements"
-app_path="$repo_root/dist/Kontext.app"
+extension_entitlements_path="$release_repo_root/Sources/KontextFinderSync/Resources/KontextFinderSync.entitlements"
 staging_root=$(mktemp -d "${TMPDIR:-/tmp}/kontext-package.XXXXXX")
 staging_app="$staging_root/Kontext.app"
 staging_appex="$staging_app/Contents/PlugIns/KontextFinderSync.appex"
@@ -24,27 +21,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-[[ -x "$executable_path" ]] || {
-  print -u2 "Release executable is missing: $executable_path"
-  exit 1
-}
-[[ -x "$extension_executable_path" ]] || {
-  print -u2 "FinderSync extension executable is missing: $extension_executable_path"
-  exit 1
-}
-[[ -d "$sparkle_framework_path" ]] || {
-  print -u2 "Sparkle.framework is missing: $sparkle_framework_path"
-  exit 1
-}
-
-install -d "$staging_app/Contents/MacOS" "$staging_app/Contents/Resources" \
-  "$staging_app/Contents/Frameworks" "$staging_app/Contents/PlugIns" \
-  "$staging_appex/Contents/MacOS" "$staging_appex/Contents/Resources"
-
-# Validate Sparkle.framework before copying with ditto so unexpected special
-# files (e.g., FIFOs) or unreadable entries fail closed instead of blocking.
-sparkle_macho_file="$staging_root/sparkle-macho.list"
-python3 - "$sparkle_framework_path" "$sparkle_macho_file" <<'PY'
+validate_sparkle_and_list_macho() {
+  python3 - "$1" "$2" <<'PY'
 import os
 import stat
 import sys
@@ -117,48 +95,49 @@ with open(output_path, "wb") as handle:
     for path in macho_paths:
         handle.write(path.encode("utf-8") + b"\0")
 PY
+}
 
-# ditto keeps the framework's symlinks and sealed resources intact; a copy that
-# follows symlinks breaks its code signature.
+sign_bundle() {
+  codesign --force --sign - --timestamp=none "$@"
+}
+
+[[ -x "$executable_path" ]] \
+  || fail "Release executable is missing: $executable_path"
+[[ -x "$extension_executable_path" ]] \
+  || fail "FinderSync extension executable is missing: $extension_executable_path"
+[[ -d "$sparkle_framework_path" ]] \
+  || fail "Sparkle.framework is missing: $sparkle_framework_path"
+
+install -d "$staging_app/Contents/MacOS" "$staging_app/Contents/Resources" \
+  "$staging_app/Contents/Frameworks" "$staging_app/Contents/PlugIns" \
+  "$staging_appex/Contents/MacOS" "$staging_appex/Contents/Resources"
+
+sparkle_macho_file="$staging_root/sparkle-macho.list"
+validate_sparkle_and_list_macho "$sparkle_framework_path" "$sparkle_macho_file"
 ditto "$sparkle_framework_path" "$staged_sparkle"
 install -m 755 "$executable_path" "$staging_app/Contents/MacOS/Kontext"
 install -m 755 "$extension_executable_path" \
   "$staging_appex/Contents/MacOS/KontextFinderSync"
 
-# Sparkle is distributed as universal binaries while this application is built
-# for one architecture (Apple Silicon, arm64). Keep only the slice the
-# application can load, so the update machinery carries no foreign code.
-app_architectures=$(lipo -archs "$staging_app/Contents/MacOS/Kontext" 2>/dev/null) || {
-  print -u2 "Could not inspect Mach-O architectures in $staging_app/Contents/MacOS/Kontext"
-  exit 1
-}
-[[ "$app_architectures" == "arm64" ]] || {
-  print -u2 "Release executable must be arm64 only, got: ${app_architectures:-<empty>}"
-  exit 1
-}
+app_architectures=$(lipo -archs "$staging_app/Contents/MacOS/Kontext" 2>/dev/null) \
+  || fail "Could not inspect Mach-O architectures in $staging_app/Contents/MacOS/Kontext"
+[[ "$app_architectures" == "arm64" ]] \
+  || fail "Release executable must be arm64 only, got: ${app_architectures:-<empty>}"
 
 while IFS= read -r -d '' relative_binary; do
   binary="$staged_sparkle/$relative_binary"
-  binary_architectures=$(lipo -archs "$binary" 2>/dev/null) || {
-    print -u2 "Could not inspect Mach-O architectures in $binary"
-    exit 1
-  }
+  binary_architectures=$(lipo -archs "$binary" 2>/dev/null) \
+    || fail "Could not inspect Mach-O architectures in $binary"
   binary_arch_list=(${=binary_architectures})
-  (( ${#binary_arch_list[@]} > 0 )) || {
-    print -u2 "lipo returned empty architecture list for $binary"
-    exit 1
-  }
+  (( ${#binary_arch_list[@]} > 0 )) \
+    || fail "lipo returned empty architecture list for $binary"
   if (( ${#binary_arch_list[@]} == 1 )); then
-    [[ "${binary_arch_list[1]}" == "$app_architectures" ]] || {
-      print -u2 "Unexpected architecture in $binary: expected $app_architectures, got $binary_architectures"
-      exit 1
-    }
+    [[ "${binary_arch_list[1]}" == "$app_architectures" ]] \
+      || fail "Unexpected architecture in $binary: expected $app_architectures, got $binary_architectures"
     continue
   fi
-  (( ${binary_arch_list[(Ie)$app_architectures]} > 0 )) || {
-    print -u2 "No $app_architectures slice in $binary ($binary_architectures)"
-    exit 1
-  }
+  (( ${binary_arch_list[(Ie)$app_architectures]} > 0 )) \
+    || fail "No $app_architectures slice in $binary ($binary_architectures)"
   lipo "$binary" -thin "$app_architectures" -output "$binary.thin"
   install -m 755 "$binary.thin" "$binary"
   rm -f "$binary.thin"
@@ -174,12 +153,12 @@ strip -x "$staging_app/Contents/MacOS/Kontext"
 strip -x "$staging_appex/Contents/MacOS/KontextFinderSync"
 
 install -m 644 "$info_plist_path" "$staging_app/Contents/Info.plist"
-install -m 644 "$repo_root/Sources/Kontext/Resources/Kontext.icns" \
+install -m 644 "$release_repo_root/Sources/Kontext/Resources/Kontext.icns" \
   "$staging_app/Contents/Resources/Kontext.icns"
 for language in ru en; do
   install -d "$staging_app/Contents/Resources/$language.lproj"
   install -m 644 \
-    "$repo_root/Sources/Kontext/Resources/$language.lproj/Localizable.strings" \
+    "$release_repo_root/Sources/Kontext/Resources/$language.lproj/Localizable.strings" \
     "$staging_app/Contents/Resources/$language.lproj/Localizable.strings"
 done
 
@@ -187,35 +166,32 @@ install -m 644 "$extension_info_plist_path" "$staging_appex/Contents/Info.plist"
 for language in ru en; do
   install -d "$staging_appex/Contents/Resources/$language.lproj"
   install -m 644 \
-    "$repo_root/Sources/KontextFinderSync/Resources/$language.lproj/Localizable.strings" \
+    "$release_repo_root/Sources/KontextFinderSync/Resources/$language.lproj/Localizable.strings" \
     "$staging_appex/Contents/Resources/$language.lproj/Localizable.strings"
 done
 
 # Sign inner-to-outer and never pass --deep: a deep sign of the outer bundle
 # would re-sign the extension and overwrite its sandbox entitlements.
-# Preserve the hardened runtime flag shipped by upstream Sparkle helpers.
 while IFS= read -r -d '' nested_bundle; do
-  codesign --force --sign - --timestamp=none --options runtime "$nested_bundle"
+  sign_bundle --options runtime "$nested_bundle"
 done < <(find "$staged_sparkle/Versions/B/XPCServices" -mindepth 1 -maxdepth 1 -type d -name '*.xpc' -print0 2>/dev/null)
 if [[ -d "$staged_sparkle/Versions/B/Updater.app" ]]; then
-  codesign --force --sign - --timestamp=none --options runtime "$staged_sparkle/Versions/B/Updater.app"
+  sign_bundle --options runtime "$staged_sparkle/Versions/B/Updater.app"
 fi
 if [[ -f "$staged_sparkle/Versions/B/Autoupdate" ]]; then
-  codesign --force --sign - --timestamp=none --options runtime "$staged_sparkle/Versions/B/Autoupdate"
+  sign_bundle --options runtime "$staged_sparkle/Versions/B/Autoupdate"
 fi
-codesign --force --sign - --timestamp=none "$staged_sparkle"
+sign_bundle "$staged_sparkle"
 
-codesign --force --sign - --timestamp=none \
-  --entitlements "$extension_entitlements_path" \
-  "$staging_appex"
-codesign --force --sign - --timestamp=none "$staging_app"
+sign_bundle --entitlements "$extension_entitlements_path" "$staging_appex"
+sign_bundle "$staging_app"
 codesign --verify --deep --strict --verbose=2 "$staging_app"
 
 plutil -lint "$staging_app/Contents/Info.plist"
 plutil -lint "$staging_appex/Contents/Info.plist"
-KONTEXT_SMOKE_STATIC_ONLY=1 "$repo_root/scripts/smoke-test-app.sh" "$staging_app"
+KONTEXT_SMOKE_STATIC_ONLY=1 "$release_repo_root/scripts/smoke-test-app.sh" "$staging_app"
 
-install -d "$repo_root/dist"
+install -d "$release_repo_root/dist"
 rm -rf "$app_path"
 mv "$staging_app" "$app_path"
 

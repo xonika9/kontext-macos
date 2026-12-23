@@ -129,11 +129,11 @@ final class UpdateErrorMappingTests: XCTestCase {
     func testAuthenticityAndDownloadProblemsAreDistinguished() {
         XCTAssertEqual(
             sparkleReport(Int(SUError.signatureError.rawValue)),
-            .failed(message: "Couldn't verify the update's authenticity.")
+            authenticityFailure
         )
         XCTAssertEqual(
             sparkleReport(Int(SUError.downloadError.rawValue)),
-            .failed(message: "Couldn't download the update. Check your connection.")
+            connectivityFailure
         )
     }
 
@@ -496,20 +496,19 @@ final class UpdaterConfigurationValidationTests: XCTestCase {
     private let validFeedURL = "https://example.com/releases/latest/download/appcast.xml"
     private let validKey32Bytes = Data(repeating: 0x2A, count: 32).base64EncodedString()
 
-    func testAbsentFeedAndKeyIsUnconfigured() {
+    func testAbsentFeedAndKeyIsUnconfigured() throws {
         let info: [String: Any] = [:]
 
         XCTAssertEqual(AppDelegate.updaterConfigurationStatus(info: info), .unconfigured)
-        XCTAssertFalse(AppDelegate.isUpdaterConfigured(info: info))
 
-        let delegate = AppDelegate()
+        let delegate = try makeIsolatedAppDelegate()
         delegate.scheduleUpdaterStartup(info: info)
         XCTAssertEqual(delegate.updates.state, .idle)
         XCTAssertFalse(delegate.updates.isAvailable)
         XCTAssertFalse(delegate.updates.canCheck)
     }
 
-    func testPartialConfigurationIsRejectedAsInvalid() {
+    func testPartialConfigurationIsRejectedAsInvalid() throws {
         let cases: [[String: Any]] = [
             ["SUFeedURL": validFeedURL],
             ["SUPublicEDKey": validKey32Bytes],
@@ -518,9 +517,8 @@ final class UpdaterConfigurationValidationTests: XCTestCase {
 
         for info in cases {
             XCTAssertEqual(AppDelegate.updaterConfigurationStatus(info: info), .invalid)
-            XCTAssertFalse(AppDelegate.isUpdaterConfigured(info: info))
 
-            let delegate = AppDelegate()
+            let delegate = try makeIsolatedAppDelegate()
             delegate.scheduleUpdaterStartup(info: info)
             XCTAssertEqual(
                 delegate.updates.state,
@@ -552,7 +550,6 @@ final class UpdaterConfigurationValidationTests: XCTestCase {
                 .invalid,
                 "Expected invalid status for feed URL: \(feedURL.debugDescription)"
             )
-            XCTAssertFalse(AppDelegate.isUpdaterConfigured(info: info))
         }
     }
 
@@ -577,20 +574,18 @@ final class UpdaterConfigurationValidationTests: XCTestCase {
                 .invalid,
                 "Expected invalid status for key: \(publicKey.debugDescription)"
             )
-            XCTAssertFalse(AppDelegate.isUpdaterConfigured(info: info))
         }
     }
 
-    func testValidHTTPSFeedAnd32ByteKeyPermitsStartup() {
+    func testValidHTTPSFeedAnd32ByteKeyPermitsStartup() throws {
         let info: [String: Any] = [
             "SUFeedURL": validFeedURL,
             "SUPublicEDKey": validKey32Bytes
         ]
 
         XCTAssertEqual(AppDelegate.updaterConfigurationStatus(info: info), .valid)
-        XCTAssertTrue(AppDelegate.isUpdaterConfigured(info: info))
 
-        let delegate = AppDelegate()
+        let delegate = try makeIsolatedAppDelegate()
         defer {
             delegate.applicationWillTerminate(
                 Notification(name: NSApplication.willTerminateNotification)

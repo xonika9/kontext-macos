@@ -9,8 +9,7 @@ final class ActionExecutorTests: XCTestCase {
 
     func testOpenInVSCodeLaunchesFrontmostWithBundleIdentifierAndAllExistingTargets() async throws {
         let root = try makeTempDirectory()
-        let folder = root.appendingPathComponent("Project", isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let folder = try makeDirectory("Project", in: root)
         let file = folder.appendingPathComponent("README.md")
         try Data("# Kontext".utf8).write(to: file)
 
@@ -97,8 +96,7 @@ final class ActionExecutorTests: XCTestCase {
 
     func testCreateFileCreatesUntitledMarkdownThenSecondFileOnCollision() throws {
         let root = try makeTempDirectory()
-        let destination = root.appendingPathComponent("Destination", isDirectory: true)
-        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let destination = try makeDirectory("Destination", in: root)
         let existing = destination.appendingPathComponent("Untitled.md")
         try Data("existing".utf8).write(to: existing)
 
@@ -117,33 +115,16 @@ final class ActionExecutorTests: XCTestCase {
         XCTAssertEqual(revealer.revealedBatches, [[second], [third]])
 
         let originalCreator = makeExecutor(revealer: FakeFileRevealer(), root: root)
-        let freshDirectory = root.appendingPathComponent("Fresh", isDirectory: true)
-        try FileManager.default.createDirectory(at: freshDirectory, withIntermediateDirectories: true)
+        let freshDirectory = try makeDirectory("Fresh", in: root)
         let first = try originalCreator.createFile(destination: freshDirectory, templateID: "md")
         XCTAssertEqual(first.lastPathComponent, "Untitled.md")
         XCTAssertEqual(try Data(contentsOf: first), Data())
     }
 
-    func testCreateFileCreatesBuiltInTextTemplateAndAcceptsDotPrefixedID() throws {
-        let root = try makeTempDirectory()
-        let destination = root.appendingPathComponent("Destination", isDirectory: true)
-        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
-
-        let revealer = FakeFileRevealer()
-        let executor = makeExecutor(revealer: revealer, root: root)
-
-        let created = try executor.createFile(destination: destination, templateID: ".txt")
-        XCTAssertEqual(created.lastPathComponent, "Untitled.txt")
-        XCTAssertEqual(try Data(contentsOf: created), Data())
-        XCTAssertEqual(revealer.revealedBatches, [[created]])
-    }
-
     func testCreateFileCopiesCustomTemplateContentAndAvoidsCollision() throws {
         let root = try makeTempDirectory()
-        let destination = root.appendingPathComponent("Destination", isDirectory: true)
-        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
-        let templatesDirectory = root.appendingPathComponent("Templates", isDirectory: true)
-        try FileManager.default.createDirectory(at: templatesDirectory, withIntermediateDirectories: true)
+        let destination = try makeDirectory("Destination", in: root)
+        let templatesDirectory = try makeDirectory("Templates", in: root)
         let templateURL = templatesDirectory.appendingPathComponent("Meeting.md")
         let templateContent = Data("# Agenda\n- Item 1\n".utf8)
         try templateContent.write(to: templateURL)
@@ -163,10 +144,8 @@ final class ActionExecutorTests: XCTestCase {
 
     func testCreateFileUsesExclusiveCreationWhenCopyCollidesAndPreservesExistingFile() throws {
         let root = try makeTempDirectory()
-        let destination = root.appendingPathComponent("Destination", isDirectory: true)
-        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
-        let templatesDirectory = root.appendingPathComponent("Templates", isDirectory: true)
-        try FileManager.default.createDirectory(at: templatesDirectory, withIntermediateDirectories: true)
+        let destination = try makeDirectory("Destination", in: root)
+        let templatesDirectory = try makeDirectory("Templates", in: root)
         let templateURL = templatesDirectory.appendingPathComponent("Meeting.md")
         let templateContent = Data("# Agenda\n".utf8)
         try templateContent.write(to: templateURL)
@@ -203,10 +182,8 @@ final class ActionExecutorTests: XCTestCase {
 
     func testCreateFileCopiesMultiChunkBinaryTemplateByteForByte() throws {
         let root = try makeTempDirectory()
-        let destination = root.appendingPathComponent("Destination", isDirectory: true)
-        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
-        let templatesDirectory = root.appendingPathComponent("Templates", isDirectory: true)
-        try FileManager.default.createDirectory(at: templatesDirectory, withIntermediateDirectories: true)
+        let destination = try makeDirectory("Destination", in: root)
+        let templatesDirectory = try makeDirectory("Templates", in: root)
 
         let templateURL = templatesDirectory.appendingPathComponent("Payload.bin")
         let bytes = (0..<(150 * 1024)).map { UInt8(($0 &* 31 &+ 17) & 0xFF) }
@@ -224,13 +201,11 @@ final class ActionExecutorTests: XCTestCase {
 
     func testCreateFileCleansUpPartialFileOnWriteFailureWithoutTouchingExistingFiles() throws {
         let root = try makeTempDirectory()
-        let destination = root.appendingPathComponent("Destination", isDirectory: true)
-        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let destination = try makeDirectory("Destination", in: root)
         let preExisting = destination.appendingPathComponent("Report.bin")
         try Data("pre-existing".utf8).write(to: preExisting)
 
-        let templatesDirectory = root.appendingPathComponent("Templates", isDirectory: true)
-        try FileManager.default.createDirectory(at: templatesDirectory, withIntermediateDirectories: true)
+        let templatesDirectory = try makeDirectory("Templates", in: root)
         let templateURL = templatesDirectory.appendingPathComponent("Report.bin")
         let templateContent = Data(repeating: 0xAB, count: 128 * 1024)
         try templateContent.write(to: templateURL)
@@ -247,10 +222,10 @@ final class ActionExecutorTests: XCTestCase {
         )
 
         let expectedPartial = destination.appendingPathComponent("Report 2.bin")
-        do {
-            _ = try executor.createFile(destination: destination, templateID: "custom:Report.bin")
-            XCTFail("Expected creationFailed on write error")
-        } catch {
+        XCTAssertThrowsError(
+            try executor.createFile(destination: destination, templateID: "custom:Report.bin"),
+            "Expected creationFailed on write error"
+        ) { error in
             XCTAssertEqual(error as? ActionExecutorError, .creationFailed)
         }
 
@@ -263,116 +238,32 @@ final class ActionExecutorTests: XCTestCase {
 
     func testCreateFileRejectsTemplateSwappedForSymlinkWithoutCreatingOrRevealing() throws {
         let root = try makeTempDirectory()
-        let destination = root.appendingPathComponent("Destination", isDirectory: true)
-        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
-        let templatesDirectory = root.appendingPathComponent("Templates", isDirectory: true)
-        try FileManager.default.createDirectory(at: templatesDirectory, withIntermediateDirectories: true)
-
-        let templateURL = templatesDirectory.appendingPathComponent("Swap.md")
-        try Data("original".utf8).write(to: templateURL)
         let outsideSecret = root.appendingPathComponent("Secret.txt")
         try Data("do not copy".utf8).write(to: outsideSecret)
 
-        let catalog = SwappingTemplateCatalog {
-            try? FileManager.default.removeItem(at: templateURL)
+        try assertSwappedTemplateIsRejected(in: root) { templateURL in
             try? FileManager.default.createSymbolicLink(at: templateURL, withDestinationURL: outsideSecret)
         }
-        let revealer = FakeFileRevealer()
-        let executor = makeExecutor(
-            revealer: revealer,
-            root: root,
-            templatesDirectory: templatesDirectory,
-            templateCatalog: catalog
-        )
-
-        do {
-            _ = try executor.createFile(destination: destination, templateID: "custom:Swap.md")
-            XCTFail("Expected creationFailed for symlink template")
-        } catch {
-            guard case .creationFailed = error as? ActionExecutorError else {
-                return XCTFail("Unexpected error: \(error)")
-            }
-        }
-
-        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: destination.path).isEmpty)
-        XCTAssertTrue(revealer.revealedBatches.isEmpty)
     }
 
     func testCreateFileRejectsTemplateSwappedForDirectoryWithoutCreatingOrRevealing() throws {
-        let root = try makeTempDirectory()
-        let destination = root.appendingPathComponent("Destination", isDirectory: true)
-        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
-        let templatesDirectory = root.appendingPathComponent("Templates", isDirectory: true)
-        try FileManager.default.createDirectory(at: templatesDirectory, withIntermediateDirectories: true)
-
-        let templateURL = templatesDirectory.appendingPathComponent("Swap.md")
-        try Data("original".utf8).write(to: templateURL)
-
-        let catalog = SwappingTemplateCatalog {
-            try? FileManager.default.removeItem(at: templateURL)
+        try assertSwappedTemplateIsRejected(in: makeTempDirectory()) { templateURL in
             try? FileManager.default.createDirectory(at: templateURL, withIntermediateDirectories: true)
         }
-        let revealer = FakeFileRevealer()
-        let executor = makeExecutor(
-            revealer: revealer,
-            root: root,
-            templatesDirectory: templatesDirectory,
-            templateCatalog: catalog
-        )
-
-        do {
-            _ = try executor.createFile(destination: destination, templateID: "custom:Swap.md")
-            XCTFail("Expected creationFailed for directory template")
-        } catch {
-            guard case .creationFailed = error as? ActionExecutorError else {
-                return XCTFail("Unexpected error: \(error)")
-            }
-        }
-
-        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: destination.path).isEmpty)
-        XCTAssertTrue(revealer.revealedBatches.isEmpty)
     }
 
     func testCreateFileRejectsTemplateSwappedForFIFOWithoutHangingCreatingOrRevealing() throws {
         let root = try makeTempDirectory()
-        let destination = root.appendingPathComponent("Destination", isDirectory: true)
-        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
-        let templatesDirectory = root.appendingPathComponent("Templates", isDirectory: true)
-        try FileManager.default.createDirectory(at: templatesDirectory, withIntermediateDirectories: true)
-
-        let templateURL = templatesDirectory.appendingPathComponent("Swap.md")
-        try Data("original".utf8).write(to: templateURL)
-
-        let catalog = SwappingTemplateCatalog {
-            try? FileManager.default.removeItem(at: templateURL)
+        let start = Date()
+        try assertSwappedTemplateIsRejected(in: root) { templateURL in
             _ = templateURL.path.withCString { Darwin.mkfifo($0, 0o600) }
         }
-        let revealer = FakeFileRevealer()
-        let executor = makeExecutor(
-            revealer: revealer,
-            root: root,
-            templatesDirectory: templatesDirectory,
-            templateCatalog: catalog
-        )
-
-        let start = Date()
-        do {
-            _ = try executor.createFile(destination: destination, templateID: "custom:Swap.md")
-            XCTFail("Expected creationFailed for FIFO template")
-        } catch {
-            guard case .creationFailed = error as? ActionExecutorError else {
-                return XCTFail("Unexpected error: \(error)")
-            }
-        }
         XCTAssertLessThan(Date().timeIntervalSince(start), 2.0, "Opening a FIFO template must not hang")
-        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: destination.path).isEmpty)
-        XCTAssertTrue(revealer.revealedBatches.isEmpty)
     }
 
     func testCreateFileContinuesNumberingBeyond100AndFillsGaps() throws {
         let root = try makeTempDirectory()
-        let destination = root.appendingPathComponent("Destination", isDirectory: true)
-        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let destination = try makeDirectory("Destination", in: root)
 
         for index in 1...150 {
             let url = FileTemplateCatalog.candidateURL(
@@ -407,8 +298,7 @@ final class ActionExecutorTests: XCTestCase {
 
     func testCreateFileBoundsRetriesOnPerpetualConcurrentCollisionsAndPreservesForeignFiles() throws {
         let root = try makeTempDirectory()
-        let destination = root.appendingPathComponent("Destination", isDirectory: true)
-        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let destination = try makeDirectory("Destination", in: root)
 
         let collider = ForcedCollisionInjector(maxCollisions: .max)
         let revealer = FakeFileRevealer()
@@ -420,13 +310,11 @@ final class ActionExecutorTests: XCTestCase {
             }
         )
 
-        do {
-            _ = try executor.createFile(destination: destination, templateID: "txt")
-            XCTFail("Expected creationFailed after bounded collision retries")
-        } catch {
-            guard case .creationFailed = error as? ActionExecutorError else {
-                return XCTFail("Unexpected error: \(error)")
-            }
+        XCTAssertThrowsError(
+            try executor.createFile(destination: destination, templateID: "txt"),
+            "Expected creationFailed after bounded collision retries"
+        ) { error in
+            XCTAssertEqual(error as? ActionExecutorError, .creationFailed)
         }
 
         XCTAssertEqual(collider.collisionCount, 101)
@@ -438,26 +326,26 @@ final class ActionExecutorTests: XCTestCase {
 
     func testCreateFileNeverOverwritesExistingOrConcurrentlyCreatedFiles() throws {
         let root = try makeTempDirectory()
-        let destination = root.appendingPathComponent("Destination", isDirectory: true)
-        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let destination = try makeDirectory("Destination", in: root)
         let existing = destination.appendingPathComponent("Untitled.txt")
         try Data("existing".utf8).write(to: existing)
 
         let revealer = FakeFileRevealer()
         let executor = makeExecutor(revealer: revealer, root: root)
-        let results = ConcurrentCreationResults()
+        let created = LockedTestState<[URL]>([])
+        let failures = LockedTestState<[Error]>([])
 
         DispatchQueue.concurrentPerform(iterations: 8) { _ in
             do {
-                let created = try executor.createFile(destination: destination, templateID: "txt")
-                results.recordSuccess(created)
+                let url = try executor.createFile(destination: destination, templateID: "txt")
+                created.withLock { $0.append(url) }
             } catch {
-                results.recordFailure(error)
+                failures.withLock { $0.append(error) }
             }
         }
 
-        XCTAssertTrue(results.failures.isEmpty)
-        let createdURLs = results.createdURLs
+        XCTAssertTrue(failures.value.isEmpty)
+        let createdURLs = created.value
         XCTAssertEqual(createdURLs.count, 8)
         XCTAssertEqual(
             Set(createdURLs.map(\.lastPathComponent)),
@@ -475,10 +363,8 @@ final class ActionExecutorTests: XCTestCase {
 
     func testCreateFileKeepsBuiltInIDsSeparateFromCustomFilesNamedMDAndTXT() throws {
         let root = try makeTempDirectory()
-        let destination = root.appendingPathComponent("Destination", isDirectory: true)
-        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
-        let templatesDirectory = root.appendingPathComponent("Templates", isDirectory: true)
-        try FileManager.default.createDirectory(at: templatesDirectory, withIntermediateDirectories: true)
+        let destination = try makeDirectory("Destination", in: root)
+        let templatesDirectory = try makeDirectory("Templates", in: root)
         try Data("custom markdown".utf8).write(
             to: templatesDirectory.appendingPathComponent("md")
         )
@@ -500,6 +386,10 @@ final class ActionExecutorTests: XCTestCase {
         XCTAssertEqual(customMD.lastPathComponent, "md")
         XCTAssertEqual(try Data(contentsOf: customMD), Data("custom markdown".utf8))
 
+        let secondCustomMD = try executor.createFile(destination: destination, templateID: "custom:md")
+        XCTAssertEqual(secondCustomMD.lastPathComponent, "md 2")
+        XCTAssertEqual(try Data(contentsOf: secondCustomMD), Data("custom markdown".utf8))
+
         let customTXT = try executor.createFile(destination: destination, templateID: "custom:txt")
         XCTAssertEqual(customTXT.lastPathComponent, "txt")
         XCTAssertEqual(try Data(contentsOf: customTXT), Data("custom text".utf8))
@@ -514,17 +404,17 @@ final class ActionExecutorTests: XCTestCase {
         let revealer = FakeFileRevealer()
         let executor = makeExecutor(revealer: revealer, root: root)
 
-        do {
-            _ = try executor.createFile(destination: file, templateID: "md")
-            XCTFail("Expected destinationNotDirectory")
-        } catch {
+        XCTAssertThrowsError(
+            try executor.createFile(destination: file, templateID: "md"),
+            "Expected destinationNotDirectory"
+        ) { error in
             XCTAssertEqual(error as? ActionExecutorError, .destinationNotDirectory)
         }
 
-        do {
-            _ = try executor.createFile(destination: missingDirectory, templateID: "md")
-            XCTFail("Expected destinationNotFound")
-        } catch {
+        XCTAssertThrowsError(
+            try executor.createFile(destination: missingDirectory, templateID: "md"),
+            "Expected destinationNotFound"
+        ) { error in
             XCTAssertEqual(error as? ActionExecutorError, .destinationNotFound)
         }
 
@@ -533,16 +423,15 @@ final class ActionExecutorTests: XCTestCase {
 
     func testCreateFileThrowsForUnknownTemplateWithoutCreatingFile() throws {
         let root = try makeTempDirectory()
-        let destination = root.appendingPathComponent("Destination", isDirectory: true)
-        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let destination = try makeDirectory("Destination", in: root)
 
         let revealer = FakeFileRevealer()
         let executor = makeExecutor(revealer: revealer, root: root)
 
-        do {
-            _ = try executor.createFile(destination: destination, templateID: "missing-template")
-            XCTFail("Expected templateNotFound")
-        } catch {
+        XCTAssertThrowsError(
+            try executor.createFile(destination: destination, templateID: "missing-template"),
+            "Expected templateNotFound"
+        ) { error in
             XCTAssertEqual(error as? ActionExecutorError, .templateNotFound)
         }
 
@@ -553,10 +442,8 @@ final class ActionExecutorTests: XCTestCase {
 
     func testCreateFileRequiresExactIDMatchForCustomPrefixedTemplateID() throws {
         let root = try makeTempDirectory()
-        let destination = root.appendingPathComponent("Destination", isDirectory: true)
-        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
-        let templatesDirectory = root.appendingPathComponent("Templates", isDirectory: true)
-        try FileManager.default.createDirectory(at: templatesDirectory, withIntermediateDirectories: true)
+        let destination = try makeDirectory("Destination", in: root)
+        let templatesDirectory = try makeDirectory("Templates", in: root)
 
         let literalPrefixContent = Data("literal custom:Note bytes\n".utf8)
         try literalPrefixContent.write(
@@ -570,10 +457,10 @@ final class ActionExecutorTests: XCTestCase {
             templatesDirectory: templatesDirectory
         )
 
-        do {
-            _ = try executor.createFile(destination: destination, templateID: "custom:Note")
-            XCTFail("Expected templateNotFound for missing custom:Note")
-        } catch {
+        XCTAssertThrowsError(
+            try executor.createFile(destination: destination, templateID: "custom:Note"),
+            "Expected templateNotFound for missing custom:Note"
+        ) { error in
             XCTAssertEqual(error as? ActionExecutorError, .templateNotFound)
         }
 
@@ -592,10 +479,8 @@ final class ActionExecutorTests: XCTestCase {
 
     func testCreateFilePreservesBuiltInAndLegacyShortNameLookupAlongsideExactCustomMatching() throws {
         let root = try makeTempDirectory()
-        let destination = root.appendingPathComponent("Destination", isDirectory: true)
-        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
-        let templatesDirectory = root.appendingPathComponent("Templates", isDirectory: true)
-        try FileManager.default.createDirectory(at: templatesDirectory, withIntermediateDirectories: true)
+        let destination = try makeDirectory("Destination", in: root)
+        let templatesDirectory = try makeDirectory("Templates", in: root)
 
         let legacyContent = Data("legacy short name content\n".utf8)
         try legacyContent.write(to: templatesDirectory.appendingPathComponent("Brief.md"))
@@ -619,10 +504,10 @@ final class ActionExecutorTests: XCTestCase {
         XCTAssertEqual(legacyCustom.lastPathComponent, "Brief.md")
         XCTAssertEqual(try Data(contentsOf: legacyCustom), legacyContent)
 
-        do {
-            _ = try executor.createFile(destination: destination, templateID: "custom:Untitled.txt")
-            XCTFail("Expected templateNotFound for missing custom:Untitled.txt")
-        } catch {
+        XCTAssertThrowsError(
+            try executor.createFile(destination: destination, templateID: "custom:Untitled.txt"),
+            "Expected templateNotFound for missing custom:Untitled.txt"
+        ) { error in
             XCTAssertEqual(error as? ActionExecutorError, .templateNotFound)
         }
 
@@ -651,8 +536,7 @@ final class ActionExecutorTests: XCTestCase {
 
     func testExecuteCreateFileRejectsMultipleTargetsWithoutCreatingFile() async throws {
         let root = try makeTempDirectory()
-        let destination = root.appendingPathComponent("Destination", isDirectory: true)
-        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let destination = try makeDirectory("Destination", in: root)
 
         let revealer = FakeFileRevealer()
         let executor = makeExecutor(revealer: revealer, root: root)
@@ -690,10 +574,10 @@ final class ActionExecutorTests: XCTestCase {
 
         let missingDestMarker = "secret-missing-dest"
         let missingDest = root.appendingPathComponent(missingDestMarker, isDirectory: true)
-        do {
-            _ = try executor.createFile(destination: missingDest, templateID: "md")
-            XCTFail("Expected destinationNotFound")
-        } catch {
+        XCTAssertThrowsError(
+            try executor.createFile(destination: missingDest, templateID: "md"),
+            "Expected destinationNotFound"
+        ) { error in
             XCTAssertEqual(error as? ActionExecutorError, .destinationNotFound)
             assertErrorExcludesMarker(error, marker: missingDestMarker)
         }
@@ -701,50 +585,43 @@ final class ActionExecutorTests: XCTestCase {
         let fileDestMarker = "secret-file-dest"
         let fileDest = root.appendingPathComponent("\(fileDestMarker).txt")
         try Data().write(to: fileDest)
-        do {
-            _ = try executor.createFile(destination: fileDest, templateID: "md")
-            XCTFail("Expected destinationNotDirectory")
-        } catch {
+        XCTAssertThrowsError(
+            try executor.createFile(destination: fileDest, templateID: "md"),
+            "Expected destinationNotDirectory"
+        ) { error in
             XCTAssertEqual(error as? ActionExecutorError, .destinationNotDirectory)
             assertErrorExcludesMarker(error, marker: fileDestMarker)
         }
 
-        let validDest = root.appendingPathComponent("ValidDest", isDirectory: true)
-        try FileManager.default.createDirectory(at: validDest, withIntermediateDirectories: true)
+        let validDest = try makeDirectory("ValidDest", in: root)
         let templateMarker = "secret-private-template.md"
-        do {
-            _ = try executor.createFile(destination: validDest, templateID: templateMarker)
-            XCTFail("Expected templateNotFound")
-        } catch {
+        XCTAssertThrowsError(
+            try executor.createFile(destination: validDest, templateID: templateMarker),
+            "Expected templateNotFound"
+        ) { error in
             XCTAssertEqual(error as? ActionExecutorError, .templateNotFound)
             assertErrorExcludesMarker(error, marker: templateMarker)
         }
 
         let readOnlyMarker = "secret-readonly-dest"
-        let readOnlyDest = root.appendingPathComponent(readOnlyMarker, isDirectory: true)
-        try FileManager.default.createDirectory(at: readOnlyDest, withIntermediateDirectories: true)
+        let readOnlyDest = try makeDirectory(readOnlyMarker, in: root)
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: readOnlyDest.path)
         addTeardownBlock {
             try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: readOnlyDest.path)
         }
-        do {
-            _ = try executor.createFile(destination: readOnlyDest, templateID: "txt")
-            XCTFail("Expected creationFailed")
-        } catch {
+        XCTAssertThrowsError(
+            try executor.createFile(destination: readOnlyDest, templateID: "txt"),
+            "Expected creationFailed"
+        ) { error in
             XCTAssertEqual(error as? ActionExecutorError, .creationFailed)
             assertErrorExcludesMarker(error, marker: readOnlyMarker)
             assertErrorExcludesMarker(error, marker: "Untitled.txt")
         }
-
-        let launchError: Error = ActionExecutorError.launchFailed
-        XCTAssertEqual(launchError as? ActionExecutorError, .launchFailed)
-        XCTAssertNotEqual(ActionExecutorError.launchFailed, .creationFailed)
     }
 
     func testExecuteReportsTypedOutcomesForFailuresAndSuccess() async throws {
         let root = try makeTempDirectory()
-        let destination = root.appendingPathComponent("Destination", isDirectory: true)
-        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let destination = try makeDirectory("Destination", in: root)
         let token = String(repeating: "a", count: 64)
 
         let missingVSCodeExecutor = makeExecutor(locator: FakeVSCodeLocator(url: nil), root: root)
@@ -772,8 +649,7 @@ final class ActionExecutorTests: XCTestCase {
         )
         XCTAssertEqual(missingTemplateOutcome, .failed(.templateNotFound))
 
-        let readOnlyDir = root.appendingPathComponent("ReadOnly", isDirectory: true)
-        try FileManager.default.createDirectory(at: readOnlyDir, withIntermediateDirectories: true)
+        let readOnlyDir = try makeDirectory("ReadOnly", in: root)
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: readOnlyDir.path)
         defer {
             try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: readOnlyDir.path)
@@ -791,15 +667,48 @@ final class ActionExecutorTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func assertErrorExcludesMarker(
-        _ error: Error,
-        marker: String,
+    private func makeDirectory(_ name: String, in root: URL) throws -> URL {
+        let directory = root.appendingPathComponent(name, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    /// Replaces a listed template between catalog load and copy, as a racing process would.
+    private func assertSwappedTemplateIsRejected(
+        in root: URL,
         file: StaticString = #filePath,
-        line: UInt = #line
-    ) {
-        XCTAssertFalse(String(describing: error).contains(marker), "String(describing:) leaked marker", file: file, line: line)
-        XCTAssertFalse(String(reflecting: error).contains(marker), "String(reflecting:) leaked marker", file: file, line: line)
-        XCTAssertFalse(error.localizedDescription.contains(marker), "localizedDescription leaked marker", file: file, line: line)
+        line: UInt = #line,
+        createReplacement: @escaping @Sendable (URL) -> Void
+    ) throws {
+        let destination = try makeDirectory("Destination", in: root)
+        let templatesDirectory = try makeDirectory("Templates", in: root)
+        let templateURL = templatesDirectory.appendingPathComponent("Swap.md")
+        try Data("original".utf8).write(to: templateURL)
+
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(
+            revealer: revealer,
+            root: root,
+            templatesDirectory: templatesDirectory,
+            templateCatalog: SwappingTemplateCatalog {
+                try? FileManager.default.removeItem(at: templateURL)
+                createReplacement(templateURL)
+            }
+        )
+
+        XCTAssertThrowsError(
+            try executor.createFile(destination: destination, templateID: "custom:Swap.md"),
+            file: file,
+            line: line
+        ) { error in
+            XCTAssertEqual(error as? ActionExecutorError, .creationFailed, file: file, line: line)
+        }
+        XCTAssertTrue(
+            try FileManager.default.contentsOfDirectory(atPath: destination.path).isEmpty,
+            file: file,
+            line: line
+        )
+        XCTAssertTrue(revealer.revealedBatches.isEmpty, file: file, line: line)
     }
 
     private func makeExecutor(
@@ -808,89 +717,24 @@ final class ActionExecutorTests: XCTestCase {
         ),
         launcher: FakeAppLauncher = FakeAppLauncher(),
         revealer: FakeFileRevealer = FakeFileRevealer(),
-        root: URL? = nil,
+        root: URL,
         templatesDirectory: URL? = nil,
-        fileManager: FileManager = .default,
         templateCatalog: (any TemplateCatalogProviding)? = nil,
         beforeCreateCandidate: @escaping @Sendable (URL) -> Void = { _ in },
         writeChunk: @escaping @Sendable (Int32, UnsafeRawPointer, Int) -> Int = { fd, buffer, count in
             Darwin.write(fd, buffer, count)
         }
     ) -> ActionExecutor {
-        let base = root ?? FileManager.default.temporaryDirectory
-        let templatesURL = templatesDirectory ?? base.appendingPathComponent("Templates", isDirectory: true)
-        return ActionExecutor(
+        ActionExecutor(
             vsCodeLocator: locator,
             launcher: launcher,
             fileRevealer: revealer,
-            fileManager: fileManager,
-            templateCatalog: templateCatalog ?? SystemTemplateCatalog(fileManager: fileManager),
-            templatesDirectoryURL: templatesURL,
+            templateCatalog: templateCatalog,
+            templatesDirectoryURL: templatesDirectory
+                ?? root.appendingPathComponent("Templates", isDirectory: true),
             beforeCreateCandidate: beforeCreateCandidate,
             writeChunk: writeChunk
         )
-    }
-}
-
-private struct LaunchCall: Equatable, Sendable {
-    let bundleIdentifier: String
-    let applicationURL: URL
-    let targetURLs: [URL]
-}
-
-private final class FakeAppLauncher: ExternalAppLaunching, @unchecked Sendable {
-    private let mutex = NSLock()
-    private var recordedCalls: [LaunchCall] = []
-    private let launchError: Error?
-
-    init(error: Error? = nil) {
-        self.launchError = error
-    }
-
-    var calls: [LaunchCall] {
-        mutex.lock()
-        defer { mutex.unlock() }
-        return recordedCalls
-    }
-
-    func launchVSCode(
-        bundleIdentifier: String,
-        applicationURL: URL,
-        targetURLs: [URL]
-    ) async throws {
-        record(
-            LaunchCall(
-                bundleIdentifier: bundleIdentifier,
-                applicationURL: applicationURL,
-                targetURLs: targetURLs
-            )
-        )
-        if let launchError {
-            throw launchError
-        }
-    }
-
-    private func record(_ call: LaunchCall) {
-        mutex.lock()
-        recordedCalls.append(call)
-        mutex.unlock()
-    }
-}
-
-private final class FakeFileRevealer: FileRevealing, @unchecked Sendable {
-    private let mutex = NSLock()
-    private var recordedBatches: [[URL]] = []
-
-    var revealedBatches: [[URL]] {
-        mutex.lock()
-        defer { mutex.unlock() }
-        return recordedBatches
-    }
-
-    func reveal(_ urls: [URL]) {
-        mutex.lock()
-        recordedBatches.append(urls)
-        mutex.unlock()
     }
 }
 
@@ -971,35 +815,5 @@ private final class SwappingTemplateCatalog: TemplateCatalogProviding, @unchecke
         let loaded = FileTemplateCatalog.loadTemplates(templatesDirectory: directory)
         onLoad()
         return loaded
-    }
-}
-
-private final class ConcurrentCreationResults: @unchecked Sendable {
-    private let lock = NSLock()
-    private var successes: [URL] = []
-    private var recordedFailures: [Error] = []
-
-    func recordSuccess(_ url: URL) {
-        lock.lock()
-        successes.append(url)
-        lock.unlock()
-    }
-
-    func recordFailure(_ error: Error) {
-        lock.lock()
-        recordedFailures.append(error)
-        lock.unlock()
-    }
-
-    var createdURLs: [URL] {
-        lock.lock()
-        defer { lock.unlock() }
-        return successes
-    }
-
-    var failures: [Error] {
-        lock.lock()
-        defer { lock.unlock() }
-        return recordedFailures
     }
 }

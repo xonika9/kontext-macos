@@ -36,9 +36,9 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-staging_appcast_path="$staging_dir/appcast.xml"
-staging_release_notes_path="$staging_dir/RELEASE_NOTES.md"
-staging_sparkle_notes_path="$staging_dir/Kontext-$canonical_version.md"
+staging_appcast_path="$staging_dir/${appcast_path:t}"
+staging_release_notes_path="$staging_dir/${release_notes_path:t}"
+staging_sparkle_notes_path="$staging_dir/${sparkle_notes_path:t}"
 
 KONTEXT_RELEASE_DIR="$staging_dir" "$release_repo_root/scripts/make-dmg.sh"
 
@@ -56,10 +56,8 @@ print -r -- "$notes" > "$staging_release_notes_path"
   --embed-release-notes \
   "$staging_dir"
 
-[[ -f "$staging_appcast_path" ]] || {
-  print -u2 "generate_appcast produced no appcast.xml"
-  exit 1
-}
+[[ -f "$staging_appcast_path" ]] \
+  || fail "generate_appcast produced no appcast.xml"
 
 rm -f "$staging_sparkle_notes_path"
 rm -rf "$staging_dir/old_updates"

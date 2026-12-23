@@ -58,11 +58,9 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
     }
 
     override var toolbarItemImage: NSImage {
-        let image = NSImage(systemSymbolName: Self.toolbarSymbolName, accessibilityDescription: nil)
-            ?? NSImage(systemSymbolName: Self.toolbarFallbackSymbolName, accessibilityDescription: nil)
+        symbolImage(named: Self.toolbarSymbolName)
+            ?? symbolImage(named: Self.toolbarFallbackSymbolName)
             ?? NSImage()
-        image.isTemplate = true
-        return image
     }
 
     // MARK: - Menu
@@ -80,7 +78,7 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
         let openInVSCodeEnabled = config.actions.contains { entry in
             entry.id == .openInVSCode && entry.isEnabled
         }
-        let vsCodeAppURL = openInVSCodeEnabled ? Self.vsCodeApplicationURL() : nil
+        let vsCodeAppURL = openInVSCodeEnabled ? VSCodeDiscovery().locateApplication() : nil
 
         let visibleActions: [(ActionEntry, ActionDescriptor)] = config.actions.compactMap { entry in
             guard entry.isEnabled,
@@ -110,9 +108,9 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
         let menu = NSMenu(title: "Kontext")
 
         for (entry, descriptor) in visibleActions {
+            let title = localized(descriptor.localizationKey, bundle: bundle)
             switch entry.id {
             case .copyPath:
-                let title = localized(descriptor.localizationKey, bundle: bundle)
                 let item = makeItem(
                     title: title,
                     image: symbolImage(named: descriptor.symbolName),
@@ -125,7 +123,6 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
                 guard let appURL = vsCodeAppURL else {
                     continue
                 }
-                let title = localized(descriptor.localizationKey, bundle: bundle)
                 let item = makeItem(
                     title: title,
                     image: vsCodeMenuImage(for: appURL),
@@ -135,10 +132,6 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
                 menu.addItem(item)
 
             case .createFile:
-                guard !templates.isEmpty else {
-                    continue
-                }
-                let title = localized(descriptor.localizationKey, bundle: bundle)
                 let parentItem = makeItem(
                     title: title,
                     image: symbolImage(named: descriptor.symbolName),
@@ -161,9 +154,6 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
             }
         }
 
-        guard menu.items.isEmpty == false else {
-            return nil
-        }
         return menu
     }
 
@@ -266,12 +256,6 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
         @unknown default:
             return nil
         }
-    }
-
-    private static func vsCodeApplicationURL(
-        discovery: VSCodeDiscovery = VSCodeDiscovery()
-    ) -> URL? {
-        discovery.locateApplication()
     }
 
     private func vsCodeMenuImage(for appURL: URL) -> NSImage {

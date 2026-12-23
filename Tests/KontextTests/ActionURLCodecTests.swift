@@ -201,29 +201,6 @@ final class ActionURLCodecTests: XCTestCase {
         }
     }
 
-    func testRejectsURLsExceeding256KB() throws {
-        let hugePath = "/" + String(repeating: "a", count: ActionURLCodec.maxEncodedURLBytes + 1024)
-        let hugeURL = URL(fileURLWithPath: hugePath)
-
-        XCTAssertThrowsError(
-            try ActionURLCodec.encode(KontextCommand(action: .openInVSCode, targets: [hugeURL], token: token))
-        ) { error in
-            guard case .urlTooLarge(let byteCount) = error as? ActionURLCodecError else {
-                return XCTFail("Expected urlTooLarge, got \(error)")
-            }
-            XCTAssertGreaterThan(byteCount, ActionURLCodec.maxEncodedURLBytes)
-        }
-
-        let oversizedURL = makeURL(action: "openInVSCode", token: token, targets: [hugePath])
-        XCTAssertGreaterThan(oversizedURL.absoluteString.utf8.count, ActionURLCodec.maxEncodedURLBytes)
-
-        XCTAssertThrowsError(try ActionURLCodec.decode(oversizedURL, expectedToken: token)) { error in
-            guard case .urlTooLarge = error as? ActionURLCodecError else {
-                return XCTFail("Expected urlTooLarge, got \(error)")
-            }
-        }
-    }
-
     func testMaximumLimitBoundaryIsAcceptedWhenWithinLimit() throws {
         let baseURL = try ActionURLCodec.encode(
             KontextCommand(
@@ -368,129 +345,36 @@ final class ActionURLCodecTests: XCTestCase {
     }
 
     func testRejectsDuplicateActionTokenAndTemplateParametersInAnyOrder() {
-        let duplicateActionCases: [[URLQueryItem]] = [
-            [
-                URLQueryItem(name: "action", value: "copyPath"),
-                URLQueryItem(name: "action", value: "openInVSCode"),
-                URLQueryItem(name: "token", value: token),
-                URLQueryItem(name: "target", value: "/tmp")
-            ],
-            [
-                URLQueryItem(name: "action", value: "openInVSCode"),
-                URLQueryItem(name: "action", value: "copyPath"),
-                URLQueryItem(name: "token", value: token),
-                URLQueryItem(name: "target", value: "/tmp")
-            ],
-            [
-                URLQueryItem(name: "action", value: "copyPath"),
-                URLQueryItem(name: "action", value: nil),
-                URLQueryItem(name: "token", value: token),
-                URLQueryItem(name: "target", value: "/tmp")
-            ],
-            [
-                URLQueryItem(name: "action", value: nil),
-                URLQueryItem(name: "action", value: "copyPath"),
-                URLQueryItem(name: "token", value: token),
-                URLQueryItem(name: "target", value: "/tmp")
-            ],
-            [
-                URLQueryItem(name: "action", value: ""),
-                URLQueryItem(name: "action", value: "copyPath"),
-                URLQueryItem(name: "token", value: token),
-                URLQueryItem(name: "target", value: "/tmp")
-            ]
+        let duplicated: [(name: String, valid: String, other: String)] = [
+            ("action", "copyPath", "openInVSCode"),
+            ("token", token, String(repeating: "f", count: 64)),
+            ("template", "md", "txt")
         ]
 
-        for items in duplicateActionCases {
-            let url = makeRawURL(queryItems: items)
-            XCTAssertThrowsError(try ActionURLCodec.decode(url, expectedToken: token)) { error in
-                XCTAssertEqual(error as? ActionURLCodecError, .duplicateParameter("action"))
-            }
-        }
-
-        let otherToken = String(repeating: "f", count: 64)
-        let duplicateTokenCases: [[URLQueryItem]] = [
-            [
-                URLQueryItem(name: "action", value: "copyPath"),
-                URLQueryItem(name: "token", value: token),
-                URLQueryItem(name: "token", value: otherToken),
-                URLQueryItem(name: "target", value: "/tmp")
-            ],
-            [
-                URLQueryItem(name: "action", value: "copyPath"),
-                URLQueryItem(name: "token", value: otherToken),
-                URLQueryItem(name: "token", value: token),
-                URLQueryItem(name: "target", value: "/tmp")
-            ],
-            [
-                URLQueryItem(name: "action", value: "copyPath"),
-                URLQueryItem(name: "token", value: token),
-                URLQueryItem(name: "token", value: nil),
-                URLQueryItem(name: "target", value: "/tmp")
-            ],
-            [
-                URLQueryItem(name: "action", value: "copyPath"),
-                URLQueryItem(name: "token", value: nil),
-                URLQueryItem(name: "token", value: token),
-                URLQueryItem(name: "target", value: "/tmp")
-            ],
-            [
-                URLQueryItem(name: "action", value: "copyPath"),
-                URLQueryItem(name: "token", value: ""),
-                URLQueryItem(name: "token", value: token),
-                URLQueryItem(name: "target", value: "/tmp")
-            ]
-        ]
-
-        for items in duplicateTokenCases {
-            let url = makeRawURL(queryItems: items)
-            XCTAssertThrowsError(try ActionURLCodec.decode(url, expectedToken: token)) { error in
-                XCTAssertEqual(error as? ActionURLCodecError, .duplicateParameter("token"))
-            }
-        }
-
-        let duplicateTemplateCases: [[URLQueryItem]] = [
-            [
-                URLQueryItem(name: "action", value: "createFile"),
-                URLQueryItem(name: "token", value: token),
-                URLQueryItem(name: "template", value: "md"),
-                URLQueryItem(name: "template", value: "txt"),
-                URLQueryItem(name: "target", value: "/tmp")
-            ],
-            [
-                URLQueryItem(name: "action", value: "createFile"),
-                URLQueryItem(name: "token", value: token),
-                URLQueryItem(name: "template", value: "txt"),
-                URLQueryItem(name: "template", value: "md"),
-                URLQueryItem(name: "target", value: "/tmp")
-            ],
-            [
-                URLQueryItem(name: "action", value: "createFile"),
-                URLQueryItem(name: "token", value: token),
-                URLQueryItem(name: "template", value: "md"),
-                URLQueryItem(name: "template", value: nil),
-                URLQueryItem(name: "target", value: "/tmp")
-            ],
-            [
-                URLQueryItem(name: "action", value: "createFile"),
-                URLQueryItem(name: "token", value: token),
-                URLQueryItem(name: "template", value: nil),
-                URLQueryItem(name: "template", value: "md"),
-                URLQueryItem(name: "target", value: "/tmp")
-            ],
-            [
-                URLQueryItem(name: "action", value: "createFile"),
-                URLQueryItem(name: "token", value: token),
-                URLQueryItem(name: "template", value: ""),
-                URLQueryItem(name: "template", value: "md"),
-                URLQueryItem(name: "target", value: "/tmp")
-            ]
-        ]
-
-        for items in duplicateTemplateCases {
-            let url = makeRawURL(queryItems: items)
-            XCTAssertThrowsError(try ActionURLCodec.decode(url, expectedToken: token)) { error in
-                XCTAssertEqual(error as? ActionURLCodecError, .duplicateParameter("template"))
+        for (name, valid, other) in duplicated {
+            let valuePairs: [[String?]] = [[valid, other], [other, valid], [valid, nil], [nil, valid], ["", valid]]
+            for values in valuePairs {
+                let items = ["action", "token", "template", "target"].flatMap { key -> [URLQueryItem] in
+                    if key == name {
+                        return values.map { URLQueryItem(name: key, value: $0) }
+                    }
+                    switch key {
+                    case "action":
+                        return [URLQueryItem(name: key, value: name == "template" ? "createFile" : "copyPath")]
+                    case "token":
+                        return [URLQueryItem(name: key, value: token)]
+                    case "target":
+                        return [URLQueryItem(name: key, value: "/tmp")]
+                    default:
+                        return []
+                    }
+                }
+                XCTAssertThrowsError(
+                    try ActionURLCodec.decode(makeRawURL(queryItems: items), expectedToken: token),
+                    "Expected duplicate \(name) rejection for \(values)"
+                ) { error in
+                    XCTAssertEqual(error as? ActionURLCodecError, .duplicateParameter(name))
+                }
             }
         }
     }
@@ -582,17 +466,6 @@ final class ActionURLCodecTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func assertErrorExcludesMarker(
-        _ error: Error,
-        marker: String,
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) {
-        XCTAssertFalse(String(describing: error).contains(marker), "String(describing:) leaked marker", file: file, line: line)
-        XCTAssertFalse(String(reflecting: error).contains(marker), "String(reflecting:) leaked marker", file: file, line: line)
-        XCTAssertFalse(error.localizedDescription.contains(marker), "localizedDescription leaked marker", file: file, line: line)
-    }
-
     private func makeRawURL(
         scheme: String = "kontext",
         host: String = "run",
@@ -612,9 +485,6 @@ final class ActionURLCodecTests: XCTestCase {
         token: String?,
         targets: [String]
     ) -> URL {
-        var components = URLComponents()
-        components.scheme = scheme
-        components.host = host
         var items: [URLQueryItem] = []
         if let action {
             items.append(URLQueryItem(name: "action", value: action))
@@ -625,7 +495,6 @@ final class ActionURLCodecTests: XCTestCase {
         for target in targets {
             items.append(URLQueryItem(name: "target", value: target))
         }
-        components.queryItems = items
-        return components.url!
+        return makeRawURL(scheme: scheme, host: host, queryItems: items)
     }
 }

@@ -37,8 +37,6 @@ final class SparkleUpdaterService: UpdateChecking {
     }
 
     func checkForUpdates() {
-        // A menu-bar application has no window to show the update panel over,
-        // so it has to come forward on its own.
         NSApplication.shared.activate()
         controller.updater.checkForUpdates()
     }

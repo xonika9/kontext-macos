@@ -5,6 +5,11 @@ import XCTest
 
 @MainActor
 final class SettingsViewModelTests: XCTestCase {
+    /// Raw system errors may carry paths; Settings must replace them with a fixed safe message.
+    private static let pathBearingError = StubError(
+        message: "Operation failed at /tmp/synthetic-user/Library/LaunchAgents/dev.gotacat.Kontext.plist"
+    )
+
     // MARK: - Actions
 
     func testTogglingActionPersistsConfigAndPostsReloadNotification() throws {
@@ -28,11 +33,8 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertNil(model.configErrorMessage)
     }
 
-    func testSettingSameEnabledStateDoesNotWriteOrNotify() {
-        let fixture = try? makeFixture()
-        guard let fixture else {
-            return XCTFail("Unable to create fixture")
-        }
+    func testSettingSameEnabledStateDoesNotWriteOrNotify() throws {
+        let fixture = try makeFixture()
         let model = fixture.makeModel()
 
         model.setEnabled(true, for: .copyPath)
@@ -495,7 +497,7 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertEqual(model.extensionStatus, .enabled)
         XCTAssertNil(model.extensionErrorMessage)
         XCTAssertEqual(
-            fixture.extensionManager.statusRequestsAtRegister,
+            fixture.extensionManager.statusAtRegister,
             .disabled,
             "Registration runs before the status is refreshed"
         )
@@ -504,7 +506,7 @@ final class SettingsViewModelTests: XCTestCase {
     func testExtensionRegistrationFailureIsReportedAndStatusStillRefreshes() async throws {
         let fixture = try makeFixture()
         fixture.extensionManager.status = .notRegistered
-        fixture.extensionManager.registerError = StubError(message: "Registration failed")
+        fixture.extensionManager.registerError = Self.pathBearingError
         let model = fixture.makeModel()
         await model.waitForExtensionStatusRefresh()
         XCTAssertEqual(model.extensionStatus, .notRegistered)
@@ -544,7 +546,6 @@ final class SettingsViewModelTests: XCTestCase {
         model.reloadExtension()
         await fulfillment(of: [started], timeout: 2)
 
-        // Simulates reopening the Settings popover while reloadExtension() is in flight.
         let coalescedTask = model.refreshExtensionStatus()
         gate.signal()
         await coalescedTask.value
@@ -559,7 +560,7 @@ final class SettingsViewModelTests: XCTestCase {
         fixture.extensionManager.status = .enabled
         let gate = DispatchSemaphore(value: 0)
         fixture.extensionManager.queryGate = gate
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
             gate.signal()
         }
         let model = fixture.makeModel()
@@ -569,38 +570,13 @@ final class SettingsViewModelTests: XCTestCase {
             .unknown,
             "Cached status is returned immediately while the status query is still pending"
         )
+        gate.signal()
         await model.waitForExtensionStatusRefresh()
         XCTAssertEqual(model.extensionStatus, .enabled)
         XCTAssertFalse(
             try XCTUnwrap(fixture.extensionManager.lastQueryWasOnMainThread),
             "Status queries must run off the main thread"
         )
-    }
-
-    func testExtensionRegistrationTimeoutReleasesInProgressGuardAndAllowsImmediateRetry() async throws {
-        let fixture = try makeFixture()
-        fixture.extensionManager.status = .unknown
-        fixture.extensionManager.registerError = SystemProcessRunnerError.timedOut
-        let model = fixture.makeModel()
-        await model.waitForExtensionStatusRefresh()
-
-        model.reloadExtension()
-        await model.waitForExtensionStatusRefresh()
-
-        XCTAssertEqual(fixture.extensionManager.registerCallCount, 1)
-        XCTAssertEqual(model.extensionStatus, .unknown)
-        XCTAssertEqual(model.extensionErrorMessage, SystemProcessRunnerError.timedOut.localizedDescription)
-        XCTAssertFalse(try XCTUnwrap(model.extensionErrorMessage).contains("/usr/bin/pluginkit"))
-        XCTAssertFalse(try XCTUnwrap(model.extensionErrorMessage).contains("lsregister"))
-
-        fixture.extensionManager.registerError = nil
-        fixture.extensionManager.statusAfterRegister = .enabled
-        model.reloadExtension()
-        await model.waitForExtensionStatusRefresh()
-
-        XCTAssertEqual(fixture.extensionManager.registerCallCount, 2)
-        XCTAssertEqual(model.extensionStatus, .enabled)
-        XCTAssertNil(model.extensionErrorMessage)
     }
 
     func testOpenExtensionSettingsDelegatesToManager() throws {
@@ -614,7 +590,7 @@ final class SettingsViewModelTests: XCTestCase {
 
     func testCoalescingConcurrentRefreshCallsInvokesSingleProbeAndAllowsSubsequentRefresh() async throws {
         let fixture = try makeFixture()
-        let model = fixture.makeModel(refreshExtensionOnInit: false)
+        let model = fixture.makeModel(refreshStatusOnInit: false)
         fixture.extensionManager.status = .enabled
 
         let probeStarted = expectation(description: "First status probe starts")
@@ -658,7 +634,7 @@ final class SettingsViewModelTests: XCTestCase {
 
     func testForcedStatusProbeSupersedesInFlightProbe() async throws {
         let fixture = try makeFixture()
-        let model = fixture.makeModel(refreshExtensionOnInit: false)
+        let model = fixture.makeModel(refreshStatusOnInit: false)
 
         let staleProbeStarted = expectation(description: "Stale status probe starts")
         let staleProbeGate = DispatchSemaphore(value: 0)
@@ -676,7 +652,10 @@ final class SettingsViewModelTests: XCTestCase {
         }
 
         let staleRefreshTask = model.refreshExtensionStatus()
-        await fulfillment(of: [staleProbeStarted], timeout: 2)
+        guard await XCTWaiter().fulfillment(of: [staleProbeStarted], timeout: 2) == .completed else {
+            staleProbeGate.signal()
+            return XCTFail("Stale status probe never started")
+        }
 
         await model.refreshExtensionStatus(forceNewProbe: true).value
         XCTAssertEqual(model.extensionStatus, .enabled)
@@ -688,7 +667,7 @@ final class SettingsViewModelTests: XCTestCase {
 
     func testStaleStatusResponseFinishingAfterReloadDoesNotOverwriteNewerStatus() async throws {
         let fixture = try makeFixture()
-        let model = fixture.makeModel(refreshExtensionOnInit: false)
+        let model = fixture.makeModel(refreshStatusOnInit: false)
 
         let staleProbeStarted = expectation(description: "Stale status probe starts")
         let staleProbeGate = DispatchSemaphore(value: 0)
@@ -706,7 +685,10 @@ final class SettingsViewModelTests: XCTestCase {
         }
 
         let staleRefreshTask = model.refreshExtensionStatus()
-        await fulfillment(of: [staleProbeStarted], timeout: 2)
+        guard await XCTWaiter().fulfillment(of: [staleProbeStarted], timeout: 2) == .completed else {
+            staleProbeGate.signal()
+            return XCTFail("Stale status probe never started")
+        }
 
         model.reloadExtension()
         await model.waitForExtensionStatusRefresh()
@@ -730,7 +712,7 @@ final class SettingsViewModelTests: XCTestCase {
 
     func testReloadExtensionExposesBusyStateAndResetsOnSuccessAndFailure() async throws {
         let fixture = try makeFixture()
-        let model = fixture.makeModel(refreshExtensionOnInit: false)
+        let model = fixture.makeModel(refreshStatusOnInit: false)
         XCTAssertFalse(model.isReloadingExtension)
 
         let successStarted = expectation(description: "First reload enters registerAndEnable")
@@ -746,7 +728,6 @@ final class SettingsViewModelTests: XCTestCase {
         await fulfillment(of: [successStarted], timeout: 2)
         XCTAssertTrue(model.isReloadingExtension)
 
-        // Second click while busy is ignored without resetting busy state.
         model.reloadExtension()
         XCTAssertTrue(model.isReloadingExtension)
 
@@ -785,7 +766,7 @@ final class SettingsViewModelTests: XCTestCase {
 
     func testLoginItemErrorIsReportedAndLeavesToggleOff() throws {
         let fixture = try makeFixture()
-        fixture.loginItemService.registerError = StubError(message: "Login item failed")
+        fixture.loginItemService.registerError = Self.pathBearingError
         let model = fixture.makeModel()
         XCTAssertFalse(model.launchAtLogin)
 
@@ -817,12 +798,18 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertEqual(fixture.loginItemService.unregisterCount, 1)
 
         fixture.loginItemService.status = .enabled
-        fixture.loginItemService.unregisterError = StubError(message: "Couldn't disable")
+        fixture.loginItemService.unregisterError = Self.pathBearingError
         model.refreshLoginItemStatus()
         model.setLaunchAtLogin(false)
 
         XCTAssertTrue(model.launchAtLogin)
         XCTAssertEqual(model.loginItemErrorMessage, "Couldn't disable launch at login.")
+
+        fixture.loginItemService.unregisterError = nil
+        model.setLaunchAtLogin(false)
+
+        XCTAssertFalse(model.launchAtLogin)
+        XCTAssertNil(model.loginItemErrorMessage)
     }
 
     func testApprovalStateIsExposedAndSettingsOpenRequested() throws {
@@ -835,52 +822,6 @@ final class SettingsViewModelTests: XCTestCase {
 
         model.openLoginItemSettings()
         XCTAssertEqual(fixture.loginItemService.openSettingsCallCount, 1)
-    }
-
-    func testExternalErrorsDoNotLeakPathMarkersIntoSettingsUI() async throws {
-        let pathMarker = "/tmp/synthetic-user/Library/LaunchAgents/dev.gotacat.Kontext.plist"
-        let leakedError = StubError(message: "Operation failed at \(pathMarker)")
-
-        let fixture = try makeFixture()
-        fixture.extensionManager.status = .disabled
-        fixture.extensionManager.registerError = leakedError
-        let model = fixture.makeModel()
-        await model.waitForExtensionStatusRefresh()
-
-        model.reloadExtension()
-        await model.waitForExtensionStatusRefresh()
-        let extensionError = try XCTUnwrap(model.extensionErrorMessage)
-        XCTAssertFalse(extensionError.contains(pathMarker))
-        XCTAssertEqual(extensionError, "Couldn't register the Finder extension.")
-
-        fixture.extensionManager.registerError = nil
-        fixture.extensionManager.statusAfterRegister = .enabled
-        model.reloadExtension()
-        await model.waitForExtensionStatusRefresh()
-        XCTAssertNil(model.extensionErrorMessage)
-
-        fixture.loginItemService.registerError = leakedError
-        model.setLaunchAtLogin(true)
-        let enableError = try XCTUnwrap(model.loginItemErrorMessage)
-        XCTAssertFalse(enableError.contains(pathMarker))
-        XCTAssertEqual(enableError, "Couldn't enable launch at login.")
-
-        fixture.loginItemService.registerError = nil
-        model.setLaunchAtLogin(true)
-        XCTAssertNil(model.loginItemErrorMessage)
-        XCTAssertTrue(model.launchAtLogin)
-
-        fixture.loginItemService.unregisterError = leakedError
-        model.setLaunchAtLogin(false)
-        let disableError = try XCTUnwrap(model.loginItemErrorMessage)
-        XCTAssertFalse(disableError.contains(pathMarker))
-        XCTAssertEqual(disableError, "Couldn't disable launch at login.")
-        XCTAssertNotEqual(enableError, disableError)
-
-        fixture.loginItemService.unregisterError = nil
-        model.setLaunchAtLogin(false)
-        XCTAssertNil(model.loginItemErrorMessage)
-        XCTAssertFalse(model.launchAtLogin)
     }
 
     func testKnownLoginItemErrorsPreserveDistinctGuidanceAndClearOnSuccess() throws {
@@ -925,7 +866,6 @@ final class SettingsViewModelTests: XCTestCase {
         let fixture = try makeFixture()
         let model = fixture.makeModel()
         XCTAssertNil(model.updateStatusMessage)
-        XCTAssertFalse(model.updateStatusIsError)
         XCTAssertFalse(model.canCheckForUpdates)
 
         let checker = UpdateCheckerSpy()
@@ -937,7 +877,6 @@ final class SettingsViewModelTests: XCTestCase {
 
         model.updates.handle(.noUpdateFound)
         XCTAssertEqual(model.updateStatusMessage, "Kontext is up to date.")
-        XCTAssertFalse(model.updateStatusIsError)
 
         model.updates.checkForUpdates()
         model.updates.handle(.foundUpdate(version: "26.12.18.1"))
@@ -946,7 +885,6 @@ final class SettingsViewModelTests: XCTestCase {
         model.updates.checkForUpdates()
         model.updates.handle(.failed(message: "Couldn't check"))
         XCTAssertEqual(model.updateStatusMessage, "Couldn't check")
-        XCTAssertTrue(model.updateStatusIsError)
     }
 
     func testCheckForUpdatesDelegatesToUpdateViewModel() throws {
@@ -959,13 +897,6 @@ final class SettingsViewModelTests: XCTestCase {
 
         XCTAssertEqual(checker.checkCount, 1)
         XCTAssertEqual(model.updates.state, .checking)
-    }
-
-    func testInstalledVersionComesFromUpdateViewModel() throws {
-        let fixture = try makeFixture()
-        let updates = UpdateViewModel(installedVersion: "26.12.17.1", canonicalVersion: "26.12.17.1")
-        let model = fixture.makeModel(updates: updates)
-        XCTAssertEqual(model.installedVersion, "26.12.17.1")
     }
 
     // MARK: - Startup preparation failures
@@ -987,16 +918,13 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertFalse(message.contains("writeFailed"))
         XCTAssertNil(model.extensionErrorMessage)
 
-        // Routine refresh (e.g. reopening the Settings popover) must not erase the unresolved failure.
         model.refresh()
         await model.waitForExtensionStatusRefresh()
         XCTAssertEqual(model.ipcTokenErrorMessage, message)
 
-        // Failed retry keeps the error active.
         model.retryIPCTokenPreparation()
         XCTAssertEqual(model.ipcTokenErrorMessage, message)
 
-        // Successful retry clears the error cleanly.
         fixture.tokenStore.ensureError = nil
         model.retryIPCTokenPreparation()
         XCTAssertNil(model.ipcTokenErrorMessage)
@@ -1009,27 +937,18 @@ final class SettingsViewModelTests: XCTestCase {
         let unwritableTokenURL = blockingFileURL.appendingPathComponent("ipc.token")
         let realTokenStore = IPCTokenStore(fileURL: unwritableTokenURL)
 
-        let suiteName = "KontextTests.StartupToken.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        addTeardownBlock {
-            UserDefaults().removePersistentDomain(forName: suiteName)
-        }
         let extensionManager = FinderExtensionManager(
-            runner: StartupProcessRunnerSpy(),
-            userDefaults: defaults,
+            runner: ProcessRunnerSpy(),
+            userDefaults: InMemoryUserDefaults(),
             environment: [:]
         )
 
-        let delegate = AppDelegate(
+        let delegate = try makeIsolatedAppDelegate(
+            root: fixture.directory,
             tokenStore: realTokenStore,
             configStore: fixture.configStore,
             extensionManager: extensionManager,
-            loginItem: LoginItemController(service: fixture.loginItemService),
-            updates: UpdateViewModel(),
-            executor: ActionExecutor(),
-            appBundleURL: fixture.directory,
-            templatesDirectoryURL: fixture.templatesURL,
-            currentVersion: "26.12.18.1"
+            loginItemService: fixture.loginItemService
         )
 
         delegate.prepareSupportDirectory()
@@ -1043,7 +962,6 @@ final class SettingsViewModelTests: XCTestCase {
         await delegate.settings.waitForExtensionStatusRefresh()
         XCTAssertEqual(delegate.settings.ipcTokenErrorMessage, message)
 
-        // Remove the blocking file so the parent directory can be created on retry.
         try FileManager.default.removeItem(at: blockingFileURL)
         delegate.settings.retryIPCTokenPreparation()
         XCTAssertNil(delegate.settings.ipcTokenErrorMessage)
@@ -1054,33 +972,25 @@ final class SettingsViewModelTests: XCTestCase {
         let fixture = try makeFixture()
         let appBundleURL = try makeFakeAppBundle(in: fixture.directory)
 
-        let suiteName = "KontextTests.AutoRegFail.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        addTeardownBlock {
-            UserDefaults().removePersistentDomain(forName: suiteName)
-        }
-
-        let runner = StartupProcessRunnerSpy()
-        // lsregister fails during automatic registration; pluginkit status query succeeds.
-        runner.enqueue(ProcessResult(exitCode: 2, standardOutput: "", standardError: "/secret/lsregister/failure"))
-        runner.enqueue(ProcessResult(exitCode: 0, standardOutput: ""))
+        let runner = ProcessRunnerSpy()
+        let failedLsregister = ProcessResult(exitCode: 2, standardError: "/secret/lsregister/failure")
+        let successfulStatusQuery = ProcessResult(exitCode: 0)
+        runner.enqueue(failedLsregister)
+        runner.enqueue(successfulStatusQuery)
 
         let extensionManager = FinderExtensionManager(
             runner: runner,
-            userDefaults: defaults,
+            userDefaults: InMemoryUserDefaults(),
             environment: [:]
         )
 
-        let delegate = AppDelegate(
+        let delegate = try makeIsolatedAppDelegate(
+            root: fixture.directory,
             tokenStore: fixture.tokenStore,
             configStore: fixture.configStore,
             extensionManager: extensionManager,
-            loginItem: LoginItemController(service: fixture.loginItemService),
-            updates: UpdateViewModel(),
-            executor: ActionExecutor(),
-            appBundleURL: appBundleURL,
-            templatesDirectoryURL: fixture.templatesURL,
-            currentVersion: "26.12.18.1"
+            loginItemService: fixture.loginItemService,
+            appBundleURL: appBundleURL
         )
 
         await delegate.registerExtensionIfNeeded()?.value
@@ -1094,19 +1004,16 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertFalse(regMessage.contains("/secret/"))
         XCTAssertNil(delegate.settings.ipcTokenErrorMessage)
 
-        // Distinct from IPC token failure message.
         fixture.tokenStore.ensureError = IPCTokenStoreError.atomicReplaceFailed(EACCES)
         delegate.prepareSupportDirectory()
         let tokenMessage = try XCTUnwrap(delegate.settings.ipcTokenErrorMessage)
         XCTAssertNotEqual(regMessage, tokenMessage)
 
-        // Routine refresh must not erase either unresolved startup failure.
         delegate.settings.refresh()
         await delegate.settings.waitForExtensionStatusRefresh()
         XCTAssertEqual(delegate.settings.extensionErrorMessage, regMessage)
         XCTAssertEqual(delegate.settings.ipcTokenErrorMessage, tokenMessage)
 
-        // Successful Reload clears the automatic registration failure while keeping unrelated token failure intact.
         delegate.settings.reloadExtension()
         await delegate.settings.waitForExtensionStatusRefresh()
         XCTAssertNil(delegate.settings.extensionErrorMessage)
@@ -1117,28 +1024,19 @@ final class SettingsViewModelTests: XCTestCase {
         let fixture = try makeFixture()
         let appBundleURL = try makeFakeAppBundle(in: fixture.directory)
 
-        // 1. Normal startup (first registration succeeds) -> no error.
-        let normalSuite = "KontextTests.AutoRegNormal.\(UUID().uuidString)"
-        let normalDefaults = try XCTUnwrap(UserDefaults(suiteName: normalSuite))
-        addTeardownBlock {
-            UserDefaults().removePersistentDomain(forName: normalSuite)
-        }
-        let normalRunner = StartupProcessRunnerSpy()
+        let normalRunner = ProcessRunnerSpy()
         let normalManager = FinderExtensionManager(
             runner: normalRunner,
-            userDefaults: normalDefaults,
+            userDefaults: InMemoryUserDefaults(),
             environment: [:]
         )
-        let normalDelegate = AppDelegate(
+        let normalDelegate = try makeIsolatedAppDelegate(
+            root: fixture.directory,
             tokenStore: fixture.tokenStore,
             configStore: fixture.configStore,
             extensionManager: normalManager,
-            loginItem: LoginItemController(service: fixture.loginItemService),
-            updates: UpdateViewModel(),
-            executor: ActionExecutor(),
-            appBundleURL: appBundleURL,
-            templatesDirectoryURL: fixture.templatesURL,
-            currentVersion: "26.12.18.1"
+            loginItemService: fixture.loginItemService,
+            appBundleURL: appBundleURL
         )
 
         normalDelegate.prepareSupportDirectory()
@@ -1147,34 +1045,24 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertNil(normalDelegate.settings.ipcTokenErrorMessage)
         XCTAssertNil(normalDelegate.settings.extensionErrorMessage)
 
-        // 2. Subsequent startup with matching registered version (deliberate skip) -> no error.
         await normalDelegate.registerExtensionIfNeeded()?.value
         await normalDelegate.settings.waitForExtensionStatusRefresh()
         XCTAssertNil(normalDelegate.settings.extensionErrorMessage)
 
-        // 3. KONTEXT_SMOKE_SKIP_REGISTRATION=1 (deliberate skip) -> no error even if runner would fail.
-        let skipSuite = "KontextTests.AutoRegSkip.\(UUID().uuidString)"
-        let skipDefaults = try XCTUnwrap(UserDefaults(suiteName: skipSuite))
-        addTeardownBlock {
-            UserDefaults().removePersistentDomain(forName: skipSuite)
-        }
-        let failingIfCalledRunner = StartupProcessRunnerSpy()
+        let failingIfCalledRunner = ProcessRunnerSpy()
         failingIfCalledRunner.enqueue(ProcessResult(exitCode: 1, standardOutput: ""))
         let skipManager = FinderExtensionManager(
             runner: failingIfCalledRunner,
-            userDefaults: skipDefaults,
+            userDefaults: InMemoryUserDefaults(),
             environment: [FinderExtensionManager.smokeSkipRegistrationEnvironmentKey: "1"]
         )
-        let skipDelegate = AppDelegate(
+        let skipDelegate = try makeIsolatedAppDelegate(
+            root: fixture.directory,
             tokenStore: fixture.tokenStore,
             configStore: fixture.configStore,
             extensionManager: skipManager,
-            loginItem: LoginItemController(service: fixture.loginItemService),
-            updates: UpdateViewModel(),
-            executor: ActionExecutor(),
-            appBundleURL: appBundleURL,
-            templatesDirectoryURL: fixture.templatesURL,
-            currentVersion: "26.12.18.1"
+            loginItemService: fixture.loginItemService,
+            appBundleURL: appBundleURL
         )
 
         await skipDelegate.registerExtensionIfNeeded()?.value
@@ -1189,24 +1077,10 @@ final class SettingsViewModelTests: XCTestCase {
     }
 
     private func hostLocalizationBundle(language: String) throws -> Bundle {
-        let repositoryRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
         let lprojURL = repositoryRoot
             .appendingPathComponent("Sources/Kontext/Resources", isDirectory: true)
             .appendingPathComponent("\(language).lproj", isDirectory: true)
         return try XCTUnwrap(Bundle(url: lprojURL), "Unable to load \(language).lproj bundle at \(lprojURL.path)")
-    }
-
-    private func makeFakeAppBundle(in directory: URL) throws -> URL {
-        let appBundleURL = directory.appendingPathComponent("Kontext.app", isDirectory: true)
-        let appexURL = appBundleURL.appendingPathComponent(
-            FinderExtensionManager.appExtensionRelativePath,
-            isDirectory: true
-        )
-        try FileManager.default.createDirectory(at: appexURL, withIntermediateDirectories: true)
-        return appBundleURL
     }
 }
 
@@ -1234,7 +1108,7 @@ private struct Fixture {
         vsCodeLocator: any VSCodeLocating = FakeVSCodeLocator(url: nil),
         updates: UpdateViewModel = UpdateViewModel(),
         bundle: Bundle = .main,
-        refreshExtensionOnInit: Bool = true
+        refreshStatusOnInit: Bool = true
     ) -> SettingsViewModel {
         SettingsViewModel(
             configStore: configStore ?? self.configStore,
@@ -1248,49 +1122,25 @@ private struct Fixture {
             appBundleURL: Bundle.main.bundleURL,
             templatesDirectoryURL: templatesURL,
             bundle: bundle,
-            refreshExtensionOnInit: refreshExtensionOnInit
+            refreshStatusOnInit: refreshStatusOnInit
         )
     }
 }
 
 private final class IPCTokenStoreSpy: IPCTokenManaging {
     var ensureError: Error?
-    var token: String? = String(repeating: "a", count: IPCTokenStore.tokenHexLength)
-    private(set) var ensureCallCount = 0
+    private let token = String(repeating: "a", count: IPCTokenStore.tokenHexLength)
 
     @discardableResult
     func ensureToken() throws -> String {
-        ensureCallCount += 1
         if let ensureError {
             throw ensureError
         }
-        let resolved = token ?? IPCTokenStore.generateToken()
-        token = resolved
-        return resolved
+        return token
     }
 
     func readToken() -> String? {
         token
-    }
-}
-
-private final class StartupProcessRunnerSpy: ProcessRunning, @unchecked Sendable {
-    private let lock = NSLock()
-    private var queuedResults: [ProcessResult] = []
-
-    func enqueue(_ result: ProcessResult) {
-        lock.lock()
-        queuedResults.append(result)
-        lock.unlock()
-    }
-
-    func run(executablePath: String, arguments: [String]) throws -> ProcessResult {
-        _ = executablePath
-        _ = arguments
-        lock.lock()
-        let result = queuedResults.isEmpty ? ProcessResult(exitCode: 0) : queuedResults.removeFirst()
-        lock.unlock()
-        return result
     }
 }
 
@@ -1323,253 +1173,63 @@ private final class VSCodeLocatorSpy: VSCodeLocating, @unchecked Sendable {
     func locateVSCode() -> URL? { url }
 }
 
-private final class NotificationPosterSpy: NotificationPosting, @unchecked Sendable {
-    private let lock = NSLock()
-    private var count = 0
-
-    var postCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return count
+@dynamicMemberLookup
+private final class FinderExtensionManagerSpy: FinderExtensionManaging {
+    struct State {
+        var status: FinderExtensionManager.Status = .unknown
+        var statusAfterRegister: FinderExtensionManager.Status = .unknown
+        var registerError: Error?
+        var onQueryStart: (@Sendable () -> Void)?
+        var queryGate: DispatchSemaphore?
+        var queryHandler: (@Sendable (Int) -> FinderExtensionManager.Status)?
+        var onRegisterStart: (@Sendable () -> Void)?
+        var registerGate: DispatchSemaphore?
+        var queryCallCount = 0
+        var registerCallCount = 0
+        var openSettingsCallCount = 0
+        var lastAppBundleURL: URL?
+        var statusAtRegister: FinderExtensionManager.Status?
+        var lastQueryWasOnMainThread: Bool?
     }
 
-    func postConfigChanged() {
-        lock.lock()
-        count += 1
-        lock.unlock()
-    }
-}
+    private let state = LockedTestState(State())
 
-private final class WorkspaceOpenerSpy: WorkspaceOpening {
-    var shouldSucceed = true
-    private(set) var openedURLs: [URL] = []
-
-    func open(_ url: URL) -> Bool {
-        openedURLs.append(url)
-        return shouldSucceed
-    }
-}
-
-private final class FinderExtensionManagerSpy: FinderExtensionManaging, @unchecked Sendable {
-    private let lock = NSLock()
-    private var storedStatus: FinderExtensionManager.Status = .unknown
-    private var storedRegisterError: Error?
-    private var storedRegisterCallCount = 0
-    private var storedQueryCallCount = 0
-    private var storedOpenSettingsCallCount = 0
-    private var storedLastAppBundleURL: URL?
-    private var storedStatusRequestsAtRegister: FinderExtensionManager.Status?
-    private var storedOnQueryStart: (@Sendable () -> Void)?
-    private var storedQueryGate: DispatchSemaphore?
-    private var storedQueryHandler: (@Sendable (Int) -> FinderExtensionManager.Status)?
-    private var storedOnRegisterStart: (@Sendable () -> Void)?
-    private var storedRegisterGate: DispatchSemaphore?
-    private var storedLastQueryWasOnMainThread: Bool?
-
-    var onQueryStart: (@Sendable () -> Void)? {
-        get {
-            lock.lock()
-            defer { lock.unlock() }
-            return storedOnQueryStart
-        }
-        set {
-            lock.lock()
-            storedOnQueryStart = newValue
-            lock.unlock()
-        }
-    }
-
-    var queryGate: DispatchSemaphore? {
-        get {
-            lock.lock()
-            defer { lock.unlock() }
-            return storedQueryGate
-        }
-        set {
-            lock.lock()
-            storedQueryGate = newValue
-            lock.unlock()
-        }
-    }
-
-    var queryHandler: (@Sendable (Int) -> FinderExtensionManager.Status)? {
-        get {
-            lock.lock()
-            defer { lock.unlock() }
-            return storedQueryHandler
-        }
-        set {
-            lock.lock()
-            storedQueryHandler = newValue
-            lock.unlock()
-        }
-    }
-
-    var queryCallCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return storedQueryCallCount
-    }
-
-    var onRegisterStart: (@Sendable () -> Void)? {
-        get {
-            lock.lock()
-            defer { lock.unlock() }
-            return storedOnRegisterStart
-        }
-        set {
-            lock.lock()
-            storedOnRegisterStart = newValue
-            lock.unlock()
-        }
-    }
-
-    var registerGate: DispatchSemaphore? {
-        get {
-            lock.lock()
-            defer { lock.unlock() }
-            return storedRegisterGate
-        }
-        set {
-            lock.lock()
-            storedRegisterGate = newValue
-            lock.unlock()
-        }
-    }
-
-    var lastQueryWasOnMainThread: Bool? {
-        lock.lock()
-        defer { lock.unlock() }
-        return storedLastQueryWasOnMainThread
-    }
-
-    var status: FinderExtensionManager.Status {
-        get {
-            lock.lock()
-            defer { lock.unlock() }
-            return storedStatus
-        }
-        set {
-            lock.lock()
-            storedStatus = newValue
-            lock.unlock()
-        }
-    }
-
-    var registerError: Error? {
-        get {
-            lock.lock()
-            defer { lock.unlock() }
-            return storedRegisterError
-        }
-        set {
-            lock.lock()
-            storedRegisterError = newValue
-            lock.unlock()
-        }
-    }
-
-    var statusAfterRegister: FinderExtensionManager.Status = .unknown
-
-    var registerCallCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return storedRegisterCallCount
-    }
-
-    var openSettingsCallCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return storedOpenSettingsCallCount
-    }
-
-    var lastAppBundleURL: URL? {
-        lock.lock()
-        defer { lock.unlock() }
-        return storedLastAppBundleURL
-    }
-
-    var statusRequestsAtRegister: FinderExtensionManager.Status? {
-        lock.lock()
-        defer { lock.unlock() }
-        return storedStatusRequestsAtRegister
+    subscript<Member>(dynamicMember keyPath: WritableKeyPath<State, Member>) -> Member {
+        get { state.value[keyPath: keyPath] }
+        set { state.withLock { $0[keyPath: keyPath] = newValue } }
     }
 
     func currentStatus() -> FinderExtensionManager.Status {
-        lock.lock()
-        storedQueryCallCount += 1
-        let callIndex = storedQueryCallCount
-        let current = storedStatus
-        let onStart = storedOnQueryStart
-        let gate = storedQueryGate
-        let handler = storedQueryHandler
-        storedLastQueryWasOnMainThread = Thread.isMainThread
-        lock.unlock()
-        if let handler {
-            return handler(callIndex)
+        let snapshot = state.withLock { state -> State in
+            state.queryCallCount += 1
+            state.lastQueryWasOnMainThread = Thread.isMainThread
+            return state
         }
-        onStart?()
-        gate?.wait()
-        return current
+        if let handler = snapshot.queryHandler {
+            return handler(snapshot.queryCallCount)
+        }
+        snapshot.onQueryStart?()
+        snapshot.queryGate?.wait()
+        return snapshot.status
     }
 
     func registerAndEnable(appBundleURL: URL) throws {
-        lock.lock()
-        let onStart = storedOnRegisterStart
-        let gate = storedRegisterGate
-        lock.unlock()
+        let snapshot = state.value
+        snapshot.onRegisterStart?()
+        snapshot.registerGate?.wait()
 
-        onStart?()
-        gate?.wait()
-
-        lock.lock()
-        let error = storedRegisterError
-        storedRegisterCallCount += 1
-        storedLastAppBundleURL = appBundleURL
-        storedStatusRequestsAtRegister = storedStatus
-        let nextStatus = statusAfterRegister
-        if error == nil {
-            storedStatus = nextStatus
-        }
-        lock.unlock()
-        if let error {
-            throw error
+        try state.withLock { state in
+            state.registerCallCount += 1
+            state.lastAppBundleURL = appBundleURL
+            state.statusAtRegister = state.status
+            if let registerError = state.registerError {
+                throw registerError
+            }
+            state.status = state.statusAfterRegister
         }
     }
 
     func openExtensionSettings() {
-        lock.lock()
-        storedOpenSettingsCallCount += 1
-        lock.unlock()
-    }
-}
-
-@MainActor
-private final class LoginItemServiceSpy: LoginItemServicing {
-    var status: LoginItemController.Status = .disabled
-    var registerError: Error?
-    var unregisterError: Error?
-    private(set) var registerCount = 0
-    private(set) var unregisterCount = 0
-    private(set) var openSettingsCallCount = 0
-
-    func register() throws {
-        registerCount += 1
-        if let registerError {
-            throw registerError
-        }
-        status = .enabled
-    }
-
-    func unregister() throws {
-        unregisterCount += 1
-        if let unregisterError {
-            throw unregisterError
-        }
-        status = .disabled
-    }
-
-    func openSystemSettings() {
-        openSettingsCallCount += 1
+        state.withLock { $0.openSettingsCallCount += 1 }
     }
 }

@@ -9,11 +9,18 @@ enum UpdateErrorMapping {
     private static let runningFromDiskImageCode = Int(SUError.runningFromDiskImageError.rawValue)
     private static let runningTranslocatedCode = Int(SUError.runningTranslocated.rawValue)
     private static let insecureFeedURLCode = Int(SUError.insecureFeedURLError.rawValue)
+    private static let appcastParseCode = Int(SUError.appcastParseError.rawValue)
+    private static let appcastCode = Int(SUError.appcastError.rawValue)
+    private static let resumeAppcastCode = Int(SUError.resumeAppcastError.rawValue)
+    private static let temporaryDirectoryCode = Int(SUError.temporaryDirectoryError.rawValue)
+    private static let downloadCode = Int(SUError.downloadError.rawValue)
+    private static let authenticityErrorCodes = 3000...3999
+    private static let installationErrorCodes = 4000...4999
     private static let feedOrDownloadErrorCodes: Set<Int> = [
-        Int(SUError.appcastParseError.rawValue),
-        Int(SUError.appcastError.rawValue),
-        Int(SUError.resumeAppcastError.rawValue),
-        Int(SUError.downloadError.rawValue)
+        appcastParseCode,
+        appcastCode,
+        resumeAppcastCode,
+        downloadCode
     ]
     private static let connectivityURLErrorCodes: Set<Int> = [
         NSURLErrorTimedOut,
@@ -41,7 +48,7 @@ enum UpdateErrorMapping {
             return downloadFailureReport()
         }
         guard domain == sparkleErrorDomain else {
-            return .failed(message: appLocalized("update.error.generic", fallback: "Couldn't check for updates. Try again later."))
+            return genericFailureReport()
         }
 
         switch code {
@@ -69,33 +76,37 @@ enum UpdateErrorMapping {
                 fallback: "The update feed URL must use HTTPS."
             ))
 
-        case Int(SUError.appcastParseError.rawValue),
-             Int(SUError.appcastError.rawValue),
-             Int(SUError.resumeAppcastError.rawValue):
+        case appcastParseCode, appcastCode, resumeAppcastCode:
             return .failed(message: appLocalized(
                 "update.error.readData",
                 fallback: "Couldn't read the update information."
             ))
 
-        case Int(SUError.temporaryDirectoryError.rawValue),
-             Int(SUError.downloadError.rawValue):
+        case temporaryDirectoryCode, downloadCode:
             return downloadFailureReport()
 
-        case 3000...3999:
+        case authenticityErrorCodes:
             return .failed(message: appLocalized(
                 "update.error.authenticity",
                 fallback: "Couldn't verify the update's authenticity."
             ))
 
-        case 4000...4999:
+        case installationErrorCodes:
             return .failed(message: appLocalized(
                 "update.error.install",
                 fallback: "Couldn't install the update."
             ))
 
         default:
-            return .failed(message: appLocalized("update.error.generic", fallback: "Couldn't check for updates. Try again later."))
+            return genericFailureReport()
         }
+    }
+
+    private static func genericFailureReport() -> UpdateReport {
+        .failed(message: appLocalized(
+            "update.error.generic",
+            fallback: "Couldn't check for updates. Try again later."
+        ))
     }
 
     private static func downloadFailureReport() -> UpdateReport {
@@ -113,7 +124,7 @@ enum UpdateErrorMapping {
         var current = error.userInfo[NSUnderlyingErrorKey] as? NSError
         var depth = 0
         while let underlying = current, depth < 8 {
-            if underlying.domain == sparkleErrorDomain, (3000...3999).contains(underlying.code) {
+            if underlying.domain == sparkleErrorDomain, authenticityErrorCodes.contains(underlying.code) {
                 return false
             }
             if isConnectivityURLError(code: underlying.code, domain: underlying.domain) {

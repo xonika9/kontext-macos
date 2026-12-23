@@ -211,7 +211,7 @@ final class ForwardedURLQueue: @unchecked Sendable {
                 }
             }
 
-            guard fchmod(descriptor, 0o600) == 0, Self.writeAll(data, to: descriptor) else {
+            guard fchmod(descriptor, 0o600) == 0, KontextConstants.writeAll(data, to: descriptor) else {
                 close(descriptor)
                 throw QueueError.writeFailed
             }
@@ -340,7 +340,7 @@ final class ForwardedURLQueue: @unchecked Sendable {
                    isFresh,
                    fileStat.st_size > 0,
                    fileStat.st_size <= ActionURLCodec.maxEncodedURLBytes,
-                   let data = Self.readAll(from: fileDescriptor, maxBytes: ActionURLCodec.maxEncodedURLBytes),
+                   let data = KontextConstants.readAll(from: fileDescriptor, maxBytes: ActionURLCodec.maxEncodedURLBytes),
                    let string = String(data: data, encoding: .utf8),
                    ActionURLCodec.isWithinSizeLimit(string),
                    let url = URL(string: string),
@@ -350,7 +350,6 @@ final class ForwardedURLQueue: @unchecked Sendable {
                 }
                 close(fileDescriptor)
 
-                // Only regular files matched by UUID.url are unlinked, never directories.
                 if unlinkat(streamFD, candidate.name, 0) == 0, let decodedURL {
                     urls.append(decodedURL)
                 }
@@ -377,26 +376,6 @@ final class ForwardedURLQueue: @unchecked Sendable {
 
     private static func timestamp(_ spec: timespec) -> TimeInterval {
         TimeInterval(spec.tv_sec) + TimeInterval(spec.tv_nsec) / 1_000_000_000
-    }
-
-    private static func readAll(from descriptor: Int32, maxBytes: Int) -> Data? {
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 4096)
-        while true {
-            let bytesRead = read(descriptor, &buffer, buffer.count)
-            if bytesRead > 0 {
-                if data.count + bytesRead > maxBytes {
-                    return nil
-                }
-                data.append(contentsOf: buffer[0..<bytesRead])
-            } else if bytesRead == 0 {
-                return data
-            } else if errno == EINTR {
-                continue
-            } else {
-                return nil
-            }
-        }
     }
 
     private func openPinnedQueueDirectory() throws -> Int32 {
@@ -449,32 +428,6 @@ final class ForwardedURLQueue: @unchecked Sendable {
         }
 
         return dirDescriptor
-    }
-
-    private static func writeAll(_ data: Data, to descriptor: Int32) -> Bool {
-        guard !data.isEmpty else {
-            return true
-        }
-        return data.withUnsafeBytes { rawBuffer -> Bool in
-            guard let baseAddress = rawBuffer.bindMemory(to: UInt8.self).baseAddress else {
-                return false
-            }
-            var offset = 0
-            while offset < rawBuffer.count {
-                let written = write(descriptor, baseAddress + offset, rawBuffer.count - offset)
-                if written < 0 {
-                    if errno == EINTR {
-                        continue
-                    }
-                    return false
-                }
-                if written == 0 {
-                    return false
-                }
-                offset += written
-            }
-            return true
-        }
     }
 }
 
@@ -572,9 +525,6 @@ final class SingleInstanceGate {
         case failed
     }
 
-    /// A copy that loses the race may reach the notification bus before the
-    /// winner has finished subscribing, so the request is repeated over a short
-    /// window. Showing the window twice is harmless; missing it is not.
     static let activationAttempts = 4
     static let activationRetryDelay: Duration = .milliseconds(120)
 

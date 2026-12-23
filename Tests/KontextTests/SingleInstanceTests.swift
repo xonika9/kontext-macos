@@ -115,9 +115,9 @@ final class InstanceLockTests: XCTestCase {
         XCTAssertTrue(try lock.acquire())
         defer { lock.release() }
 
-        let parentMode = (try FileManager.default.attributesOfItem(atPath: parent.path)[.posixPermissions] as? NSNumber)?.uint16Value
-        let supportMode = (try FileManager.default.attributesOfItem(atPath: supportDir.path)[.posixPermissions] as? NSNumber)?.uint16Value
-        let lockMode = (try FileManager.default.attributesOfItem(atPath: nestedLockURL.path)[.posixPermissions] as? NSNumber)?.uint16Value
+        let parentMode = try posixPermissions(at: parent)
+        let supportMode = try posixPermissions(at: supportDir)
+        let lockMode = try posixPermissions(at: nestedLockURL)
 
         XCTAssertEqual(parentMode, 0o755, "Parent directory permissions must not be modified")
         XCTAssertEqual(supportMode, 0o700, "Freshly created support directory must be 0700")
@@ -139,7 +139,7 @@ final class InstanceLockTests: XCTestCase {
         }
         XCTAssertFalse(lock.isHeld)
 
-        let victimMode = (try FileManager.default.attributesOfItem(atPath: victimDir.path)[.posixPermissions] as? NSNumber)?.uint16Value
+        let victimMode = try posixPermissions(at: victimDir)
         XCTAssertEqual(victimMode, 0o755, "Symlink target directory permissions must not be changed")
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: victimDir.path).isEmpty)
     }
@@ -260,9 +260,12 @@ final class InstanceLockTests: XCTestCase {
     }
 
     func testFlockRetriesCleanlyOnEINTR() throws {
-        let attempts = AttemptCounter()
+        let attempts = LockedTestState(0)
         let lock = InstanceLock(url: lockURL) { descriptor, operation in
-            let current = attempts.increment()
+            let current = attempts.withLock { count -> Int in
+                count += 1
+                return count
+            }
             if current <= 2 {
                 errno = EINTR
                 return -1
@@ -273,15 +276,7 @@ final class InstanceLockTests: XCTestCase {
         XCTAssertTrue(try lock.acquire())
         defer { lock.release() }
         XCTAssertTrue(lock.isHeld)
-        XCTAssertEqual(attempts.count, 3)
-    }
-
-    private func lstatItem(at url: URL) throws -> stat {
-        var info = stat()
-        guard lstat(url.path, &info) == 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-        }
-        return info
+        XCTAssertEqual(attempts.value, 3)
     }
 }
 
@@ -321,9 +316,9 @@ final class InstanceIdentityTests: XCTestCase {
 
 @MainActor
 final class SingleInstanceGateTests: XCTestCase {
-    func testFirstCopyBecomesPrimaryAndReceivesActivationAndForwardedURLs() {
+    func testFirstCopyBecomesPrimaryAndReceivesActivationAndForwardedURLs() throws {
         let channel = ActivationChannelSpy()
-        let gate = makeGate(channel: channel)
+        let gate = try makeGate(channel: channel)
 
         XCTAssertEqual(gate.claimSession(), .primary)
         XCTAssertEqual(channel.postedRequests, 0)
@@ -343,9 +338,9 @@ final class SingleInstanceGateTests: XCTestCase {
         XCTAssertEqual(receivedURLs, [url])
     }
 
-    func testEarlyForwardedURLsAreBufferedUntilHandlerAttaches() {
+    func testEarlyForwardedURLsAreBufferedUntilHandlerAttaches() throws {
         let channel = ActivationChannelSpy()
-        let gate = makeGate(channel: channel)
+        let gate = try makeGate(channel: channel)
         XCTAssertEqual(gate.claimSession(), .primary)
 
         let first = URL(string: "kontext://run?action=copyPath&token=abc&target=%2Ftmp%2Fa")!
@@ -368,20 +363,27 @@ final class SingleInstanceGateTests: XCTestCase {
     func testSecondCopyAsksTheRunningOneToComeForwardAndGivesUp() throws {
         let lockURL = try makeTempDirectory(prefix: "kontext-gate").appendingPathComponent("instance.lock")
         let primaryChannel = ActivationChannelSpy()
-        let primary = makeGate(channel: primaryChannel, lockURL: lockURL)
+        let primary = try makeGate(channel: primaryChannel, lockURL: lockURL)
         XCTAssertEqual(primary.claimSession(), .primary)
 
         let secondaryChannel = ActivationChannelSpy()
-        let sleeps = SleepRecorder()
-        let secondary = makeGate(channel: secondaryChannel, lockURL: lockURL) { sleeps.record($0) }
+        let sleeps = LockedTestState<[Duration]>([])
+        let secondary = try makeGate(channel: secondaryChannel, lockURL: lockURL) { duration in
+            sleeps.withLock { $0.append(duration) }
+        }
 
         XCTAssertEqual(secondary.claimSession(), .secondary)
+        XCTAssertGreaterThan(
+            SingleInstanceGate.activationAttempts,
+            1,
+            "The winner may not have subscribed yet, so a single request could be missed"
+        )
         XCTAssertEqual(
             secondaryChannel.postedRequests,
             SingleInstanceGate.activationAttempts
         )
         XCTAssertEqual(
-            sleeps.durations,
+            sleeps.value,
             Array(
                 repeating: SingleInstanceGate.activationRetryDelay,
                 count: SingleInstanceGate.activationAttempts - 1
@@ -393,35 +395,13 @@ final class SingleInstanceGateTests: XCTestCase {
         )
     }
 
-    func testSecondaryForwardsPendingURLToThePrimary() throws {
-        let lockURL = try makeTempDirectory(prefix: "kontext-gate").appendingPathComponent("instance.lock")
-        let channel = ActivationChannelSpy()
-        let primary = makeGate(channel: channel, lockURL: lockURL)
-        XCTAssertEqual(primary.claimSession(), .primary)
-
-        let secondary = makeGate(channel: channel, lockURL: lockURL)
-        XCTAssertEqual(secondary.claimSession(), .secondary)
-
-        var receivedURLs: [URL] = []
-        primary.onForwardedURL = { receivedURLs.append($0) }
-
-        let url = URL(string: "kontext://run?action=createFile&token=abc&target=%2Ftmp&template=md")!
-        secondary.forwardURLToPrimary(url)
-
-        XCTAssertEqual(channel.postedURLs, [url])
-        XCTAssertTrue(receivedURLs.isEmpty)
-
-        channel.deliverForwardedURL(url)
-        XCTAssertEqual(receivedURLs, [url])
-    }
-
     func testOversizedURLIsNotForwardedOrBufferedBySingleInstanceGate() throws {
         let lockURL = try makeTempDirectory(prefix: "kontext-gate").appendingPathComponent("instance.lock")
         let channel = ActivationChannelSpy()
-        let primary = makeGate(channel: channel, lockURL: lockURL)
+        let primary = try makeGate(channel: channel, lockURL: lockURL)
         XCTAssertEqual(primary.claimSession(), .primary)
 
-        let secondary = makeGate(channel: channel, lockURL: lockURL)
+        let secondary = try makeGate(channel: channel, lockURL: lockURL)
         XCTAssertEqual(secondary.claimSession(), .secondary)
 
         let exactURL = makeSizedKontextURL(byteCount: ActionURLCodec.maxEncodedURLBytes)
@@ -446,13 +426,7 @@ final class SingleInstanceGateTests: XCTestCase {
         let blocker = directory.appendingPathComponent("blocker")
         try Data("not a directory".utf8).write(to: blocker)
         let channel = ActivationChannelSpy()
-        let gate = SingleInstanceGate(
-            lock: InstanceLock(
-                url: blocker.appendingPathComponent("instance.lock")
-            ),
-            channel: channel,
-            sleep: { _ in }
-        )
+        let gate = try makeGate(channel: channel, lockURL: blocker.appendingPathComponent("instance.lock"))
 
         XCTAssertEqual(gate.claimSession(), .failed)
         XCTAssertEqual(channel.postedRequests, 0)
@@ -462,56 +436,9 @@ final class SingleInstanceGateTests: XCTestCase {
         XCTAssertEqual(channel.postedRequests, 0)
     }
 
-    func testInvalidLockObjectsReturnFailedWithoutPostingSignals() throws {
-        let directory = try makeTempDirectory(prefix: "kontext-gate-invalid")
-
-        // FIFO
-        let fifoURL = directory.appendingPathComponent("fifo.lock")
-        XCTAssertEqual(mkfifo(fifoURL.path, 0o644), 0)
-        XCTAssertEqual(chmod(fifoURL.path, 0o644), 0)
-
-        // Directory
-        let dirURL = directory.appendingPathComponent("dir.lock")
-        try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
-        XCTAssertEqual(chmod(dirURL.path, 0o755), 0)
-
-        // Symlink to existing file
-        let targetURL = directory.appendingPathComponent("target.txt")
-        try Data("keep".utf8).write(to: targetURL)
-        XCTAssertEqual(chmod(targetURL.path, 0o644), 0)
-        let symlinkURL = directory.appendingPathComponent("symlink.lock")
-        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: targetURL)
-
-        for lockURL in [fifoURL, dirURL, symlinkURL] {
-            let channel = ActivationChannelSpy()
-            let gate = SingleInstanceGate(
-                lock: InstanceLock(url: lockURL),
-                channel: channel,
-                sleep: { _ in }
-            )
-
-            XCTAssertEqual(gate.claimSession(), .failed)
-            XCTAssertEqual(channel.postedRequests, 0)
-            XCTAssertEqual(channel.postedURLs, [])
-            XCTAssertFalse(channel.isObserving)
-        }
-
-        var fifoStat = stat()
-        XCTAssertEqual(lstat(fifoURL.path, &fifoStat), 0)
-        XCTAssertEqual(fifoStat.st_mode & 0o7777, 0o644)
-
-        var dirStat = stat()
-        XCTAssertEqual(lstat(dirURL.path, &dirStat), 0)
-        XCTAssertEqual(dirStat.st_mode & 0o7777, 0o755)
-
-        var targetStat = stat()
-        XCTAssertEqual(lstat(targetURL.path, &targetStat), 0)
-        XCTAssertEqual(targetStat.st_mode & 0o7777, 0o644)
-    }
-
-    func testEarlyActivationRequestsCoalesceIntoOneDelivery() {
+    func testEarlyActivationRequestsCoalesceIntoOneDelivery() throws {
         let channel = ActivationChannelSpy()
-        let gate = makeGate(channel: channel)
+        let gate = try makeGate(channel: channel)
         XCTAssertEqual(gate.claimSession(), .primary)
 
         for _ in 0..<4 {
@@ -529,9 +456,9 @@ final class SingleInstanceGateTests: XCTestCase {
         XCTAssertEqual(activations, 2)
     }
 
-    func testClaimIsStableWhenAskedAgain() {
+    func testClaimIsStableWhenAskedAgain() throws {
         let channel = ActivationChannelSpy()
-        let gate = makeGate(channel: channel)
+        let gate = try makeGate(channel: channel)
 
         XCTAssertEqual(gate.claimSession(), .primary)
         XCTAssertEqual(gate.claimSession(), .primary)
@@ -543,18 +470,14 @@ final class SingleInstanceGateTests: XCTestCase {
         channel: ActivationChannelSpy,
         lockURL: URL? = nil,
         sleep: @escaping @Sendable (Duration) -> Void = { _ in }
-    ) -> SingleInstanceGate {
-        let url = lockURL ?? makeGateTempDirectory().appendingPathComponent("instance.lock")
+    ) throws -> SingleInstanceGate {
+        let url = try lockURL
+            ?? makeTempDirectory(prefix: "kontext-gate").appendingPathComponent("instance.lock")
         return SingleInstanceGate(
             lock: InstanceLock(url: url),
             channel: channel,
             sleep: sleep
         )
-    }
-
-    private func makeGateTempDirectory() -> URL {
-        (try? makeTempDirectory(prefix: "kontext-gate"))
-            ?? FileManager.default.temporaryDirectory
     }
 }
 
@@ -562,25 +485,15 @@ final class DistributedActivationChannelTests: XCTestCase {
     func testForwardedURLUsesPrivateQueueFileAndPayloadFreeNotification() throws {
         let pendingDirectory = makePendingDirectory()
         let spy = NotificationCenterSpy()
-        let primaryChannel = DistributedActivationChannel(
-            name: Notification.Name("test.activate"),
-            forwardedURLName: KontextConstants.forwardedURLNotification,
-            center: spy,
-            pendingURLsDirectory: pendingDirectory
-        )
-        let recorder = URLRecorder()
+        let primaryChannel = makeChannel(center: spy, pendingDirectory: pendingDirectory)
+        let recorder = LockedTestState<[URL]>([])
         primaryChannel.observeForwardedURLs { url in
-            recorder.append(url)
+            recorder.withLock { $0.append(url) }
         }
         XCTAssertTrue(spy.postedNotifications.isEmpty)
-        XCTAssertTrue(recorder.urls.isEmpty)
+        XCTAssertTrue(recorder.value.isEmpty)
 
-        let secondaryChannel = DistributedActivationChannel(
-            name: Notification.Name("test.activate"),
-            forwardedURLName: KontextConstants.forwardedURLNotification,
-            center: spy,
-            pendingURLsDirectory: pendingDirectory
-        )
+        let secondaryChannel = makeChannel(center: spy, pendingDirectory: pendingDirectory)
         let url = URL(
             string: "kontext://run?action=createFile&token=secret-token&target=%2Ftmp&template=md"
         )!
@@ -592,7 +505,7 @@ final class DistributedActivationChannelTests: XCTestCase {
         XCTAssertNil(posted.object)
         XCTAssertNil(posted.userInfo, "Forwarded URL notifications must not carry the URL or IPC token")
         XCTAssertTrue(posted.deliverImmediately)
-        XCTAssertTrue(recorder.urls.isEmpty, "Delivery happens only after the notification arrives")
+        XCTAssertTrue(recorder.value.isEmpty, "Delivery happens only after the notification arrives")
 
         let entries = try FileManager.default.contentsOfDirectory(
             at: pendingDirectory,
@@ -602,15 +515,13 @@ final class DistributedActivationChannelTests: XCTestCase {
         let pendingFile = try XCTUnwrap(entries.first)
         XCTAssertEqual(pendingFile.pathExtension, "url")
         XCTAssertNotNil(UUID(uuidString: pendingFile.deletingPathExtension().lastPathComponent))
-        let fileAttributes = try FileManager.default.attributesOfItem(atPath: pendingFile.path)
-        XCTAssertEqual((fileAttributes[.posixPermissions] as? NSNumber)?.uint16Value, 0o600)
+        XCTAssertEqual(try posixPermissions(at: pendingFile), 0o600)
         XCTAssertEqual(try String(contentsOf: pendingFile, encoding: .utf8), url.absoluteString)
 
-        let directoryAttributes = try FileManager.default.attributesOfItem(atPath: pendingDirectory.path)
-        XCTAssertEqual((directoryAttributes[.posixPermissions] as? NSNumber)?.uint16Value, 0o700)
+        XCTAssertEqual(try posixPermissions(at: pendingDirectory), 0o700)
 
         spy.deliver(KontextConstants.forwardedURLNotification)
-        XCTAssertEqual(recorder.urls, [url])
+        XCTAssertEqual(recorder.value, [url])
         XCTAssertTrue(
             try FileManager.default.contentsOfDirectory(atPath: pendingDirectory.path).isEmpty,
             "Pending URL files must be removed after delivery"
@@ -624,18 +535,13 @@ final class DistributedActivationChannelTests: XCTestCase {
         try queue.enqueue(url)
 
         let spy = NotificationCenterSpy()
-        let channel = DistributedActivationChannel(
-            name: Notification.Name("test.activate"),
-            forwardedURLName: KontextConstants.forwardedURLNotification,
-            center: spy,
-            pendingURLsDirectory: pendingDirectory
-        )
-        let recorder = URLRecorder()
+        let channel = makeChannel(center: spy, pendingDirectory: pendingDirectory)
+        let recorder = LockedTestState<[URL]>([])
         channel.observeForwardedURLs { url in
-            recorder.append(url)
+            recorder.withLock { $0.append(url) }
         }
 
-        XCTAssertEqual(recorder.urls, [url])
+        XCTAssertEqual(recorder.value, [url])
         XCTAssertTrue(spy.postedNotifications.isEmpty)
         XCTAssertTrue(
             try FileManager.default.contentsOfDirectory(atPath: pendingDirectory.path).isEmpty
@@ -721,7 +627,7 @@ final class DistributedActivationChannelTests: XCTestCase {
         try FileManager.default.createDirectory(at: replacementDirectory, withIntermediateDirectories: true)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: replacementDirectory.path)
 
-        let swapError = LockedErrorBox()
+        let swapError = LockedTestState<Error?>(nil)
         let queue = ForwardedURLQueue(
             directoryURL: queuePath,
             onDirectoryOpened: {
@@ -729,18 +635,17 @@ final class DistributedActivationChannelTests: XCTestCase {
                     try FileManager.default.moveItem(at: queuePath, to: relocatedOriginal)
                     try FileManager.default.moveItem(at: replacementDirectory, to: queuePath)
                 } catch {
-                    swapError.store(error)
+                    swapError.withLock { $0 = $0 ?? error }
                 }
             }
         )
 
         let url = URL(string: "kontext://run?action=createFile&token=abc&target=%2Ftmp")!
         try queue.enqueue(url)
-        XCTAssertNil(swapError.error)
+        XCTAssertNil(swapError.value)
 
-        let swappedAttributes = try FileManager.default.attributesOfItem(atPath: queuePath.path)
         XCTAssertEqual(
-            (swappedAttributes[.posixPermissions] as? NSNumber)?.uint16Value,
+            try posixPermissions(at: queuePath),
             0o755,
             "Swapped directory at queue path must not be chmodded"
         )
@@ -749,9 +654,8 @@ final class DistributedActivationChannelTests: XCTestCase {
             "Swapped directory at queue path must not receive any files"
         )
 
-        let originalAttributes = try FileManager.default.attributesOfItem(atPath: relocatedOriginal.path)
         XCTAssertEqual(
-            (originalAttributes[.posixPermissions] as? NSNumber)?.uint16Value,
+            try posixPermissions(at: relocatedOriginal),
             0o700,
             "Pinned original directory must be chmodded to 0700"
         )
@@ -762,8 +666,7 @@ final class DistributedActivationChannelTests: XCTestCase {
         XCTAssertEqual(originalEntries.count, 1)
         let publishedFile = try XCTUnwrap(originalEntries.first)
         XCTAssertEqual(publishedFile.pathExtension, "url")
-        let fileAttributes = try FileManager.default.attributesOfItem(atPath: publishedFile.path)
-        XCTAssertEqual((fileAttributes[.posixPermissions] as? NSNumber)?.uint16Value, 0o600)
+        XCTAssertEqual(try posixPermissions(at: publishedFile), 0o600)
         XCTAssertEqual(try String(contentsOf: publishedFile, encoding: .utf8), url.absoluteString)
 
         let originalQueue = ForwardedURLQueue(directoryURL: relocatedOriginal)
@@ -788,9 +691,8 @@ final class DistributedActivationChannelTests: XCTestCase {
             }
         }
 
-        let victimAttributes = try FileManager.default.attributesOfItem(atPath: victimDirectory.path)
         XCTAssertEqual(
-            (victimAttributes[.posixPermissions] as? NSNumber)?.uint16Value,
+            try posixPermissions(at: victimDirectory),
             0o755,
             "enqueue() must never chmod a symlink target directory"
         )
@@ -821,10 +723,10 @@ final class DistributedActivationChannelTests: XCTestCase {
         let writerCount = 6
         let urlsPerWriter = 25
 
-        let enqueuedRecorder = URLRecorder()
-        let drainedRecorder = URLRecorder()
-        let writeErrors = LockedErrorBox()
-        let writersDone = LockedFlag()
+        let enqueuedRecorder = LockedTestState<[URL]>([])
+        let drainedRecorder = LockedTestState<[URL]>([])
+        let writeErrors = LockedTestState<Error?>(nil)
+        let writersDone = LockedTestState(false)
 
         let writersGroup = DispatchGroup()
         let drainerGroup = DispatchGroup()
@@ -834,11 +736,11 @@ final class DistributedActivationChannelTests: XCTestCase {
             let drainer = ForwardedURLQueue(directoryURL: pendingDirectory)
             while !writersDone.value {
                 for url in drainer.drain() {
-                    drainedRecorder.append(url)
+                    drainedRecorder.withLock { $0.append(url) }
                 }
             }
             for url in drainer.drain() {
-                drainedRecorder.append(url)
+                drainedRecorder.withLock { $0.append(url) }
             }
             drainerGroup.leave()
         }
@@ -853,9 +755,9 @@ final class DistributedActivationChannelTests: XCTestCase {
                     )!
                     do {
                         try writer.enqueue(url)
-                        enqueuedRecorder.append(url)
+                        enqueuedRecorder.withLock { $0.append(url) }
                     } catch {
-                        writeErrors.store(error)
+                        writeErrors.withLock { $0 = $0 ?? error }
                     }
                 }
                 writersGroup.leave()
@@ -863,12 +765,12 @@ final class DistributedActivationChannelTests: XCTestCase {
         }
 
         writersGroup.wait()
-        writersDone.setTrue()
+        writersDone.withLock { $0 = true }
         drainerGroup.wait()
 
-        XCTAssertNil(writeErrors.error)
-        let enqueued = enqueuedRecorder.urls
-        let drained = drainedRecorder.urls
+        XCTAssertNil(writeErrors.value)
+        let enqueued = enqueuedRecorder.value
+        let drained = drainedRecorder.value
         XCTAssertEqual(enqueued.count, writerCount * urlsPerWriter)
         XCTAssertEqual(drained.count, enqueued.count, "Every successful write must be delivered exactly once")
         XCTAssertEqual(Set(drained), Set(enqueued))
@@ -904,7 +806,6 @@ final class DistributedActivationChannelTests: XCTestCase {
         )
         let freshTempDate = fixedNow.addingTimeInterval(-5)
 
-        // 1. Two fresh queued commands: 0600 (accepted) and 0644 (rejected & unlinked).
         let privateURL = URL(string: "kontext://run?action=copyPath&token=abc&target=%2Ftmp%2Fprivate")!
         let privateFile = pendingDirectory.appendingPathComponent("\(UUID().uuidString).url")
         try Data(privateURL.absoluteString.utf8).write(to: privateFile)
@@ -921,7 +822,6 @@ final class DistributedActivationChannelTests: XCTestCase {
             ofItemAtPath: overlyBroadFile.path
         )
 
-        // 2. One old and one fresh .UUID.tmp file (neither should ever be executed).
         let staleTempFile = pendingDirectory.appendingPathComponent(".\(UUID().uuidString).tmp")
         try Data("kontext://run?action=createFile&token=abc&target=%2Ftmp%2Fstale-tmp".utf8)
             .write(to: staleTempFile)
@@ -938,7 +838,6 @@ final class DistributedActivationChannelTests: XCTestCase {
             ofItemAtPath: freshTempFile.path
         )
 
-        // 3. Symlinks matching both .UUID.tmp and UUID.url pointing to external targets.
         let tempSymlinkTarget = externalRoot.appendingPathComponent("temp-target.txt")
         try Data("keep-temp-target".utf8).write(to: tempSymlinkTarget)
         try FileManager.default.setAttributes(
@@ -964,7 +863,6 @@ final class DistributedActivationChannelTests: XCTestCase {
             withDestinationURL: urlSymlinkTarget
         )
 
-        // 4. A subdirectory (matching .UUID.tmp name) with a nested file and old mtime.
         let tempSubdirectory = pendingDirectory.appendingPathComponent(
             ".\(UUID().uuidString).tmp",
             isDirectory: true
@@ -977,7 +875,6 @@ final class DistributedActivationChannelTests: XCTestCase {
             ofItemAtPath: tempSubdirectory.path
         )
 
-        // 5. Unrelated filenames with old mtime.
         let unrelatedTempFile = pendingDirectory.appendingPathComponent(".not-a-uuid.tmp")
         try Data("unrelated".utf8).write(to: unrelatedTempFile)
         try FileManager.default.setAttributes(
@@ -987,23 +884,17 @@ final class DistributedActivationChannelTests: XCTestCase {
 
         let drained = queue.drain()
 
-        // Only the 0600 queued command is delivered.
         XCTAssertEqual(drained, [privateURL])
 
-        // Processed 0600, rejected 0644, and stale .UUID.tmp are removed.
         XCTAssertFalse(FileManager.default.fileExists(atPath: privateFile.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: overlyBroadFile.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: staleTempFile.path))
 
-        // Fresh .UUID.tmp, symlinks and their targets, subdirectory, and unrelated file remain intact.
         XCTAssertTrue(FileManager.default.fileExists(atPath: freshTempFile.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: tempSymlinkTarget.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: urlSymlinkTarget.path))
-        var linkStat = stat()
-        XCTAssertEqual(lstat(tempSymlink.path, &linkStat), 0)
-        XCTAssertEqual(linkStat.st_mode & S_IFMT, S_IFLNK)
-        XCTAssertEqual(lstat(urlSymlink.path, &linkStat), 0)
-        XCTAssertEqual(linkStat.st_mode & S_IFMT, S_IFLNK)
+        XCTAssertEqual(try lstatItem(at: tempSymlink).st_mode & S_IFMT, S_IFLNK)
+        XCTAssertEqual(try lstatItem(at: urlSymlink).st_mode & S_IFMT, S_IFLNK)
         XCTAssertTrue(FileManager.default.fileExists(atPath: nestedFile.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: unrelatedTempFile.path))
     }
@@ -1011,29 +902,19 @@ final class DistributedActivationChannelTests: XCTestCase {
     func testForwardedURLAtExact256KiBEnqueuesNotifiesAndDrains() throws {
         let pendingDirectory = makePendingDirectory()
         let spy = NotificationCenterSpy()
-        let primaryChannel = DistributedActivationChannel(
-            name: Notification.Name("test.activate"),
-            forwardedURLName: KontextConstants.forwardedURLNotification,
-            center: spy,
-            pendingURLsDirectory: pendingDirectory
-        )
-        let recorder = URLRecorder()
+        let primaryChannel = makeChannel(center: spy, pendingDirectory: pendingDirectory)
+        let recorder = LockedTestState<[URL]>([])
         primaryChannel.observeForwardedURLs { url in
-            recorder.append(url)
+            recorder.withLock { $0.append(url) }
         }
 
-        let secondaryChannel = DistributedActivationChannel(
-            name: Notification.Name("test.activate"),
-            forwardedURLName: KontextConstants.forwardedURLNotification,
-            center: spy,
-            pendingURLsDirectory: pendingDirectory
-        )
+        let secondaryChannel = makeChannel(center: spy, pendingDirectory: pendingDirectory)
         let exactURL = makeSizedKontextURL(byteCount: ActionURLCodec.maxEncodedURLBytes)
         secondaryChannel.postForwardedURL(exactURL)
 
         XCTAssertEqual(spy.postedNotifications.count, 1)
         spy.deliver(KontextConstants.forwardedURLNotification)
-        XCTAssertEqual(recorder.urls, [exactURL])
+        XCTAssertEqual(recorder.value, [exactURL])
         XCTAssertTrue(
             try FileManager.default.contentsOfDirectory(atPath: pendingDirectory.path).isEmpty
         )
@@ -1042,12 +923,7 @@ final class DistributedActivationChannelTests: XCTestCase {
     func testOversizedForwardedURLIsRejectedBeforeQueueingOrPostingNotification() throws {
         let pendingDirectory = makePendingDirectory()
         let spy = NotificationCenterSpy()
-        let secondaryChannel = DistributedActivationChannel(
-            name: Notification.Name("test.activate"),
-            forwardedURLName: KontextConstants.forwardedURLNotification,
-            center: spy,
-            pendingURLsDirectory: pendingDirectory
-        )
+        let secondaryChannel = makeChannel(center: spy, pendingDirectory: pendingDirectory)
 
         let oversizedURL = makeSizedKontextURL(byteCount: ActionURLCodec.maxEncodedURLBytes + 1)
         secondaryChannel.postForwardedURL(oversizedURL)
@@ -1065,6 +941,18 @@ final class DistributedActivationChannelTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: pendingDirectory.path))
     }
 
+    private func makeChannel(
+        center: NotificationCenterSpy,
+        pendingDirectory: URL
+    ) -> DistributedActivationChannel {
+        DistributedActivationChannel(
+            name: Notification.Name("test.activate"),
+            forwardedURLName: KontextConstants.forwardedURLNotification,
+            center: center,
+            pendingURLsDirectory: pendingDirectory
+        )
+    }
+
     private func makePendingDirectory() -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("kontext-pending-\(UUID().uuidString)", isDirectory: true)
@@ -1073,248 +961,5 @@ final class DistributedActivationChannelTests: XCTestCase {
             try? FileManager.default.removeItem(at: directory.deletingLastPathComponent())
         }
         return directory
-    }
-}
-
-private final class AttemptCounter: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = 0
-
-    func increment() -> Int {
-        lock.lock()
-        defer { lock.unlock() }
-        value += 1
-        return value
-    }
-
-    var count: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return value
-    }
-}
-
-private final class URLRecorder: @unchecked Sendable {
-    private let lock = NSLock()
-    private var recorded: [URL] = []
-
-    func append(_ url: URL) {
-        lock.lock()
-        recorded.append(url)
-        lock.unlock()
-    }
-
-    var urls: [URL] {
-        lock.lock()
-        defer { lock.unlock() }
-        return recorded
-    }
-}
-
-private final class LockedErrorBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stored: Error?
-
-    func store(_ error: Error) {
-        lock.lock()
-        if stored == nil {
-            stored = error
-        }
-        lock.unlock()
-    }
-
-    var error: Error? {
-        lock.lock()
-        defer { lock.unlock() }
-        return stored
-    }
-}
-
-private final class LockedFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var flag = false
-
-    func setTrue() {
-        lock.lock()
-        flag = true
-        lock.unlock()
-    }
-
-    var value: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return flag
-    }
-}
-
-private final class NotificationCenterSpy: InstanceNotificationCenter, @unchecked Sendable {
-    struct PostedNotification {
-        let name: Notification.Name
-        let object: String?
-        let userInfo: [AnyHashable: Any]?
-        let deliverImmediately: Bool
-    }
-
-    private final class ObservationToken: NSObject {}
-
-    private struct ObserverEntry {
-        let name: Notification.Name?
-        let handler: @Sendable (Notification) -> Void
-    }
-
-    private let lock = NSLock()
-    private var observers: [ObjectIdentifier: ObserverEntry] = [:]
-    private var posted: [PostedNotification] = []
-
-    var postedNotifications: [PostedNotification] {
-        lock.lock()
-        defer { lock.unlock() }
-        return posted
-    }
-
-    func addObserver(
-        forName name: Notification.Name?,
-        object: Any?,
-        queue: OperationQueue?,
-        using block: @escaping @Sendable (Notification) -> Void
-    ) -> any NSObjectProtocol {
-        let token = ObservationToken()
-        lock.lock()
-        observers[ObjectIdentifier(token)] = ObserverEntry(name: name, handler: block)
-        lock.unlock()
-        return token
-    }
-
-    func removeObserver(_ observer: Any) {
-        guard let token = observer as? ObservationToken else {
-            return
-        }
-        lock.lock()
-        observers.removeValue(forKey: ObjectIdentifier(token))
-        lock.unlock()
-    }
-
-    func postNotificationName(
-        _ name: Notification.Name,
-        object: String?,
-        userInfo: [AnyHashable: Any]?,
-        deliverImmediately: Bool
-    ) {
-        lock.lock()
-        posted.append(
-            PostedNotification(
-                name: name,
-                object: object,
-                userInfo: userInfo,
-                deliverImmediately: deliverImmediately
-            )
-        )
-        lock.unlock()
-    }
-
-    func deliver(_ name: Notification.Name) {
-        lock.lock()
-        let handlers = observers.values
-            .filter { $0.name == nil || $0.name == name }
-            .map(\.handler)
-        lock.unlock()
-
-        let notification = Notification(name: name, object: nil, userInfo: nil)
-        for handler in handlers {
-            handler(notification)
-        }
-    }
-}
-
-private final class SleepRecorder: @unchecked Sendable {
-    private let mutex = NSLock()
-    private var recorded: [Duration] = []
-
-    func record(_ duration: Duration) {
-        mutex.lock()
-        recorded.append(duration)
-        mutex.unlock()
-    }
-
-    var durations: [Duration] {
-        mutex.lock()
-        defer { mutex.unlock() }
-        return recorded
-    }
-}
-
-private final class ActivationChannelSpy: InstanceActivationChannel,
-    @unchecked Sendable
-{
-    private let mutex = NSLock()
-    private var activationHandlers: [() -> Void] = []
-    private var urlHandlers: [(URL) -> Void] = []
-    private var posted = 0
-    private var postedURLValues: [URL] = []
-
-    var isObserving: Bool {
-        activationObserverCount > 0 && forwardedURLObserverCount > 0
-    }
-
-    var activationObserverCount: Int {
-        mutex.lock()
-        defer { mutex.unlock() }
-        return activationHandlers.count
-    }
-
-    var forwardedURLObserverCount: Int {
-        mutex.lock()
-        defer { mutex.unlock() }
-        return urlHandlers.count
-    }
-
-    var postedRequests: Int {
-        mutex.lock()
-        defer { mutex.unlock() }
-        return posted
-    }
-
-    var postedURLs: [URL] {
-        mutex.lock()
-        defer { mutex.unlock() }
-        return postedURLValues
-    }
-
-    func observeActivationRequests(_ handler: @escaping @Sendable () -> Void) {
-        mutex.lock()
-        activationHandlers.append(handler)
-        mutex.unlock()
-    }
-
-    func postActivationRequest() {
-        mutex.lock()
-        posted += 1
-        mutex.unlock()
-    }
-
-    func observeForwardedURLs(_ handler: @escaping @Sendable (URL) -> Void) {
-        mutex.lock()
-        urlHandlers.append(handler)
-        mutex.unlock()
-    }
-
-    func postForwardedURL(_ url: URL) {
-        mutex.lock()
-        postedURLValues.append(url)
-        mutex.unlock()
-    }
-
-    func deliverActivationRequest() {
-        mutex.lock()
-        let current = activationHandlers
-        mutex.unlock()
-        current.forEach { $0() }
-    }
-
-    func deliverForwardedURL(_ url: URL) {
-        mutex.lock()
-        let current = urlHandlers
-        mutex.unlock()
-        current.forEach { $0(url) }
     }
 }

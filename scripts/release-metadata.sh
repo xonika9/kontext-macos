@@ -26,13 +26,17 @@ release_project_url="https://github.com/$release_repository"
 download_url_prefix="$release_project_url/releases/download/$release_tag/"
 
 app_path="$release_repo_root/dist/Kontext.app"
-release_dir=${KONTEXT_RELEASE_DIR:-"$release_repo_root/dist/release"}
 dmg_name="Kontext-$canonical_version.dmg"
-dmg_path="$release_dir/$dmg_name"
-appcast_path="$release_dir/appcast.xml"
-checksums_path="$release_dir/SHA256SUMS"
-release_notes_path="$release_dir/RELEASE_NOTES.md"
-sparkle_notes_path="$release_dir/Kontext-$canonical_version.md"
+
+set_release_paths() {
+  release_dir=$1
+  dmg_path="$release_dir/$dmg_name"
+  appcast_path="$release_dir/appcast.xml"
+  checksums_path="$release_dir/SHA256SUMS"
+  release_notes_path="$release_dir/RELEASE_NOTES.md"
+  sparkle_notes_path="$release_dir/Kontext-$canonical_version.md"
+}
+set_release_paths "${KONTEXT_RELEASE_DIR:-"$release_repo_root/dist/release"}"
 
 sparkle_tools="$release_repo_root/.build/artifacts/sparkle/Sparkle/bin"
 
@@ -42,14 +46,10 @@ require_command() {
 }
 
 require_sparkle_tools() {
-  [[ -x "$sparkle_tools/generate_appcast" ]] || {
-    print -u2 "Sparkle tools are missing: generate_appcast. Run 'swift build' first."
-    exit 1
-  }
-  [[ -x "$sparkle_tools/sign_update" ]] || {
-    print -u2 "Sparkle tools are missing: sign_update. Run 'swift build' first."
-    exit 1
-  }
+  [[ -x "$sparkle_tools/generate_appcast" ]] \
+    || fail "Sparkle tools are missing: generate_appcast. Run 'swift build' first."
+  [[ -x "$sparkle_tools/sign_update" ]] \
+    || fail "Sparkle tools are missing: sign_update. Run 'swift build' first."
 }
 
 require_packaged_app_version() {
@@ -101,10 +101,12 @@ is_valid_calendar_date() {
   (( day <= max_day ))
 }
 
+calendar_version_pattern='^([0-9]{2})\.([1-9][0-9]?)\.([1-9][0-9]?)\.([1-9][0-9]*)$'
+
 is_valid_calendar_version() {
   local version=$1
   local -a match mbegin mend
-  [[ "$version" =~ '^([0-9]{2})\.([1-9][0-9]?)\.([1-9][0-9]?)\.([1-9][0-9]*)$' ]] || return 1
+  [[ "$version" =~ $calendar_version_pattern ]] || return 1
   is_valid_calendar_date "${(@)match[1,3]}"
 }
 
@@ -123,10 +125,9 @@ calendar_version_gt() {
 }
 
 highest_calendar_version_tag() {
-  local repo_root=${1:-$release_repo_root}
   local tags
-  tags=$(git -C "$repo_root" tag --list 2>/dev/null) || {
-    print -u2 "Could not list git tags in $repo_root"
+  tags=$(git -C "$release_repo_root" tag --list 2>/dev/null) || {
+    print -u2 "Could not list git tags in $release_repo_root"
     return 1
   }
   local highest_version=""
@@ -145,37 +146,32 @@ highest_calendar_version_tag() {
 
 require_calendar_version() {
   local -a match mbegin mend
-  [[ "$canonical_version" =~ '^([0-9]{2})\.([1-9][0-9]?)\.([1-9][0-9]?)\.([1-9][0-9]*)$' ]] || {
-    print -u2 "CFBundleVersion must be a YY.M.D.N version, got: $canonical_version"
-    exit 1
-  }
-  is_valid_calendar_date "${(@)match[1,3]}" || {
-    print -u2 "CFBundleVersion does not carry a valid date: $canonical_version"
-    exit 1
-  }
+  [[ "$canonical_version" =~ $calendar_version_pattern ]] \
+    || fail "CFBundleVersion must be a YY.M.D.N version, got: $canonical_version"
+  is_valid_calendar_date "${(@)match[1,3]}" \
+    || fail "CFBundleVersion does not carry a valid date: $canonical_version"
   release_date=$(printf '20%s-%02d-%02d' "${(@)match[1,3]}")
 }
 
 require_strictly_increasing_version() {
   local version=${1:-$canonical_version}
-  local repo_root=${2:-$release_repo_root}
   is_valid_calendar_version "$version" || {
     print -u2 "Version must be a valid YY.M.D.N calendar version, got: $version"
     return 1
   }
   local target_tag="v$version"
   local tag_check_status=0
-  git -C "$repo_root" show-ref --verify --quiet "refs/tags/$target_tag" 2>/dev/null || tag_check_status=$?
+  git -C "$release_repo_root" show-ref --verify --quiet "refs/tags/$target_tag" 2>/dev/null || tag_check_status=$?
   if (( tag_check_status == 0 )); then
     print -u2 "Release tag $target_tag already exists; bump to a strictly newer version"
     return 1
   elif (( tag_check_status != 1 )); then
-    print -u2 "Could not inspect git tags in $repo_root"
+    print -u2 "Could not inspect git tags in $release_repo_root"
     return 1
   fi
 
   local highest_tag
-  highest_tag=$(highest_calendar_version_tag "$repo_root") || return 1
+  highest_tag=$(highest_calendar_version_tag) || return 1
   if [[ -n "$highest_tag" ]]; then
     local highest_version=${highest_tag#v}
     if ! calendar_version_gt "$version" "$highest_version"; then
@@ -186,18 +182,12 @@ require_strictly_increasing_version() {
 }
 
 require_matching_extension_version() {
-  [[ "$display_version" == "$canonical_version" ]] || {
-    print -u2 "CFBundleShortVersionString $display_version and CFBundleVersion $canonical_version disagree in Kontext-Info.plist"
-    exit 1
-  }
-  [[ "$extension_display_version" == "$canonical_version" ]] || {
-    print -u2 "FinderSync CFBundleShortVersionString $extension_display_version does not match host version $canonical_version"
-    exit 1
-  }
-  [[ "$extension_canonical_version" == "$canonical_version" ]] || {
-    print -u2 "FinderSync CFBundleVersion $extension_canonical_version does not match host version $canonical_version"
-    exit 1
-  }
+  [[ "$display_version" == "$canonical_version" ]] \
+    || fail "CFBundleShortVersionString $display_version and CFBundleVersion $canonical_version disagree in Kontext-Info.plist"
+  [[ "$extension_display_version" == "$canonical_version" ]] \
+    || fail "FinderSync CFBundleShortVersionString $extension_display_version does not match host version $canonical_version"
+  [[ "$extension_canonical_version" == "$canonical_version" ]] \
+    || fail "FinderSync CFBundleVersion $extension_canonical_version does not match host version $canonical_version"
 }
 
 extract_release_notes() {

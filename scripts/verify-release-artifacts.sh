@@ -5,22 +5,15 @@ set -euo pipefail
 source "${0:A:h}/release-metadata.sh"
 
 require_release_notes=1
-force_release_notes=0
-if (( $# >= 1 )) && [[ "$1" == "--require-release-notes" ]]; then
-  force_release_notes=1
+if [[ "${1:-}" == "--require-release-notes" ]]; then
   shift
+elif (( $# >= 1 )); then
+  require_release_notes=0
 fi
 
 (( $# <= 1 )) || fail "Usage: scripts/verify-release-artifacts.sh [--require-release-notes] [artifact-directory]"
 if (( $# == 1 )); then
-  if (( ! force_release_notes )); then
-    require_release_notes=0
-  fi
-  release_dir=${1:A}
-  dmg_path="$release_dir/$dmg_name"
-  appcast_path="$release_dir/appcast.xml"
-  checksums_path="$release_dir/SHA256SUMS"
-  release_notes_path="$release_dir/RELEASE_NOTES.md"
+  set_release_paths "${1:A}"
 fi
 
 [[ -f "$dmg_path" ]] || fail "Disk image is missing: $dmg_path"
@@ -39,6 +32,7 @@ fi
 [[ "$feed_url" == https://* ]] || fail "Update feed must be HTTPS: $feed_url"
 [[ -n "$public_ed_key" ]] || fail "SUPublicEDKey is not set in the application"
 
+require_command python3
 signature=$(python3 - \
   "$appcast_path" "$checksums_path" "$dmg_path" "$dmg_name" \
   "$canonical_version" "$display_version" "$download_url_prefix$dmg_name" <<'PY'
@@ -99,8 +93,6 @@ def check_https(link):
         reject("Update metadata link is not HTTPS")
 
 
-# XML namespace declarations are not attributes or link text here, so the
-# Sparkle namespace URI is not mistaken for a plain HTTP link.
 for element in root.iter():
     for name, value in element.attrib.items():
         local_name = name.rsplit("}", 1)[-1]
@@ -194,10 +186,6 @@ fi
   shasum -a 256 --check --status SHA256SUMS >/dev/null 2>&1
 ) || fail "Checksums do not match the artifacts"
 
-# A private EdDSA key is 32 bytes (new format) or 96 bytes (old format) when
-# base64-decoded and must never leave the Keychain. The public key, signature
-# and hexadecimal checksums are expected and allowed.
-command -v python3 >/dev/null 2>&1 || fail "Secret scanner is missing: python3"
 if ! offending_artifact=$(python3 - "$signature" "$public_ed_key" "${text_artifacts[@]}" <<'PY'
 import base64
 import binascii
@@ -207,6 +195,9 @@ import sys
 
 signature, public_key = sys.argv[1:3]
 paths = sys.argv[3:]
+
+SPARKLE_PRIVATE_KEY_BYTES = 32
+SPARKLE_LEGACY_PRIVATE_KEY_BYTES = 96
 
 SECRET_PATTERNS = (
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY"),
@@ -256,7 +247,8 @@ for path in paths:
         ):
             continue
         if len(token) >= 100 or (
-            decoded is not None and len(decoded) in (32, 96)
+            decoded is not None
+            and len(decoded) in (SPARKLE_PRIVATE_KEY_BYTES, SPARKLE_LEGACY_PRIVATE_KEY_BYTES)
         ):
             print(Path(path).name)
             sys.exit(1)

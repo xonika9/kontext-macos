@@ -18,9 +18,9 @@ final class IncomingURLSizeLimitTests: XCTestCase {
         XCTAssertEqual(bufferingInterceptor.drainBufferedURLs(), [exactURL])
 
         let observingInterceptor = EarlyURLInterceptor()
-        let recorder = DeliveredURLRecorder()
+        let recorder = LockedTestState<[URL]>([])
         let drained = observingInterceptor.installObserver { url in
-            recorder.append(url)
+            recorder.withLock { $0.append(url) }
         }
         XCTAssertTrue(drained.isEmpty)
 
@@ -28,13 +28,13 @@ final class IncomingURLSizeLimitTests: XCTestCase {
             makeGetURLEvent(urlString: exactURL.absoluteString),
             withReplyEvent: NSAppleEventDescriptor.null()
         )
-        XCTAssertEqual(recorder.urls, [exactURL])
+        XCTAssertEqual(recorder.value, [exactURL])
     }
 
     func testEarlyURLInterceptorRejectsOversizedRawAppleEventAndURLBeforeBuffering() {
         let oversizedURL = makeSizedKontextURL(byteCount: ActionURLCodec.maxEncodedURLBytes + 1)
         let interceptor = EarlyURLInterceptor()
-        let recorder = DeliveredURLRecorder()
+        let recorder = LockedTestState<[URL]>([])
 
         interceptor.handleGetURL(
             makeGetURLEvent(urlString: oversizedURL.absoluteString),
@@ -49,7 +49,7 @@ final class IncomingURLSizeLimitTests: XCTestCase {
         XCTAssertTrue(interceptor.drainBufferedURLs().isEmpty)
 
         let drained = interceptor.installObserver { url in
-            recorder.append(url)
+            recorder.withLock { $0.append(url) }
         }
         XCTAssertTrue(drained.isEmpty)
 
@@ -58,7 +58,7 @@ final class IncomingURLSizeLimitTests: XCTestCase {
             withReplyEvent: NSAppleEventDescriptor.null()
         )
         interceptor.receive(oversizedURL)
-        XCTAssertTrue(recorder.urls.isEmpty)
+        XCTAssertTrue(recorder.value.isEmpty)
     }
 
     @MainActor
@@ -67,16 +67,8 @@ final class IncomingURLSizeLimitTests: XCTestCase {
         let token = String(repeating: "a1b2c3d4", count: 8)
         var tokenReadCount = 0
 
-        let delegate = AppDelegate(
-            tokenStore: IPCTokenStore(fileURL: tempDir.appendingPathComponent("ipc.token")),
-            configStore: KontextConfigStore(fileURL: tempDir.appendingPathComponent("config.json")),
-            extensionManager: FinderExtensionManager(),
-            loginItem: LoginItemController(),
-            updates: UpdateViewModel(),
-            executor: ActionExecutor(
-                templatesDirectoryURL: tempDir.appendingPathComponent("Templates", isDirectory: true)
-            ),
-            earlyURLInterceptor: EarlyURLInterceptor(),
+        let delegate = try makeIsolatedAppDelegate(
+            root: tempDir,
             tokenReader: {
                 tokenReadCount += 1
                 return token
@@ -119,20 +111,5 @@ final class IncomingURLSizeLimitTests: XCTestCase {
             forKeyword: AEKeyword(keyDirectObject)
         )
         return event
-    }
-}
-
-private final class DeliveredURLRecorder: @unchecked Sendable {
-    private let lock = NSLock()
-    private var recorded: [URL] = []
-
-    func append(_ url: URL) {
-        lock.withLock {
-            recorded.append(url)
-        }
-    }
-
-    var urls: [URL] {
-        lock.withLock { recorded }
     }
 }

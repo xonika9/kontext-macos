@@ -88,7 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             appBundleURL: appBundleURL,
             templatesDirectoryURL: templatesDirectoryURL,
             fileManager: fileManager,
-            refreshExtensionOnInit: false
+            refreshStatusOnInit: false
         )
         super.init()
     }
@@ -242,10 +242,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return .valid
     }
 
-    static func isUpdaterConfigured(info: [String: Any]) -> Bool {
-        updaterConfigurationStatus(info: info) == .valid
-    }
-
     private static func isValidFeedURL(_ rawValue: String) -> Bool {
         guard !rawValue.isEmpty,
               rawValue.unicodeScalars.allSatisfy({
@@ -273,10 +269,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     @discardableResult
     func registerExtensionIfNeeded() -> Task<Void, Never>? {
         let bundleURL = appBundleURL
-        let appexURL = bundleURL.appendingPathComponent(
-            FinderExtensionManager.appExtensionRelativePath,
-            isDirectory: true
-        )
+        let appexURL = FinderExtensionManager.appExtensionURL(in: bundleURL)
         guard fileManager.fileExists(atPath: appexURL.path) else {
             settings.refreshExtensionStatus()
             return nil
@@ -343,10 +336,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func popoverWillShow(_ notification: Notification) {
         _ = notification
         settings.refresh()
-    }
-
-    func showSettings() {
-        showPopover()
     }
 
     func quit() {
@@ -482,7 +471,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @objc private func openSettingsFromMenu() {
-        showSettings()
+        showPopover()
     }
 
     @objc private func quitFromMenu() {

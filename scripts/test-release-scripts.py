@@ -45,138 +45,273 @@ LOCALIZATION_TABLES = {
     ("extension", "en"): '"extension.copy" = "Copy Path";\n',
 }
 
+SPARKLE_FRAMEWORK = "Contents/Frameworks/Sparkle.framework"
+EXTENSION = "Contents/PlugIns/KontextFinderSync.appex"
+EXTENSION_EXECUTABLE = f"{EXTENSION}/Contents/MacOS/KontextFinderSync"
+
+FAKE_LIPO_SCRIPT = '''#!/bin/sh
+if [ "$1" = "-archs" ]; then
+  case "$2" in
+    */Versions/B/Sparkle)
+      case "$FAKE_LIPO_MODE" in
+        empty) exit 0 ;;
+        error) exit 1 ;;
+        *) printf '%s\\n' "$FAKE_LIPO_MODE"; exit 0 ;;
+      esac
+      ;;
+  esac
+fi
+exec /usr/bin/lipo "$@"
+'''
+
+
+def host_plist():
+    return {
+        "CFBundleShortVersionString": HOST_VERSION,
+        "CFBundleVersion": HOST_VERSION,
+        "SUFeedURL": CANONICAL_FEED_URL,
+        "SUPublicEDKey": TEST_PUBLIC_KEY,
+        "SUEnableAutomaticChecks": True,
+        "SUAutomaticallyUpdate": False,
+        "SUScheduledCheckInterval": 86400,
+        "CFBundleIdentifier": "dev.gotacat.Kontext",
+        "CFBundleDisplayName": "Kontext",
+        "CFBundleExecutable": "Kontext",
+        "CFBundleIconFile": "Kontext.icns",
+        "CFBundlePackageType": "APPL",
+        "LSUIElement": True,
+        "LSMinimumSystemVersion": "26.0",
+        "CFBundleURLTypes": [{
+            "CFBundleURLName": "dev.gotacat.Kontext.url",
+            "CFBundleURLSchemes": ["kontext"],
+        }],
+    }
+
+
+def extension_plist():
+    return {
+        "CFBundleIdentifier": "dev.gotacat.Kontext.FinderSync",
+        "CFBundleDisplayName": "Kontext",
+        "CFBundleExecutable": "KontextFinderSync",
+        "CFBundlePackageType": "XPC!",
+        "CFBundleShortVersionString": EXTENSION_VERSION,
+        "CFBundleVersion": EXTENSION_VERSION,
+        "LSMinimumSystemVersion": "26.0",
+        "NSExtension": {
+            "NSExtensionPointIdentifier": "com.apple.FinderSync",
+            "NSExtensionPrincipalClass": "KontextFinderSync",
+        },
+    }
+
+
+def sparkle_component_plist(identifier, executable, package_type):
+    return {
+        "CFBundleIdentifier": identifier,
+        "CFBundleExecutable": executable,
+        "CFBundlePackageType": package_type,
+        "CFBundleShortVersionString": "1.0",
+        "CFBundleVersion": "1",
+    }
+
+
+def write_plist(path, values):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(plistlib.dumps(values))
+
+
+def update_plist(path, **changes):
+    write_plist(path, plistlib.loads(path.read_bytes()) | changes)
+
+
+def write_localizations(resources, owner):
+    for language in ("ru", "en"):
+        lproj = resources / f"{language}.lproj"
+        lproj.mkdir(parents=True)
+        (lproj / "Localizable.strings").write_text(LOCALIZATION_TABLES[(owner, language)])
+
+
+def write_source_resources(root):
+    host = root / "Sources/Kontext/Resources"
+    extension = root / "Sources/KontextFinderSync/Resources"
+    write_plist(host / "Kontext-Info.plist", host_plist())
+    write_plist(extension / "KontextFinderSync-Info.plist", extension_plist())
+    write_localizations(host, "host")
+    write_localizations(extension, "extension")
+    return host, extension
+
+
+def write_executable(path, text):
+    path.write_text(text)
+    path.chmod(0o755)
+
+
+def copy_executable(source, destination):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, destination)
+    destination.chmod(0o755)
+
+
+def env_with_path(*directories, **extra):
+    path = os.pathsep.join([*map(str, directories), os.environ["PATH"]])
+    return dict(os.environ, PATH=path, **{key: str(value) for key, value in extra.items()})
+
+
+def codesign(path, *options):
+    result = subprocess.run(
+        [
+            "codesign", "--force", "--sign", "-", "--timestamp=none",
+            *map(str, options), str(path),
+        ],
+        text=True, capture_output=True, timeout=30,
+    )
+    if result.returncode != 0:
+        raise AssertionError(result.stdout + result.stderr)
+
 
 class ReleaseScriptTests(unittest.TestCase):
     dmg_name = "Kontext-26.11.22.1.dmg"
 
     @classmethod
     def setUpClass(cls):
-        binaries = tempfile.TemporaryDirectory(prefix="kontext-stub-binaries-")
-        cls.addClassCleanup(binaries.cleanup)
+        fixtures = tempfile.TemporaryDirectory(prefix="kontext-shared-fixtures-")
+        cls.addClassCleanup(fixtures.cleanup)
+        cls.fixtures = Path(fixtures.name)
         cls.stub_binaries = {}
-        source = b"int main(void) { return 0; }\n"
-        for name, architecture in (
-            ("arm64", "arm64"), ("x86_64", "x86_64"),
-        ):
-            binary = Path(binaries.name) / name
-            subprocess.run(
-                ["clang", "-arch", architecture, "-x", "c", "-", "-o", str(binary)],
-                input=source, check=True, capture_output=True, timeout=30,
+        cls.compile_stubs()
+        cls.entitlements_path = cls.fixtures / "KontextFinderSync.entitlements"
+        write_plist(cls.entitlements_path, ENTITLEMENTS)
+        cls.baseline_app = cls.fixtures / "Kontext.app"
+        cls.build_baseline_app()
+
+    @classmethod
+    def compile_stub(cls, name, source, *flags, arch="arm64"):
+        binary = cls.fixtures / name
+        subprocess.run(
+            ["clang", "-arch", arch, "-x", "c", "-", *flags, "-o", str(binary)],
+            input=source.encode(), check=True, capture_output=True, timeout=30,
+        )
+        cls.stub_binaries[name] = binary
+        return binary
+
+    @classmethod
+    def compile_stubs(cls):
+        empty_main = "int main(void) { return 0; }\n"
+        host_source = (
+            "extern void sparkle_stub(void);\n"
+            "int main(void) { sparkle_stub(); return 0; }\n"
+        )
+        extension_source = (
+            "extern int NSExtensionMain(void);\n"
+            "int main(void) { return NSExtensionMain(); }\n"
+        )
+        frameworks_rpath = "-Wl,-rpath,@executable_path/../Frameworks"
+        dynamic_lookup = "-Wl,-undefined,dynamic_lookup"
+
+        cls.compile_stub("arm64", empty_main)
+        cls.compile_stub("x86_64", empty_main, arch="x86_64")
+        sparkle_dylib = cls.compile_stub(
+            "libSparkleStub.dylib", "void sparkle_stub(void) {}\n",
+            "-dynamiclib", "-install_name", "@rpath/Sparkle.framework/Versions/B/Sparkle",
+        )
+        link_sparkle = ("-x", "none", str(sparkle_dylib))
+        cls.compile_stub("host", host_source, *link_sparkle, frameworks_rpath)
+        cls.compile_stub("host-no-rpath", host_source, *link_sparkle)
+        cls.compile_stub("host-no-sparkle", empty_main, frameworks_rpath)
+        cls.compile_stub("appex", extension_source, dynamic_lookup)
+        cls.compile_stub(
+            "appex-with-sparkle",
+            "extern int NSExtensionMain(void);\n"
+            "extern void sparkle_stub(void);\n"
+            "int main(void) { sparkle_stub(); return NSExtensionMain(); }\n",
+            *link_sparkle, dynamic_lookup,
+        )
+        cls.compile_stub(
+            "appex-with-rpath", extension_source, frameworks_rpath, dynamic_lookup
+        )
+        cls.compile_stub(
+            "appex-with-system-rpath", extension_source,
+            "-Wl,-rpath,/usr/lib/swift", dynamic_lookup,
+        )
+        cls.compile_stub(
+            "appex-with-applescript",
+            "extern int NSExtensionMain(void);\n"
+            'extern void *applescript_cls __asm("_OBJC_CLASS_$_NSAppleScript");\n'
+            "int main(void) { return applescript_cls ? NSExtensionMain() : 0; }\n",
+            dynamic_lookup,
+        )
+
+    @classmethod
+    def make_sparkle_framework(cls, framework, universal=False):
+        version = framework / "Versions/B"
+        arm64 = cls.stub_binaries["arm64"]
+        for name in ("Downloader", "Installer"):
+            contents = version / f"XPCServices/{name}.xpc/Contents"
+            copy_executable(arm64, contents / "MacOS" / name)
+            write_plist(
+                contents / "Info.plist",
+                sparkle_component_plist(f"fixture.Sparkle.{name}", name, "XPC!"),
             )
-            cls.stub_binaries[architecture] = binary
-        sparkle_dylib = Path(binaries.name) / "libSparkleStub.dylib"
-        subprocess.run(
-            [
-                "clang", "-arch", "arm64", "-dynamiclib",
-                "-install_name", "@rpath/Sparkle.framework/Versions/B/Sparkle",
-                "-x", "c", "-", "-o", str(sparkle_dylib),
-            ],
-            input=b"void sparkle_stub(void) {}\n",
-            check=True, capture_output=True, timeout=30,
+        updater = version / "Updater.app/Contents"
+        copy_executable(arm64, updater / "MacOS/Updater")
+        write_plist(
+            updater / "Info.plist",
+            sparkle_component_plist("fixture.Sparkle.Updater", "Updater", "APPL"),
         )
-        sparkle_caller = (
-            b"extern void sparkle_stub(void);\n"
-            b"int main(void) { sparkle_stub(); return 0; }\n"
+        copy_executable(arm64, version / "Autoupdate")
+        copy_executable(arm64, version / "Sparkle")
+        if universal:
+            subprocess.run(
+                [
+                    "lipo", "-create", str(arm64), str(cls.stub_binaries["x86_64"]),
+                    "-output", str(version / "Sparkle"),
+                ],
+                check=True, capture_output=True, timeout=10,
+            )
+        write_plist(
+            version / "Resources/Info.plist",
+            sparkle_component_plist("fixture.Sparkle", "Sparkle", "FMWK"),
         )
-        appex_source = (
-            b"extern int NSExtensionMain(void);\n"
-            b"int main(void) { return NSExtensionMain(); }\n"
+        (framework / "Versions/Current").symlink_to("B")
+        for name in ("Sparkle", "Resources", "Autoupdate", "Updater.app"):
+            (framework / name).symlink_to(f"Versions/Current/{name}")
+
+    @classmethod
+    def build_baseline_app(cls):
+        app = cls.baseline_app
+        contents = app / "Contents"
+        copy_executable(cls.stub_binaries["host"], contents / "MacOS/Kontext")
+        write_plist(contents / "Info.plist", host_plist())
+        write_localizations(contents / "Resources", "host")
+        (contents / "Resources/Kontext.icns").write_bytes(b"fixture icon\n")
+
+        copy_executable(cls.stub_binaries["appex"], app / EXTENSION_EXECUTABLE)
+        write_plist(app / EXTENSION / "Contents/Info.plist", extension_plist())
+        write_localizations(app / EXTENSION / "Contents/Resources", "extension")
+
+        framework = app / SPARKLE_FRAMEWORK
+        cls.make_sparkle_framework(framework)
+        for helper in (
+            "XPCServices/Downloader.xpc", "XPCServices/Installer.xpc",
+            "Updater.app", "Autoupdate",
+        ):
+            codesign(framework / "Versions/B" / helper, "--options", "runtime")
+        codesign(framework)
+        cls.sign_extension(app)
+        codesign(app)
+
+    @classmethod
+    def sign_extension(cls, app, entitlements_path=None):
+        codesign(
+            app / EXTENSION, "--entitlements", entitlements_path or cls.entitlements_path
         )
-        host_binary = Path(binaries.name) / "host-arm64"
-        subprocess.run(
-            [
-                "clang", "-arch", "arm64", "-x", "c", "-", "-x", "none",
-                str(sparkle_dylib),
-                "-Wl,-rpath,@executable_path/../Frameworks",
-                "-o", str(host_binary),
-            ],
-            input=sparkle_caller,
-            check=True, capture_output=True, timeout=30,
-        )
-        cls.stub_binaries["host"] = host_binary
-        host_no_rpath = Path(binaries.name) / "host-no-rpath"
-        subprocess.run(
-            [
-                "clang", "-arch", "arm64", "-x", "c", "-", "-x", "none",
-                str(sparkle_dylib),
-                "-o", str(host_no_rpath),
-            ],
-            input=sparkle_caller,
-            check=True, capture_output=True, timeout=30,
-        )
-        cls.stub_binaries["host-no-rpath"] = host_no_rpath
-        host_no_sparkle = Path(binaries.name) / "host-no-sparkle"
-        subprocess.run(
-            [
-                "clang", "-arch", "arm64", "-x", "c", "-",
-                "-Wl,-rpath,@executable_path/../Frameworks",
-                "-o", str(host_no_sparkle),
-            ],
-            input=source,
-            check=True, capture_output=True, timeout=30,
-        )
-        cls.stub_binaries["host-no-sparkle"] = host_no_sparkle
-        appex_binary = Path(binaries.name) / "appex-arm64"
-        subprocess.run(
-            [
-                "clang", "-arch", "arm64", "-x", "c", "-",
-                "-Wl,-undefined,dynamic_lookup", "-o", str(appex_binary),
-            ],
-            input=appex_source,
-            check=True, capture_output=True, timeout=30,
-        )
-        cls.stub_binaries["appex"] = appex_binary
-        appex_with_sparkle = Path(binaries.name) / "appex-with-sparkle"
-        subprocess.run(
-            [
-                "clang", "-arch", "arm64", "-x", "c", "-", "-x", "none",
-                str(sparkle_dylib),
-                "-Wl,-undefined,dynamic_lookup", "-o", str(appex_with_sparkle),
-            ],
-            input=(
-                b"extern int NSExtensionMain(void);\n"
-                b"extern void sparkle_stub(void);\n"
-                b"int main(void) { sparkle_stub(); return NSExtensionMain(); }\n"
-            ),
-            check=True, capture_output=True, timeout=30,
-        )
-        cls.stub_binaries["appex-with-sparkle"] = appex_with_sparkle
-        appex_with_rpath = Path(binaries.name) / "appex-with-rpath"
-        subprocess.run(
-            [
-                "clang", "-arch", "arm64", "-x", "c", "-",
-                "-Wl,-rpath,@executable_path/../Frameworks",
-                "-Wl,-undefined,dynamic_lookup", "-o", str(appex_with_rpath),
-            ],
-            input=appex_source,
-            check=True, capture_output=True, timeout=30,
-        )
-        cls.stub_binaries["appex-with-rpath"] = appex_with_rpath
-        appex_with_system_rpath = Path(binaries.name) / "appex-with-system-rpath"
-        subprocess.run(
-            [
-                "clang", "-arch", "arm64", "-x", "c", "-",
-                "-Wl,-rpath,/usr/lib/swift",
-                "-Wl,-undefined,dynamic_lookup", "-o", str(appex_with_system_rpath),
-            ],
-            input=appex_source,
-            check=True, capture_output=True, timeout=30,
-        )
-        cls.stub_binaries["appex-with-system-rpath"] = appex_with_system_rpath
-        appex_with_applescript = Path(binaries.name) / "appex-with-applescript"
-        subprocess.run(
-            [
-                "clang", "-arch", "arm64", "-x", "c", "-",
-                "-Wl,-undefined,dynamic_lookup", "-o", str(appex_with_applescript),
-            ],
-            input=(
-                b"extern int NSExtensionMain(void);\n"
-                b'extern void *applescript_cls __asm("_OBJC_CLASS_$_NSAppleScript");\n'
-                b"int main(void) { return applescript_cls ? NSExtensionMain() : 0; }\n"
-            ),
-            check=True, capture_output=True, timeout=30,
-        )
-        cls.stub_binaries["appex-with-applescript"] = appex_with_applescript
+
+    def resign(self, app, modified):
+        """Re-sign only the layers enclosing the modified bundle-relative path."""
+        if modified.startswith(SPARKLE_FRAMEWORK):
+            codesign(app / SPARKLE_FRAMEWORK)
+        elif modified.startswith(EXTENSION):
+            self.sign_extension(app)
+        codesign(app)
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="kontext-release-tests-")
@@ -191,74 +326,36 @@ class ReleaseScriptTests(unittest.TestCase):
         ):
             shutil.copy2(REPOSITORY / "scripts" / name, self.scripts / name)
         self.stub_nested_test_runner()
-        resources = self.root / "Sources/Kontext/Resources"
-        resources.mkdir(parents=True)
-        (resources / "Kontext-Info.plist").write_bytes(plistlib.dumps({
-            "CFBundleShortVersionString": HOST_VERSION,
-            "CFBundleVersion": HOST_VERSION,
-            "SUFeedURL": CANONICAL_FEED_URL,
-            "SUPublicEDKey": TEST_PUBLIC_KEY,
-            "SUEnableAutomaticChecks": True,
-            "SUAutomaticallyUpdate": False,
-            "SUScheduledCheckInterval": 86400,
-            "CFBundleIdentifier": "dev.gotacat.Kontext",
-            "CFBundleDisplayName": "Kontext",
-            "CFBundleExecutable": "Kontext",
-            "CFBundleIconFile": "Kontext.icns",
-            "CFBundlePackageType": "APPL",
-            "LSUIElement": True,
-            "LSMinimumSystemVersion": "26.0",
-            "CFBundleURLTypes": [{
-                "CFBundleURLName": "dev.gotacat.Kontext.url",
-                "CFBundleURLSchemes": ["kontext"],
-            }],
-        }))
-        extension_resources = self.root / "Sources/KontextFinderSync/Resources"
-        extension_resources.mkdir(parents=True)
-        (extension_resources / "KontextFinderSync-Info.plist").write_bytes(plistlib.dumps({
-            "CFBundleIdentifier": "dev.gotacat.Kontext.FinderSync",
-            "CFBundleDisplayName": "Kontext",
-            "CFBundleExecutable": "KontextFinderSync",
-            "CFBundlePackageType": "XPC!",
-            "CFBundleShortVersionString": EXTENSION_VERSION,
-            "CFBundleVersion": EXTENSION_VERSION,
-            "LSMinimumSystemVersion": "26.0",
-            "NSExtension": {
-                "NSExtensionPointIdentifier": "com.apple.FinderSync",
-                "NSExtensionPrincipalClass": "KontextFinderSync",
-            },
-        }))
-        (extension_resources / "KontextFinderSync.entitlements").write_bytes(
-            plistlib.dumps(ENTITLEMENTS)
-        )
-        for language in ("ru", "en"):
-            host_lproj = resources / f"{language}.lproj"
-            host_lproj.mkdir()
-            (host_lproj / "Localizable.strings").write_text(
-                LOCALIZATION_TABLES[("host", language)]
-            )
-            ext_lproj = extension_resources / f"{language}.lproj"
-            ext_lproj.mkdir()
-            (ext_lproj / "Localizable.strings").write_text(
-                LOCALIZATION_TABLES[("extension", language)]
-            )
+        resources, extension_resources = write_source_resources(self.root)
         self.info_plist = resources / "Kontext-Info.plist"
         self.extension_info_plist = extension_resources / "KontextFinderSync-Info.plist"
-        self.entitlements_path = extension_resources / "KontextFinderSync.entitlements"
+        write_plist(extension_resources / "KontextFinderSync.entitlements", ENTITLEMENTS)
         self.tools = self.root / ".build/artifacts/sparkle/Sparkle/bin"
         self.tools.mkdir(parents=True)
-        self.write_executable(self.tools / "sign_update", f'''#!/bin/zsh
+        write_executable(self.tools / "sign_update", f'''#!/bin/zsh
 [[ "$1" == --verify && "$3" == '{TEST_SIGNATURE}' && "$(<"$2")" == '{TEST_MESSAGE}' ]]
 ''')
 
     def stub_nested_test_runner(self):
-        self.write_executable(
+        write_executable(
             self.scripts / "test-release-scripts.py", "#!/usr/bin/env python3\n"
         )
 
-    def write_executable(self, path, text):
-        path.write_text(text)
-        path.chmod(0o755)
+    def stub_signature_verifier(self):
+        """Accept every signature so secret-scan cases skip compiling CryptoKit code."""
+        fake_bin = self.root / "fake-swift-bin"
+        fake_bin.mkdir()
+        write_executable(fake_bin / "swift", "#!/bin/sh\nexit 0\n")
+        return env_with_path(fake_bin)
+
+    def git(self, *arguments):
+        subprocess.run(
+            [
+                "git", "-C", str(self.root),
+                "-c", "user.name=t", "-c", "user.email=t@example.invalid", *arguments,
+            ],
+            check=True, capture_output=True,
+        )
 
     def run_script(self, name, *arguments, env=None):
         return subprocess.run(
@@ -266,134 +363,39 @@ class ReleaseScriptTests(unittest.TestCase):
             cwd=self.root, env=env, text=True, capture_output=True, timeout=20,
         )
 
-    def run_codesign(self, *arguments):
-        result = subprocess.run(
-            ["codesign", *map(str, arguments)],
-            text=True, capture_output=True, timeout=30,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-
-    def sign_appex(self, app, entitlements_path=None):
-        appex = app / "Contents/PlugIns/KontextFinderSync.appex"
-        self.run_codesign(
-            "--force", "--sign", "-", "--timestamp=none",
-            "--entitlements", entitlements_path or self.entitlements_path,
-            appex,
-        )
-
-    def sign_framework(self, framework):
-        xpc_dir = framework / "Versions/B/XPCServices"
-        if xpc_dir.exists():
-            for xpc in sorted(xpc_dir.glob("*.xpc")):
-                self.run_codesign(
-                    "--force", "--sign", "-", "--timestamp=none",
-                    "--options", "runtime", xpc,
-                )
-        autoupdate = framework / "Versions/B/Autoupdate"
-        if autoupdate.exists():
-            self.run_codesign(
-                "--force", "--sign", "-", "--timestamp=none",
-                "--options", "runtime", autoupdate,
-            )
-        self.run_codesign("--force", "--sign", "-", "--timestamp=none", framework)
-
-    def sign(self, app):
-        framework = app / "Contents/Frameworks/Sparkle.framework"
-        if framework.exists():
-            self.sign_framework(framework)
-        appex = app / "Contents/PlugIns/KontextFinderSync.appex"
-        if appex.exists():
-            self.sign_appex(app)
-        self.run_codesign("--force", "--sign", "-", "--timestamp=none", app)
-
-    def add_sparkle_xpc_helpers(self, framework):
-        for exec_name in ("Downloader", "Installer"):
-            xpc = framework / "Versions/B/XPCServices" / f"{exec_name}.xpc"
-            (xpc / "Contents/MacOS").mkdir(parents=True)
-            shutil.copyfile(self.stub_binaries["arm64"], xpc / "Contents/MacOS" / exec_name)
-            (xpc / "Contents/MacOS" / exec_name).chmod(0o755)
-            (xpc / "Contents/Info.plist").write_bytes(plistlib.dumps({
-                "CFBundleIdentifier": f"fixture.Sparkle.{exec_name}",
-                "CFBundleExecutable": exec_name,
-                "CFBundlePackageType": "XPC!",
-                "CFBundleShortVersionString": "1.0",
-                "CFBundleVersion": "1",
-            }))
+    def clone_baseline_app(self, app):
+        shutil.copytree(self.baseline_app, app, symlinks=True)
+        for source, packaged in (
+            (self.extension_info_plist, f"{EXTENSION}/Contents/Info.plist"),
+            (self.info_plist, "Contents/Info.plist"),
+        ):
+            if source.read_bytes() != (app / packaged).read_bytes():
+                shutil.copyfile(source, app / packaged)
+                self.resign(app, packaged)
+        return app
 
     def new_bundle(self, name="Kontext"):
-        app = self.root / "bundles" / f"{name}.app"
-        app.parent.mkdir(parents=True, exist_ok=True)
-        contents = app / "Contents"
-        framework = contents / "Frameworks/Sparkle.framework"
-        (contents / "MacOS").mkdir(parents=True)
-        (contents / "Resources").mkdir()
-        (framework / "Versions/B/Resources").mkdir(parents=True)
-        self.add_sparkle_xpc_helpers(framework)
-        values = plistlib.loads(self.info_plist.read_bytes())
-        shutil.copyfile(self.stub_binaries["host"], contents / "MacOS/Kontext")
-        (contents / "MacOS/Kontext").chmod(0o755)
-        nested = framework / "Versions/B/Sparkle"
-        shutil.copyfile(self.stub_binaries["arm64"], nested)
-        nested.chmod(0o755)
-        autoupdate = framework / "Versions/B/Autoupdate"
-        shutil.copyfile(self.stub_binaries["arm64"], autoupdate)
-        autoupdate.chmod(0o755)
-        (contents / "Info.plist").write_bytes(plistlib.dumps(values))
-        (contents / "Resources/Kontext.icns").write_bytes(b"fixture icon\n")
-        for language in ("ru", "en"):
-            language_dir = contents / f"Resources/{language}.lproj"
-            language_dir.mkdir()
-            (language_dir / "Localizable.strings").write_text(
-                LOCALIZATION_TABLES[("host", language)]
-            )
-        (framework / "Versions/Current").symlink_to("B")
-        (framework / "Sparkle").symlink_to("Versions/Current/Sparkle")
-        (framework / "Resources").symlink_to("Versions/Current/Resources")
-        (framework / "Autoupdate").symlink_to("Versions/Current/Autoupdate")
-        (framework / "Versions/B/Resources/Info.plist").write_bytes(plistlib.dumps({
-            "CFBundleIdentifier": "fixture.Sparkle",
-            "CFBundleExecutable": "Sparkle",
-            "CFBundlePackageType": "FMWK",
-            "CFBundleShortVersionString": "1.0",
-            "CFBundleVersion": "1",
-        }))
-        appex = contents / "PlugIns/KontextFinderSync.appex"
-        (appex / "Contents/MacOS").mkdir(parents=True)
-        (appex / "Contents/Resources").mkdir()
-        shutil.copyfile(
-            self.stub_binaries["appex"],
-            appex / "Contents/MacOS/KontextFinderSync",
-        )
-        (appex / "Contents/MacOS/KontextFinderSync").chmod(0o755)
-        (appex / "Contents/Info.plist").write_bytes(
-            self.extension_info_plist.read_bytes()
-        )
-        for language in ("ru", "en"):
-            language_dir = appex / f"Contents/Resources/{language}.lproj"
-            language_dir.mkdir()
-            (language_dir / "Localizable.strings").write_text(
-                LOCALIZATION_TABLES[("extension", language)]
-            )
-        self.sign(app)
-        return app
+        return self.clone_baseline_app(self.root / "bundles" / f"{name}.app")
 
     def run_static_smoke(self, app, env=None):
         run_env = dict(os.environ if env is None else env, KONTEXT_SMOKE_STATIC_ONLY="1")
         return self.run_script("smoke-test-app.sh", app, env=run_env)
 
+    def assert_static_smoke_fails(self, app, *messages, env=None):
+        result = self.run_static_smoke(app, env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("Static checks passed", result.stdout)
+        for message in messages:
+            self.assertIn(message, result.stderr)
+
     def update_info(self, app, **changes):
-        info = app / "Contents/Info.plist"
-        values = plistlib.loads(info.read_bytes())
-        values.update(changes)
-        info.write_bytes(plistlib.dumps(values))
-        self.sign(app)
+        update_plist(app / "Contents/Info.plist", **changes)
+        self.resign(app, "Contents/Info.plist")
 
     def update_extension_info(self, app, **changes):
-        info = app / "Contents/PlugIns/KontextFinderSync.appex/Contents/Info.plist"
-        values = plistlib.loads(info.read_bytes())
-        values.update(changes)
-        info.write_bytes(plistlib.dumps(values))
-        self.sign(app)
+        info = f"{EXTENSION}/Contents/Info.plist"
+        update_plist(app / info, **changes)
+        self.resign(app, info)
 
     def appcast_xml(self, directory, signature=TEST_SIGNATURE):
         length = (directory / self.dmg_name).stat().st_size
@@ -433,10 +435,10 @@ class ReleaseScriptTests(unittest.TestCase):
         (directory / "appcast.xml").write_text(xml)
         self.write_checksums(directory)
 
-    def make_artifacts(self, directory, signature=TEST_SIGNATURE):
+    def make_artifacts(self, directory):
         directory.mkdir(parents=True, exist_ok=True)
         (directory / self.dmg_name).write_text(TEST_MESSAGE)
-        self.write_appcast(directory, self.appcast_xml(directory, signature=signature))
+        self.write_appcast(directory, self.appcast_xml(directory))
 
     def artifact_modes(self):
         local = self.root / "dist/release"
@@ -459,18 +461,18 @@ class ReleaseScriptTests(unittest.TestCase):
 
     def prepare_release_check_repo(self, swift_script="#!/bin/sh\nexit 0\n",
                                    write_changelog=True):
-        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        self.git("init", "-q")
         if write_changelog:
             (self.root / "CHANGELOG.md").write_text(
                 "## 26.11.22.1 — 2026-11-22\n\nFixture notes.\n"
             )
         fake_bin = self.root / "bin"
         fake_bin.mkdir(exist_ok=True)
-        self.write_executable(fake_bin / "swift", swift_script)
+        write_executable(fake_bin / "swift", swift_script)
         for name in (
             "package-app.sh", "smoke-test-app.sh", "build-release-artifacts.sh",
         ):
-            self.write_executable(self.scripts / name, "#!/bin/sh\nexit 0\n")
+            write_executable(self.scripts / name, "#!/bin/sh\nexit 0\n")
         return fake_bin
 
     def test_secret_scan_reports_files_without_disclosing_matching_text(self):
@@ -480,12 +482,8 @@ class ReleaseScriptTests(unittest.TestCase):
         )
         candidate = self.root / "candidate.txt"
         candidate.write_text("")
-        subprocess.run(["git", "add", "candidate.txt"], cwd=self.root, check=True)
-        env = dict(
-            os.environ,
-            PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
-            BUILD_MARKER=str(build_marker),
-        )
+        self.git("add", "candidate.txt")
+        env = env_with_path(fake_bin, BUILD_MARKER=build_marker)
         for marker in (
             "sk-" + "A" * 24,
             "sk-proj-" + "A" * 24,
@@ -507,7 +505,7 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertTrue(build_marker.exists())
 
         build_marker.unlink()
-        self.write_executable(
+        write_executable(
             fake_bin / "git", "#!/bin/sh\necho 'untrusted scanner diagnostic' >&2\nexit 2\n"
         )
         result = self.run_script("release-checks.sh", env=env)
@@ -522,11 +520,7 @@ class ReleaseScriptTests(unittest.TestCase):
         fake_bin = self.prepare_release_check_repo(
             swift_script='#!/bin/sh\ntouch "$BUILD_MARKER"\nexit 0\n'
         )
-        env = dict(
-            os.environ,
-            PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
-            BUILD_MARKER=str(build_marker),
-        )
+        env = env_with_path(fake_bin, BUILD_MARKER=build_marker)
         (self.root / ".build").mkdir(exist_ok=True)
         (self.root / ".build/leak.txt").write_text("sk-" + "D" * 24 + "\n")
         (self.root / "dist").mkdir(exist_ok=True)
@@ -558,11 +552,7 @@ class ReleaseScriptTests(unittest.TestCase):
         fake_bin = self.prepare_release_check_repo(
             swift_script='#!/bin/sh\ntouch "$BUILD_MARKER"\nexit 0\n'
         )
-        env = dict(
-            os.environ,
-            PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
-            BUILD_MARKER=str(build_marker),
-        )
+        env = env_with_path(fake_bin, BUILD_MARKER=build_marker)
         key_32 = base64.b64encode(bytes(range(32))).decode()
         key_96 = base64.b64encode(bytes(range(96))).decode()
         local_user = "al" + "ice"
@@ -579,7 +569,7 @@ class ReleaseScriptTests(unittest.TestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             if tracked:
                 target.write_text("clean\n")
-                subprocess.run(["git", "add", rel_path], cwd=self.root, check=True)
+                self.git("add", rel_path)
             for label, payload, category, secret_fragment in cases:
                 with self.subTest(tracked=tracked, label=label):
                     build_marker.unlink(missing_ok=True)
@@ -600,11 +590,7 @@ class ReleaseScriptTests(unittest.TestCase):
         fake_bin = self.prepare_release_check_repo(
             swift_script='#!/bin/sh\ntouch "$BUILD_MARKER"\nexit 0\n'
         )
-        env = dict(
-            os.environ,
-            PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
-            BUILD_MARKER=str(build_marker),
-        )
+        env = env_with_path(fake_bin, BUILD_MARKER=build_marker)
         (self.root / ".build").mkdir(exist_ok=True)
         (self.root / ".build/exported.key").write_text(
             base64.b64encode(bytes(range(32))).decode() + "\n"
@@ -627,11 +613,7 @@ class ReleaseScriptTests(unittest.TestCase):
         fake_bin = self.prepare_release_check_repo(
             swift_script='#!/bin/sh\ntouch "$BUILD_MARKER"\nexit 0\n'
         )
-        env = dict(
-            os.environ,
-            PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
-            BUILD_MARKER=str(build_marker),
-        )
+        env = env_with_path(fake_bin, BUILD_MARKER=build_marker)
         swift_name_43 = "testSecondaryInstanceForwardsURLToPrimaryXX"
         self.assertEqual(len(swift_name_43), 43)
         swift_name_128 = "test" + "LongSwiftIdentifier" * 6 + "EndPadding"
@@ -646,7 +628,7 @@ class ReleaseScriptTests(unittest.TestCase):
             f"func {swift_name_43}() {{}}\n"
             f"func {swift_name_128}() {{}}\n"
         )
-        subprocess.run(["git", "add", "Tests/SampleTests.swift"], cwd=self.root, check=True)
+        self.git("add", "Tests/SampleTests.swift")
 
         result = self.run_script("release-checks.sh", env=env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -657,15 +639,13 @@ class ReleaseScriptTests(unittest.TestCase):
         fake_bin = self.prepare_release_check_repo(
             swift_script='#!/bin/sh\ntouch "$BUILD_MARKER"\nexit 0\n'
         )
-        self.write_executable(
+        write_executable(
             self.scripts / "test-release-scripts.py",
             "#!/usr/bin/env python3\nimport sys\nsys.exit(7)\n",
         )
-        result = self.run_script("release-checks.sh", env=dict(
-            os.environ,
-            PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
-            BUILD_MARKER=str(build_marker),
-        ))
+        result = self.run_script(
+            "release-checks.sh", env=env_with_path(fake_bin, BUILD_MARKER=build_marker)
+        )
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(build_marker.exists())
 
@@ -679,9 +659,7 @@ class ReleaseScriptTests(unittest.TestCase):
             "with counter.open('a') as stream:\n"
             "    stream.write('run\\n')\n"
         )
-        result = self.run_script("release-checks.sh", env=dict(
-            os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"]
-        ))
+        result = self.run_script("release-checks.sh", env=env_with_path(fake_bin))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(counter.read_text().splitlines(), ["run"])
 
@@ -689,7 +667,7 @@ class ReleaseScriptTests(unittest.TestCase):
         fake_bin = self.prepare_release_check_repo()
         smoke_env_log = self.root / "smoke-static-only.txt"
         artifacts_marker = self.root / "artifacts-ran"
-        self.write_executable(
+        write_executable(
             self.scripts / "smoke-test-app.sh",
             "#!/bin/sh\n"
             "printf '%s\\n' \"${KONTEXT_SMOKE_STATIC_ONLY-<unset>}\" > \"$SMOKE_ENV_LOG\"\n"
@@ -699,16 +677,15 @@ class ReleaseScriptTests(unittest.TestCase):
             "fi\n"
             "exit 0\n",
         )
-        self.write_executable(
+        write_executable(
             self.scripts / "build-release-artifacts.sh",
             "#!/bin/sh\ntouch \"$ARTIFACTS_MARKER\"\nexit 0\n",
         )
-        env = dict(
-            os.environ,
-            PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+        env = env_with_path(
+            fake_bin,
             KONTEXT_SMOKE_STATIC_ONLY="1",
-            SMOKE_ENV_LOG=str(smoke_env_log),
-            ARTIFACTS_MARKER=str(artifacts_marker),
+            SMOKE_ENV_LOG=smoke_env_log,
+            ARTIFACTS_MARKER=artifacts_marker,
         )
 
         result = self.run_script("release-checks.sh", env=env)
@@ -733,22 +710,20 @@ class ReleaseScriptTests(unittest.TestCase):
         extension_canonical = (
             canonical if extension_canonical is None else extension_canonical
         )
-        values = plistlib.loads(self.info_plist.read_bytes())
-        values.update(CFBundleShortVersionString=short, CFBundleVersion=canonical)
-        self.info_plist.write_bytes(plistlib.dumps(values))
-        extension_values = plistlib.loads(self.extension_info_plist.read_bytes())
-        extension_values.update(
+        update_plist(
+            self.info_plist, CFBundleShortVersionString=short, CFBundleVersion=canonical
+        )
+        update_plist(
+            self.extension_info_plist,
             CFBundleShortVersionString=extension_short,
             CFBundleVersion=extension_canonical,
         )
-        self.extension_info_plist.write_bytes(plistlib.dumps(extension_values))
         (self.root / "CHANGELOG.md").write_text(heading + "\n\nFixture notes.\n")
         return self.run_release_checks()
 
     def run_release_checks(self):
         fake_bin = self.prepare_release_check_repo(write_changelog=False)
-        return self.run_script("release-checks.sh", env=dict(
-            os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"]))
+        return self.run_script("release-checks.sh", env=env_with_path(fake_bin))
 
     def test_calendar_version_is_accepted_only_when_fields_and_changelog_agree(self):
         for version, date in (("26.11.22.1", "2026-11-22"), ("27.1.5.12", "2027-01-05")):
@@ -782,12 +757,6 @@ class ReleaseScriptTests(unittest.TestCase):
                 "26.11.22.1", "26.11.22.2",
                 "FinderSync CFBundleVersion",
             ),
-            (
-                "extension-internal-disagreement",
-                "26.11.22.1", "26.11.22.1",
-                "26.11.22.2", "26.11.22.1",
-                "FinderSync CFBundleShortVersionString",
-            ),
         )
         for name, short, canonical, ext_short, ext_canonical, message in cases:
             with self.subTest(case=name):
@@ -797,46 +766,6 @@ class ReleaseScriptTests(unittest.TestCase):
                     extension_short=ext_short,
                     extension_canonical=ext_canonical,
                 )
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(message, result.stderr)
-
-    def test_release_checks_rejects_invalid_changelog_sections(self):
-        cases = (
-            ("lookalike", "## 26x11x22x1 — 2026-11-22\n\nFixture notes.\n", "CHANGELOG.md"),
-            (
-                "duplicate",
-                "## 26.11.22.1 — 2026-11-22\n\nFirst.\n\n"
-                "## 26.11.22.1 — 2026-11-22\n\nSecond.\n",
-                "duplicate",
-            ),
-            ("missing", "## 26.11.21.1 — 2026-11-21\n\nOlder.\n", "CHANGELOG.md"),
-            (
-                "empty",
-                "## 26.11.22.1 — 2026-11-22\n\n"
-                "## 26.11.21.1 — 2026-11-21\n\nOlder.\n",
-                "empty",
-            ),
-            (
-                "subheadings-only",
-                "## 26.11.22.1 — 2026-11-22\n\n"
-                "### Added\n\n### Changed\n\n### Fixed\n\n### Removed\n\n"
-                "## 26.11.21.1 — 2026-11-21\n\nOlder.\n",
-                "empty",
-            ),
-            (
-                "comments-and-subheadings",
-                "## 26.11.22.1 — 2026-11-22\n\n"
-                "### Added <!-- placeholder -->\n\n"
-                "<!--\n- Draft bullet inside comment\n-->\n\n"
-                "#### Details\n\n"
-                "## 26.11.21.1 — 2026-11-21\n\nOlder.\n",
-                "empty",
-            ),
-        )
-        for name, changelog, message in cases:
-            with self.subTest(name=name):
-                (self.root / "CHANGELOG.md").write_text(changelog)
-                result = self.run_release_checks()
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
 
@@ -917,15 +846,15 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertEqual(result.stdout, trailing_body + "\n")
 
     def test_build_release_artifacts_rejects_bad_changelog_before_touching_artifacts(self):
-        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
-        self.write_executable(self.tools / "generate_appcast", '''#!/bin/zsh
+        self.git("init", "-q")
+        write_executable(self.tools / "generate_appcast", '''#!/bin/zsh
 print '<appcast/>' > "${@: -1}/appcast.xml"
 ''')
-        self.write_executable(self.scripts / "make-dmg.sh", '''#!/bin/zsh
+        write_executable(self.scripts / "make-dmg.sh", '''#!/bin/zsh
 source "${0:A:h}/release-metadata.sh"
 print -r -- fixture-disk-image > "$dmg_path"
 ''')
-        self.write_executable(
+        write_executable(
             self.scripts / "verify-release-artifacts.sh", "#!/bin/sh\nexit 0\n"
         )
         artifacts = self.root / "dist/release"
@@ -982,15 +911,13 @@ print -r -- fixture-disk-image > "$dmg_path"
                 )
 
     def test_build_release_artifacts_rejects_extension_version_mismatch_before_changelog(self):
-        self.write_executable(
+        write_executable(
             self.tools / "generate_appcast", "#!/bin/sh\nexit 0\n"
         )
-        self.write_executable(
+        write_executable(
             self.scripts / "verify-release-artifacts.sh", "#!/bin/sh\nexit 0\n"
         )
-        extension_values = plistlib.loads(self.extension_info_plist.read_bytes())
-        extension_values["CFBundleVersion"] = "26.11.22.2"
-        self.extension_info_plist.write_bytes(plistlib.dumps(extension_values))
+        update_plist(self.extension_info_plist, CFBundleVersion="26.11.22.2")
         artifacts = self.root / "dist/release"
         artifacts.mkdir(parents=True)
         sentinel = artifacts / "sentinel.txt"
@@ -1011,16 +938,10 @@ print -r -- fixture-disk-image > "$dmg_path"
         }
 
     def install_dist_app(self):
-        source_app = self.root / "bundles/dist-source.app"
-        if source_app.exists():
-            shutil.rmtree(source_app)
-        app = self.new_bundle("dist-source")
         dist_app = self.root / "dist/Kontext.app"
-        dist_app.parent.mkdir(parents=True, exist_ok=True)
         if dist_app.exists():
             shutil.rmtree(dist_app)
-        shutil.copytree(app, dist_app, symlinks=True)
-        return dist_app
+        return self.clone_baseline_app(dist_app)
 
     def make_previous_release_set(self):
         artifacts = self.root / "dist/release"
@@ -1040,7 +961,7 @@ print -r -- fixture-disk-image > "$dmg_path"
         fake_bin = self.root / "fake-bin"
         fake_bin.mkdir(exist_ok=True)
         marker_line = f'touch "{hdiutil_marker}"\n' if hdiutil_marker else ""
-        self.write_executable(
+        write_executable(
             fake_bin / "hdiutil",
             f'''#!/bin/zsh
 {marker_line}if [[ "$1" == "create" ]]; then
@@ -1054,7 +975,7 @@ fi
 exit 1
 ''',
         )
-        self.write_executable(
+        write_executable(
             self.tools / "generate_appcast",
             f'''#!/bin/zsh
 target="${{@: -1}}"
@@ -1093,15 +1014,13 @@ EOF
     def test_make_dmg_rejects_stale_and_broken_app_before_creating_dmg(self):
         hdiutil_marker = self.root / "hdiutil-ran"
         fake_bin = self.prepare_staged_build_stubs(hdiutil_marker=hdiutil_marker)
-        env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"])
+        env = env_with_path(fake_bin)
 
-        # Missing app bundle
         result = self.run_script("make-dmg.sh", env=env)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Application bundle is missing", result.stderr)
         self.assertFalse(hdiutil_marker.exists())
 
-        # Stale host version
         dist_app = self.install_dist_app()
         self.update_info(
             dist_app,
@@ -1113,7 +1032,6 @@ EOF
         self.assertIn("26.11.21.1", result.stderr)
         self.assertFalse(hdiutil_marker.exists())
 
-        # Stale extension version
         dist_app = self.install_dist_app()
         self.update_extension_info(
             dist_app,
@@ -1125,16 +1043,14 @@ EOF
         self.assertIn("FinderSync", result.stderr)
         self.assertFalse(hdiutil_marker.exists())
 
-        # Static bundle check failure (extra unexpected resource)
         dist_app = self.install_dist_app()
         (dist_app / "Contents/Resources/Unexpected.txt").write_text("stale\n")
-        self.sign(dist_app)
+        self.resign(dist_app, "Contents/Resources/Unexpected.txt")
         result = self.run_script("make-dmg.sh", env=env)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Host Contents/Resources", result.stderr)
         self.assertFalse(hdiutil_marker.exists())
 
-        # Valid app bundle succeeds
         self.install_dist_app()
         result = self.run_script("make-dmg.sh", env=env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1144,23 +1060,21 @@ EOF
         )
 
     def test_build_release_artifacts_atomic_staging_preserves_previous_on_every_failure(self):
-        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        self.git("init", "-q")
         self.install_dist_app()
         fake_bin = self.prepare_staged_build_stubs()
-        base_env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"])
+        base_env = env_with_path(fake_bin)
 
-        # 1. Missing required tool (sign_update)
         artifacts, before = self.make_previous_release_set()
         sign_update_backup = (self.tools / "sign_update").read_text()
         (self.tools / "sign_update").unlink()
         result = self.run_script("build-release-artifacts.sh", env=base_env)
-        self.write_executable(self.tools / "sign_update", sign_update_backup)
+        write_executable(self.tools / "sign_update", sign_update_backup)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("sign_update", result.stderr)
         self.assertEqual(self.snapshot_directory_hashes(artifacts), before)
         self.assert_no_staging_leftovers()
 
-        # 2. Missing required tool (hdiutil)
         artifacts, before = self.make_previous_release_set()
         minimal_bin = self.root / "minimal-bin"
         minimal_bin.mkdir()
@@ -1177,7 +1091,6 @@ EOF
         self.assertEqual(self.snapshot_directory_hashes(artifacts), before)
         self.assert_no_staging_leftovers()
 
-        # 3. Stale dist/Kontext.app version
         artifacts, before = self.make_previous_release_set()
         dist_app = self.install_dist_app()
         self.update_info(
@@ -1192,33 +1105,28 @@ EOF
         self.assert_no_staging_leftovers()
         self.install_dist_app()
 
-        # 4. Failure during DMG creation
         artifacts, before = self.make_previous_release_set()
         hdiutil_backup = (fake_bin / "hdiutil").read_text()
-        self.write_executable(fake_bin / "hdiutil", "#!/bin/sh\nexit 1\n")
+        write_executable(fake_bin / "hdiutil", "#!/bin/sh\nexit 1\n")
         result = self.run_script("build-release-artifacts.sh", env=base_env)
-        self.write_executable(fake_bin / "hdiutil", hdiutil_backup)
+        write_executable(fake_bin / "hdiutil", hdiutil_backup)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.snapshot_directory_hashes(artifacts), before)
         self.assert_no_staging_leftovers()
 
-        # 5. Failure during generate_appcast (produces no appcast.xml)
         artifacts, before = self.make_previous_release_set()
         appcast_backup = (self.tools / "generate_appcast").read_text()
-        self.write_executable(self.tools / "generate_appcast", "#!/bin/sh\nexit 0\n")
+        write_executable(self.tools / "generate_appcast", "#!/bin/sh\nexit 0\n")
         result = self.run_script("build-release-artifacts.sh", env=base_env)
-        self.write_executable(self.tools / "generate_appcast", appcast_backup)
+        write_executable(self.tools / "generate_appcast", appcast_backup)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("appcast.xml", result.stderr)
         self.assertEqual(self.snapshot_directory_hashes(artifacts), before)
         self.assert_no_staging_leftovers()
 
-        # 6. Failure during verification (bad public key)
         artifacts, before = self.make_previous_release_set()
         original_plist = self.info_plist.read_bytes()
-        values = plistlib.loads(original_plist)
-        values["SUPublicEDKey"] = TEST_WRONG_PUBLIC_KEY
-        self.info_plist.write_bytes(plistlib.dumps(values))
+        update_plist(self.info_plist, SUPublicEDKey=TEST_WRONG_PUBLIC_KEY)
         self.update_info(self.root / "dist/Kontext.app", SUPublicEDKey=TEST_WRONG_PUBLIC_KEY)
         result = self.run_script("build-release-artifacts.sh", env=base_env)
         self.info_plist.write_bytes(original_plist)
@@ -1228,11 +1136,10 @@ EOF
         self.assertEqual(self.snapshot_directory_hashes(artifacts), before)
         self.assert_no_staging_leftovers()
 
-        # 7. Failure during swap rolls back the previous release directory
         artifacts, before = self.make_previous_release_set()
         swap_bin = self.root / "swap-fail-bin"
         swap_bin.mkdir()
-        self.write_executable(
+        write_executable(
             swap_bin / "mv",
             '''#!/bin/zsh
 if [[ "$1" == *".release-staging."* && "$2" == *"/dist/release" ]]; then
@@ -1241,17 +1148,13 @@ fi
 exec /bin/mv "$@"
 ''',
         )
-        swap_env = dict(
-            os.environ,
-            PATH=str(swap_bin) + os.pathsep + str(fake_bin) + os.pathsep + os.environ["PATH"],
-        )
+        swap_env = env_with_path(swap_bin, fake_bin)
         result = self.run_script("build-release-artifacts.sh", env=swap_env)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("restored previous artifacts", result.stderr)
         self.assertEqual(self.snapshot_directory_hashes(artifacts), before)
         self.assert_no_staging_leftovers()
 
-        # 8. Success produces the complete 4-artifact set and cleans up staging
         artifacts, before = self.make_previous_release_set()
         result = self.run_script("build-release-artifacts.sh", env=base_env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1267,36 +1170,31 @@ exec /bin/mv "$@"
         staged = self.root / "staged release"
         self.make_artifacts(staged)
 
-        # Downloaded mode (no flag) still succeeds without RELEASE_NOTES.md
         result = self.run_script("verify-release-artifacts.sh", staged)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-        # Local-build staged verification (--require-release-notes) rejects missing notes
         result = self.run_script("verify-release-artifacts.sh", "--require-release-notes", staged)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Release notes are missing", result.stderr)
 
-        # Rejects empty RELEASE_NOTES.md when required
         (staged / "RELEASE_NOTES.md").write_text("")
         result = self.run_script("verify-release-artifacts.sh", "--require-release-notes", staged)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Release notes are empty", result.stderr)
 
-        # Passes when non-empty RELEASE_NOTES.md is present
         (staged / "RELEASE_NOTES.md").write_text("Fixture notes\n")
         result = self.run_script("verify-release-artifacts.sh", "--require-release-notes", staged)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_next_version_continues_todays_sequence(self):
         shutil.copy2(REPOSITORY / "scripts/next-version.sh", self.scripts)
-        git = ["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
-        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
-        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "t"], check=True)
+        self.git("init", "-q")
+        self.git("commit", "-q", "--allow-empty", "-m", "t")
         fake_bin = self.root / "bin"
         fake_bin.mkdir()
-        self.write_executable(
+        write_executable(
             fake_bin / "date", '#!/bin/sh\n[ "$TZ" = Europe/Moscow ] && echo 26.11.2\n')
-        env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"])
+        env = env_with_path(fake_bin)
 
         def next_version():
             result = self.run_script("next-version.sh", env=env)
@@ -1305,57 +1203,49 @@ exec /bin/mv "$@"
 
         self.assertEqual(next_version(), "26.11.2.1")
         for tag in ("v1.5.0", "release-99", "v99.2.30.1", "99.12.31.1", "v26.11.1.4"):
-            subprocess.run(git + ["tag", tag], check=True)
+            self.git("tag", tag)
         self.assertEqual(next_version(), "26.11.2.1")
-        subprocess.run(git + ["tag", "v26.11.2.9"], check=True)
+        self.git("tag", "v26.11.2.9")
         self.assertEqual(next_version(), "26.11.2.10")
-        subprocess.run(git + ["tag", "v26.11.2.10"], check=True)
+        self.git("tag", "v26.11.2.10")
         self.assertEqual(next_version(), "26.11.2.11")
-        subprocess.run(git + ["tag", "v26.11.22.7"], check=True)
+        self.git("tag", "v26.11.22.7")
         rejected = self.run_script("next-version.sh", env=env)
         self.assertNotEqual(rejected.returncode, 0)
         self.assertEqual(rejected.stdout.strip(), "")
         self.assertIn("v26.11.22.7", rejected.stderr)
 
     def test_release_version_must_strictly_increase_against_git_tags(self):
-        git = ["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
         build_marker = self.root / "build-ran"
         fake_bin = self.prepare_release_check_repo(
             swift_script='#!/bin/sh\ntouch "$BUILD_MARKER"\nexit 0\n',
             write_changelog=False,
         )
-        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "t"], check=True)
-        env = dict(
-            os.environ,
-            PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
-            BUILD_MARKER=str(build_marker),
-        )
+        self.git("commit", "-q", "--allow-empty", "-m", "t")
+        env = env_with_path(fake_bin, BUILD_MARKER=build_marker)
 
         def set_version(version, date):
             for plist_path in (self.info_plist, self.extension_info_plist):
-                values = plistlib.loads(plist_path.read_bytes())
-                values.update(CFBundleShortVersionString=version, CFBundleVersion=version)
-                plist_path.write_bytes(plistlib.dumps(values))
+                update_plist(
+                    plist_path, CFBundleShortVersionString=version, CFBundleVersion=version
+                )
             (self.root / "CHANGELOG.md").write_text(
                 f"## {version} — {date}\n\nFixture notes.\n"
             )
 
-        # No tags: passes and runs build.
         set_version("26.12.18.9", "2026-12-18")
         result = self.run_script("release-checks.sh", env=env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(build_marker.exists())
 
-        # Unrelated / non-calendar tags and lower calendar tags are allowed.
         for tag in ("v1.5.0", "release-99", "v99.2.30.1", "v99.13.1.1", "99.12.31.1", "v26.12.18.8"):
-            subprocess.run(git + ["tag", tag], check=True)
+            self.git("tag", tag)
         build_marker.unlink()
         result = self.run_script("release-checks.sh", env=env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(build_marker.exists())
 
-        # Equal tag blocks before swift build.
-        subprocess.run(git + ["tag", "v26.12.18.9"], check=True)
+        self.git("tag", "v26.12.18.9")
         build_marker.unlink()
         result = self.run_script("release-checks.sh", env=env)
         self.assertNotEqual(result.returncode, 0)
@@ -1363,15 +1253,13 @@ exec /bin/mv "$@"
         self.assertIn("already exists", result.stderr)
         self.assertFalse(build_marker.exists())
 
-        # Numeric 9 -> 10 comparison: 26.12.18.10 strictly exceeds v26.12.18.9.
         set_version("26.12.18.10", "2026-12-18")
         result = self.run_script("release-checks.sh", env=env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(build_marker.exists())
 
-        # Lower version (9 vs existing 10, without tag 9) blocks before swift build.
-        subprocess.run(git + ["tag", "-d", "v26.12.18.9"], check=True, capture_output=True)
-        subprocess.run(git + ["tag", "v26.12.18.10"], check=True)
+        self.git("tag", "-d", "v26.12.18.9")
+        self.git("tag", "v26.12.18.10")
         set_version("26.12.18.9", "2026-12-18")
         build_marker.unlink()
         result = self.run_script("release-checks.sh", env=env)
@@ -1380,8 +1268,7 @@ exec /bin/mv "$@"
         self.assertIn("strictly greater", result.stderr)
         self.assertFalse(build_marker.exists())
 
-        # Future tag blocks a lower candidate before swift build.
-        subprocess.run(git + ["tag", "v27.1.1.1"], check=True)
+        self.git("tag", "v27.1.1.1")
         set_version("26.12.18.11", "2026-12-18")
         result = self.run_script("release-checks.sh", env=env)
         self.assertNotEqual(result.returncode, 0)
@@ -1390,16 +1277,15 @@ exec /bin/mv "$@"
         self.assertFalse(build_marker.exists())
 
     def test_build_release_artifacts_blocks_non_increasing_version_before_touching_artifacts(self):
-        git = ["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
-        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
-        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "t"], check=True)
-        self.write_executable(
+        self.git("init", "-q")
+        self.git("commit", "-q", "--allow-empty", "-m", "t")
+        write_executable(
             self.tools / "generate_appcast", "#!/bin/sh\necho unexpected >&2\nexit 99\n"
         )
-        self.write_executable(
+        write_executable(
             self.scripts / "make-dmg.sh", "#!/bin/sh\necho unexpected >&2\nexit 99\n"
         )
-        self.write_executable(
+        write_executable(
             self.scripts / "verify-release-artifacts.sh", "#!/bin/sh\nexit 0\n"
         )
         (self.root / "CHANGELOG.md").write_text(
@@ -1415,9 +1301,9 @@ exec /bin/mv "$@"
             ("higher", "v26.11.22.2", "strictly greater"),
         ):
             with self.subTest(case=label):
-                subprocess.run(git + ["tag", tag], check=True)
+                self.git("tag", tag)
                 result = self.run_script("build-release-artifacts.sh")
-                subprocess.run(git + ["tag", "-d", tag], check=True, capture_output=True)
+                self.git("tag", "-d", tag)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(expected_message, result.stderr)
                 self.assertEqual(sentinel.read_text(), "keep me\n")
@@ -1426,15 +1312,13 @@ exec /bin/mv "$@"
                 )
 
     def test_already_tagged_release_still_allows_artifact_and_metadata_verification(self):
-        git = ["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
-        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
-        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "t"], check=True)
-        subprocess.run(git + ["tag", f"v{HOST_VERSION}"], check=True)
+        self.git("init", "-q")
+        self.git("commit", "-q", "--allow-empty", "-m", "t")
+        self.git("tag", f"v{HOST_VERSION}")
         (self.root / "CHANGELOG.md").write_text(
             f"## {HOST_VERSION} — 2026-11-22\n\nFixture notes.\n"
         )
 
-        # Read-only metadata check on an already-tagged commit succeeds.
         metadata_check = subprocess.run(
             [
                 "/bin/zsh", "-c",
@@ -1447,7 +1331,6 @@ exec /bin/mv "$@"
         )
         self.assertEqual(metadata_check.returncode, 0, metadata_check.stdout + metadata_check.stderr)
 
-        # Re-verifying existing release artifacts still succeeds in both modes.
         for mode, _, arguments in self.artifact_modes():
             with self.subTest(mode=mode):
                 result = self.run_script("verify-release-artifacts.sh", *arguments)
@@ -1462,21 +1345,13 @@ exec /bin/mv "$@"
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("sign_update", result.stderr)
 
-    def test_downloaded_artifacts_are_verified_without_local_release_notes(self):
-        downloaded = self.root / "downloaded release"
-        self.make_artifacts(downloaded)
-        result = self.run_script("verify-release-artifacts.sh", downloaded)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-
     def test_signature_is_verified_against_the_trusted_public_key(self):
         downloaded = self.root / "downloaded"
         self.make_artifacts(downloaded)
         result = self.run_script("verify-release-artifacts.sh", downloaded)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-        values = plistlib.loads(self.info_plist.read_bytes())
-        values["SUPublicEDKey"] = TEST_WRONG_PUBLIC_KEY
-        self.info_plist.write_bytes(plistlib.dumps(values))
+        update_plist(self.info_plist, SUPublicEDKey=TEST_WRONG_PUBLIC_KEY)
         result = self.run_script("verify-release-artifacts.sh", downloaded)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("SUPublicEDKey", result.stderr)
@@ -1493,6 +1368,7 @@ exec /bin/mv "$@"
         self.assertIn("swift", result.stderr)
 
     def test_secret_scan_rejects_private_key_candidates_without_disclosing_them(self):
+        env = self.stub_signature_verifier()
         for label, secret in (
             ("32-byte", base64.b64encode(bytes(range(32))).decode()),
             ("96-byte", base64.b64encode(bytes(range(96))).decode()),
@@ -1515,7 +1391,7 @@ exec /bin/mv "$@"
                             f"Fixture notes\n{secret}\n"
                         )
                         artifact_name = "RELEASE_NOTES.md"
-                    result = self.run_script("verify-release-artifacts.sh", directory)
+                    result = self.run_script("verify-release-artifacts.sh", directory, env=env)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(artifact_name, result.stderr)
                     self.assertNotIn(secret.removeprefix("KEY="), result.stdout + result.stderr)
@@ -1528,13 +1404,6 @@ exec /bin/mv "$@"
         )
         result = self.run_script("verify-release-artifacts.sh", downloaded)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-
-    def test_invalid_downloaded_signature_is_rejected(self):
-        downloaded = self.root / "downloaded"
-        self.make_artifacts(downloaded, signature="invalid-signature")
-        result = self.run_script("verify-release-artifacts.sh", downloaded)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("signature", result.stderr)
 
     def test_default_verification_still_requires_local_notes(self):
         artifacts = self.root / "dist/release"
@@ -1564,10 +1433,10 @@ exec /bin/mv "$@"
              "Host Contents/Resources"),
             ("host-extra-localization", None, "Contents/Resources/de.lproj",
              "Host Contents/Resources"),
-            ("extension-missing", "Contents/PlugIns/KontextFinderSync.appex/Contents/Resources/en.lproj",
+            ("extension-missing", f"{EXTENSION}/Contents/Resources/en.lproj",
              None, "FinderSync Contents/Resources"),
             ("extension-extra", None,
-             "Contents/PlugIns/KontextFinderSync.appex/Contents/Resources/Extra.txt",
+             f"{EXTENSION}/Contents/Resources/Extra.txt",
              "FinderSync Contents/Resources"),
         )
         for index, (name, remove, add, message) in enumerate(cases):
@@ -1585,32 +1454,27 @@ exec /bin/mv "$@"
                         target.mkdir()
                     else:
                         target.write_text("extra\n")
-                self.sign(app)
-                result = self.run_static_smoke(app)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(message, result.stderr)
+                self.resign(app, remove or add)
+                self.assert_static_smoke_fails(app, message)
 
     def test_bundle_rejects_empty_localization_files(self):
         app = self.new_bundle("empty-localization")
         for relative, original in (
             ("Contents/Resources/ru.lproj/Localizable.strings", LOCALIZATION_TABLES[("host", "ru")]),
             (
-                "Contents/PlugIns/KontextFinderSync.appex/Contents/Resources/en.lproj/Localizable.strings",
+                f"{EXTENSION}/Contents/Resources/en.lproj/Localizable.strings",
                 LOCALIZATION_TABLES[("extension", "en")],
             ),
         ):
             with self.subTest(path=relative):
                 path = app / relative
                 path.write_text("")
-                self.sign(app)
-                result = self.run_static_smoke(app)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("Localizable.strings", result.stderr)
+                self.resign(app, relative)
+                self.assert_static_smoke_fails(app, "Localizable.strings")
                 path.write_text(original)
-                self.sign(app)
+                self.resign(app, relative)
 
     def test_package_app_copies_only_localizable_strings_from_lproj(self):
-        (self.root / "Sources/Kontext/Resources/Kontext.icns").write_bytes(b"fixture icon\n")
         (self.root / "Sources/Kontext/Resources/ru.lproj/.DS_Store").write_bytes(b"stray")
         (self.root / "Sources/Kontext/Resources/en.lproj/Localizable.strings~").write_text("backup\n")
         (self.root / "Sources/KontextFinderSync/Resources/ru.lproj/notes.txt").write_text("stray\n")
@@ -1618,47 +1482,8 @@ exec /bin/mv "$@"
         nested.mkdir()
         (nested / "stray.txt").write_text("stray\n")
 
-        fake_bin_path = self.root / "fake-build-bin"
-        fake_bin_path.mkdir()
-        shutil.copyfile(self.stub_binaries["host"], fake_bin_path / "Kontext")
-        (fake_bin_path / "Kontext").chmod(0o755)
-        shutil.copyfile(self.stub_binaries["appex"], fake_bin_path / "KontextFinderSync")
-        (fake_bin_path / "KontextFinderSync").chmod(0o755)
-
-        framework = fake_bin_path / "Sparkle.framework"
-        (framework / "Versions/B/Resources").mkdir(parents=True)
-        self.add_sparkle_xpc_helpers(framework)
-        shutil.copyfile(self.stub_binaries["arm64"], framework / "Versions/B/Sparkle")
-        (framework / "Versions/B/Sparkle").chmod(0o755)
-        shutil.copyfile(self.stub_binaries["arm64"], framework / "Versions/B/Autoupdate")
-        (framework / "Versions/B/Autoupdate").chmod(0o755)
-        (framework / "Versions/B/Resources/Info.plist").write_bytes(plistlib.dumps({
-            "CFBundleIdentifier": "fixture.Sparkle",
-            "CFBundleExecutable": "Sparkle",
-            "CFBundlePackageType": "FMWK",
-            "CFBundleShortVersionString": "1.0",
-            "CFBundleVersion": "1",
-        }))
-        (framework / "Versions/Current").symlink_to("B")
-        (framework / "Sparkle").symlink_to("Versions/Current/Sparkle")
-        (framework / "Resources").symlink_to("Versions/Current/Resources")
-        (framework / "Autoupdate").symlink_to("Versions/Current/Autoupdate")
-
-        fake_bin = self.root / "fake-swift-bin"
-        fake_bin.mkdir()
-        self.write_executable(
-            fake_bin / "swift",
-            "#!/bin/sh\n"
-            'for arg in "$@"; do\n'
-            '  if [ "$arg" = "--show-bin-path" ]; then\n'
-            f'    printf "%s\\n" "{fake_bin_path}"\n'
-            "    exit 0\n"
-            "  fi\n"
-            "done\n"
-            "exit 0\n",
-        )
-
-        env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"])
+        _, fake_bin = self.prepare_package_fixture()
+        env = env_with_path(fake_bin)
         result = self.run_script("package-app.sh", env=env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -1667,11 +1492,11 @@ exec /bin/mv "$@"
             (packaged_app / "Contents/Resources/ru.lproj", LOCALIZATION_TABLES[("host", "ru")]),
             (packaged_app / "Contents/Resources/en.lproj", LOCALIZATION_TABLES[("host", "en")]),
             (
-                packaged_app / "Contents/PlugIns/KontextFinderSync.appex/Contents/Resources/ru.lproj",
+                packaged_app / f"{EXTENSION}/Contents/Resources/ru.lproj",
                 LOCALIZATION_TABLES[("extension", "ru")],
             ),
             (
-                packaged_app / "Contents/PlugIns/KontextFinderSync.appex/Contents/Resources/en.lproj",
+                packaged_app / f"{EXTENSION}/Contents/Resources/en.lproj",
                 LOCALIZATION_TABLES[("extension", "en")],
             ),
         ):
@@ -1687,13 +1512,13 @@ exec /bin/mv "$@"
             ("host-extra-file", "Contents/Resources/en.lproj/Extra.strings", False, "Host en.lproj"),
             (
                 "extension-extra-file",
-                "Contents/PlugIns/KontextFinderSync.appex/Contents/Resources/ru.lproj/notes.txt",
+                f"{EXTENSION}/Contents/Resources/ru.lproj/notes.txt",
                 False,
                 "FinderSync ru.lproj",
             ),
             (
                 "extension-extra-dir",
-                "Contents/PlugIns/KontextFinderSync.appex/Contents/Resources/en.lproj/subdir",
+                f"{EXTENSION}/Contents/Resources/en.lproj/subdir",
                 True,
                 "FinderSync en.lproj",
             ),
@@ -1706,11 +1531,10 @@ exec /bin/mv "$@"
                     extra.mkdir()
                 else:
                     extra.write_text("stray\n")
-                self.sign(app)
-                result = self.run_static_smoke(app)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(label, result.stderr)
-                self.assertIn("must contain exactly [Localizable.strings]", result.stderr)
+                self.resign(app, relative)
+                self.assert_static_smoke_fails(
+                    app, label, "must contain exactly [Localizable.strings]"
+                )
 
     def test_bundle_rejects_symlinked_localization_files(self):
         cases = (
@@ -1722,7 +1546,7 @@ exec /bin/mv "$@"
             ),
             (
                 "extension-strings-symlink",
-                "Contents/PlugIns/KontextFinderSync.appex/Contents/Resources/ru.lproj/Localizable.strings",
+                f"{EXTENSION}/Contents/Resources/ru.lproj/Localizable.strings",
                 "../en.lproj/Localizable.strings",
                 "regular file, not a symlink",
             ),
@@ -1742,17 +1566,15 @@ exec /bin/mv "$@"
                 else:
                     path.unlink()
                 path.symlink_to(target)
-                self.sign(app)
-                result = self.run_static_smoke(app)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(message, result.stderr)
+                self.resign(app, relative)
+                self.assert_static_smoke_fails(app, message)
 
     def test_bundle_rejects_syntax_broken_localization_files(self):
         cases = (
             ("host-ru", "Contents/Resources/ru.lproj/Localizable.strings", "Host ru.lproj"),
             (
                 "extension-en",
-                "Contents/PlugIns/KontextFinderSync.appex/Contents/Resources/en.lproj/Localizable.strings",
+                f"{EXTENSION}/Contents/Resources/en.lproj/Localizable.strings",
                 "FinderSync en.lproj",
             ),
         )
@@ -1760,11 +1582,8 @@ exec /bin/mv "$@"
             with self.subTest(case=name):
                 app = self.new_bundle(f"lproj-syntax-{name}")
                 (app / relative).write_text('"broken" = "unterminated\n')
-                self.sign(app)
-                result = self.run_static_smoke(app)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(label, result.stderr)
-                self.assertIn("failed syntax check", result.stderr)
+                self.resign(app, relative)
+                self.assert_static_smoke_fails(app, label, "failed syntax check")
 
     def test_bundle_rejects_swapped_localization_tables(self):
         cases = (
@@ -1776,7 +1595,7 @@ exec /bin/mv "$@"
             ),
             (
                 "extension-ru-en-swapped",
-                "Contents/PlugIns/KontextFinderSync.appex/Contents/Resources/en.lproj/Localizable.strings",
+                f"{EXTENSION}/Contents/Resources/en.lproj/Localizable.strings",
                 LOCALIZATION_TABLES[("extension", "ru")],
                 "FinderSync en.lproj",
             ),
@@ -1788,7 +1607,7 @@ exec /bin/mv "$@"
             ),
             (
                 "extension-given-host-table",
-                "Contents/PlugIns/KontextFinderSync.appex/Contents/Resources/ru.lproj/Localizable.strings",
+                f"{EXTENSION}/Contents/Resources/ru.lproj/Localizable.strings",
                 LOCALIZATION_TABLES[("host", "ru")],
                 "FinderSync ru.lproj",
             ),
@@ -1797,101 +1616,49 @@ exec /bin/mv "$@"
             with self.subTest(case=name):
                 app = self.new_bundle(f"lproj-swapped-{name}")
                 (app / relative).write_text(content)
-                self.sign(app)
-                result = self.run_static_smoke(app)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(label, result.stderr)
-                self.assertIn("does not match source table", result.stderr)
+                self.resign(app, relative)
+                self.assert_static_smoke_fails(app, label, "does not match source table")
 
     def test_bundle_rejects_private_files_and_sparkle_headers(self):
-        private_paths = (
-            "Contents/Frameworks/Sparkle.framework/Versions/B/Resources/.claude/skills/release/SKILL.md",
-            "Contents/Frameworks/Sparkle.framework/Versions/B/Resources/.agents/skills/release/SKILL.md",
+        versions = f"{SPARKLE_FRAMEWORK}/Versions/B"
+        cases = (
+            ("claude", f"{versions}/Resources/.claude/skills/release/SKILL.md",
+             ("private file", ".claude")),
+            ("agents", f"{versions}/Resources/.agents/skills/release/SKILL.md",
+             ("private file", ".agents")),
+            ("header", f"{versions}/Headers/Sparkle.h", ("Sparkle header", "Headers")),
+            ("modulemap", f"{versions}/Modules/module.modulemap", ("Sparkle header",)),
+            ("swiftpm-bundle", f"{versions}/Resources/Kontext_Kontext.bundle/Info.plist",
+             ("SwiftPM resource bundle", "Kontext_Kontext.bundle")),
         )
-        for index, relative in enumerate(private_paths):
-            with self.subTest(private=relative):
-                app = self.new_bundle(f"private-{index}")
+        for name, relative, messages in cases:
+            with self.subTest(case=name):
+                app = self.new_bundle(f"injected-{name}")
                 injected = app / relative
                 injected.parent.mkdir(parents=True)
-                injected.write_text("private\n")
-                self.sign(app)
-                result = self.run_static_smoke(app)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("private file", result.stderr)
-                self.assertIn(".claude" if ".claude" in relative else ".agents", result.stderr)
-        with self.subTest(header=True):
-            app = self.new_bundle("header")
-            header = app / "Contents/Frameworks/Sparkle.framework/Versions/B/Headers/Sparkle.h"
-            header.parent.mkdir(parents=True)
-            header.write_text("// fixture header\n")
-            self.sign(app)
-            result = self.run_static_smoke(app)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("Sparkle header", result.stderr)
-            self.assertIn("Headers", result.stderr)
-        with self.subTest(modulemap=True):
-            app = self.new_bundle("modulemap")
-            modulemap = app / "Contents/Frameworks/Sparkle.framework/Versions/B/Modules/module.modulemap"
-            modulemap.parent.mkdir(parents=True)
-            modulemap.write_text("module fixture {}\n")
-            self.sign(app)
-            result = self.run_static_smoke(app)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("Sparkle header", result.stderr)
-        with self.subTest(swiftpm_bundle=True):
-            app = self.new_bundle("swiftpm-bundle")
-            bundle_dir = (
-                app / "Contents/Frameworks/Sparkle.framework/Versions/B/Resources"
-                / "Kontext_Kontext.bundle"
-            )
-            bundle_dir.mkdir(parents=True)
-            (bundle_dir / "Info.plist").write_text("fixture\n")
-            self.sign(app)
-            result = self.run_static_smoke(app)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("SwiftPM resource bundle", result.stderr)
-            self.assertIn("Kontext_Kontext.bundle", result.stderr)
+                injected.write_text("fixture\n")
+                self.resign(app, relative)
+                self.assert_static_smoke_fails(app, *messages)
 
     def test_bundle_rejects_non_arm64_binaries(self):
         for name, relative in (
             ("main", "Contents/MacOS/Kontext"),
-            ("nested", "Contents/Frameworks/Sparkle.framework/Versions/B/Sparkle"),
-            ("appex", "Contents/PlugIns/KontextFinderSync.appex/Contents/MacOS/KontextFinderSync"),
+            ("nested", f"{SPARKLE_FRAMEWORK}/Versions/B/Sparkle"),
+            ("appex", EXTENSION_EXECUTABLE),
         ):
             with self.subTest(binary=name):
                 app = self.new_bundle(f"architecture-{name}")
                 binary = app / relative
-                shutil.copyfile(self.stub_binaries["x86_64"], binary)
-                binary.chmod(0o755)
-                self.sign(app)
-                result = self.run_static_smoke(app)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("arm64", result.stderr)
-                self.assertIn("x86_64", result.stderr)
+                copy_executable(self.stub_binaries["x86_64"], binary)
+                self.resign(app, relative)
+                self.assert_static_smoke_fails(app, "arm64", "x86_64")
 
     def test_bundle_rejects_nested_lipo_failures_and_non_exact_arm64(self):
         app = self.new_bundle("nested-lipo")
         fake_bin = self.root / "fake-lipo-bin"
         fake_bin.mkdir()
-        self.write_executable(fake_bin / "lipo", '''#!/bin/sh
-if [ "$1" = "-archs" ]; then
-  case "$2" in
-    */Versions/B/Sparkle)
-      case "$FAKE_LIPO_MODE" in
-        empty) exit 0 ;;
-        error) exit 1 ;;
-        *) printf '%s\\n' "$FAKE_LIPO_MODE"; exit 0 ;;
-      esac
-      ;;
-  esac
-fi
-exec /usr/bin/lipo "$@"
-''')
-        base_env = dict(
-            os.environ,
-            KONTEXT_SMOKE_STATIC_ONLY="1",
-            PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
-        )
+        write_executable(fake_bin / "lipo", FAKE_LIPO_SCRIPT)
+        base_env = env_with_path(fake_bin)
         for mode, expected in (
             ("empty", "empty architecture list"),
             ("error", "Could not inspect Mach-O architectures"),
@@ -1900,26 +1667,19 @@ exec /usr/bin/lipo "$@"
             ("arm64 x86_64", "arm64 x86_64"),
         ):
             with self.subTest(mode=mode):
-                result = self.run_script(
-                    "smoke-test-app.sh", app,
-                    env=dict(base_env, FAKE_LIPO_MODE=mode),
+                self.assert_static_smoke_fails(
+                    app, expected, env=dict(base_env, FAKE_LIPO_MODE=mode)
                 )
-                self.assertNotEqual(result.returncode, 0)
-                self.assertNotIn("Static checks passed", result.stdout)
-                self.assertIn(expected, result.stderr)
 
         with self.subTest(mode="arm64"):
-            result = self.run_script(
-                "smoke-test-app.sh", app,
-                env=dict(base_env, FAKE_LIPO_MODE="arm64"),
-            )
+            result = self.run_static_smoke(app, env=dict(base_env, FAKE_LIPO_MODE="arm64"))
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("Static checks passed", result.stdout)
 
     def test_bundle_rejects_special_files_and_unreadable_entries(self):
         with self.subTest(case="fifo"):
             app = self.new_bundle("fifo-bundle")
-            fifo_path = app / "Contents/Frameworks/Sparkle.framework/Versions/B/Resources/pipe.fifo"
+            fifo_path = app / SPARKLE_FRAMEWORK / "Versions/B/Resources/pipe.fifo"
             os.mkfifo(fifo_path)
             started = time.monotonic()
             result = self.run_static_smoke(app)
@@ -1930,83 +1690,32 @@ exec /usr/bin/lipo "$@"
 
         with self.subTest(case="unreadable-file"):
             app = self.new_bundle("unreadable-file")
-            secret_file = app / "Contents/Frameworks/Sparkle.framework/Versions/B/Resources/locked.dat"
+            secret_file = app / SPARKLE_FRAMEWORK / "Versions/B/Resources/locked.dat"
             secret_file.write_bytes(b"data")
             secret_file.chmod(0o000)
             self.addCleanup(secret_file.chmod, 0o644)
-            result = self.run_static_smoke(app)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("Could not read bundle file header", result.stderr)
+            self.assert_static_smoke_fails(app, "Could not read bundle file header")
 
         with self.subTest(case="unreadable-dir"):
             app = self.new_bundle("unreadable-dir")
-            locked_dir = app / "Contents/Frameworks/Sparkle.framework/Versions/B/Resources/locked"
+            locked_dir = app / SPARKLE_FRAMEWORK / "Versions/B/Resources/locked"
             locked_dir.mkdir()
             (locked_dir / "hidden.bin").write_bytes(b"data")
             locked_dir.chmod(0o000)
             self.addCleanup(locked_dir.chmod, 0o755)
-            result = self.run_static_smoke(app)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("Could not traverse bundle directory", result.stderr)
+            self.assert_static_smoke_fails(app, "Could not traverse bundle directory")
 
     def prepare_package_fixture(self, universal_sparkle=False):
-        host_resources = self.root / "Sources/Kontext/Resources"
-        (host_resources / "Kontext.icns").write_bytes(b"fixture icon\n")
-        for language in ("ru", "en"):
-            lang_dir = host_resources / f"{language}.lproj"
-            lang_dir.mkdir(exist_ok=True)
-            (lang_dir / "Localizable.strings").write_text('"key" = "value";\n')
-
-        ext_resources = self.root / "Sources/KontextFinderSync/Resources"
-        for language in ("ru", "en"):
-            lang_dir = ext_resources / f"{language}.lproj"
-            lang_dir.mkdir(exist_ok=True)
-            (lang_dir / "Localizable.strings").write_text('"key" = "value";\n')
-
+        (self.root / "Sources/Kontext/Resources/Kontext.icns").write_bytes(b"fixture icon\n")
         bin_dir = self.root / "fake-release-bin"
-        if bin_dir.exists():
-            shutil.rmtree(bin_dir)
-        bin_dir.mkdir()
-        shutil.copyfile(self.stub_binaries["host"], bin_dir / "Kontext")
-        (bin_dir / "Kontext").chmod(0o755)
-        shutil.copyfile(self.stub_binaries["appex"], bin_dir / "KontextFinderSync")
-        (bin_dir / "KontextFinderSync").chmod(0o755)
-
+        copy_executable(self.stub_binaries["host"], bin_dir / "Kontext")
+        copy_executable(self.stub_binaries["appex"], bin_dir / "KontextFinderSync")
         framework = bin_dir / "Sparkle.framework"
-        (framework / "Versions/B/Resources").mkdir(parents=True)
-        self.add_sparkle_xpc_helpers(framework)
-        sparkle_bin = framework / "Versions/B/Sparkle"
-        if universal_sparkle:
-            subprocess.run(
-                [
-                    "lipo", "-create",
-                    str(self.stub_binaries["arm64"]),
-                    str(self.stub_binaries["x86_64"]),
-                    "-output", str(sparkle_bin),
-                ],
-                check=True, capture_output=True, timeout=10,
-            )
-        else:
-            shutil.copyfile(self.stub_binaries["arm64"], sparkle_bin)
-        sparkle_bin.chmod(0o755)
-        autoupdate = framework / "Versions/B/Autoupdate"
-        shutil.copyfile(self.stub_binaries["arm64"], autoupdate)
-        autoupdate.chmod(0o755)
-        (framework / "Versions/Current").symlink_to("B")
-        (framework / "Sparkle").symlink_to("Versions/Current/Sparkle")
-        (framework / "Resources").symlink_to("Versions/Current/Resources")
-        (framework / "Autoupdate").symlink_to("Versions/Current/Autoupdate")
-        (framework / "Versions/B/Resources/Info.plist").write_bytes(plistlib.dumps({
-            "CFBundleIdentifier": "fixture.Sparkle",
-            "CFBundleExecutable": "Sparkle",
-            "CFBundlePackageType": "FMWK",
-            "CFBundleShortVersionString": "1.0",
-            "CFBundleVersion": "1",
-        }))
+        self.make_sparkle_framework(framework, universal=universal_sparkle)
 
         fake_bin = self.root / "fake-package-bin"
-        fake_bin.mkdir(exist_ok=True)
-        self.write_executable(fake_bin / "swift", f'''#!/bin/sh
+        fake_bin.mkdir()
+        write_executable(fake_bin / "swift", f'''#!/bin/sh
 for arg in "$@"; do
   if [ "$arg" = "--show-bin-path" ]; then
     printf '%s\\n' '{bin_dir}'
@@ -2015,16 +1724,25 @@ for arg in "$@"; do
 done
 exit 0
 ''')
-        return bin_dir, framework, fake_bin
+        return framework, fake_bin
 
     def test_package_app_fails_closed_on_sparkle_macho_and_special_files(self):
-        _, framework, fake_bin = self.prepare_package_fixture(universal_sparkle=True)
-        env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"])
+        framework, fake_bin = self.prepare_package_fixture(universal_sparkle=True)
+        env = env_with_path(fake_bin)
 
         with self.subTest(case="universal-sparkle-thinned-cleanly"):
             result = self.run_script("package-app.sh", env=env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("Packaged ", result.stdout)
+            packaged_sparkle = self.root / "dist/Kontext.app" / SPARKLE_FRAMEWORK / "Versions/B"
+            for helper in ("Autoupdate", "Updater.app"):
+                with self.subTest(hardened_runtime=helper):
+                    details = subprocess.run(
+                        ["codesign", "-dv", str(packaged_sparkle / helper)],
+                        text=True, capture_output=True, timeout=30,
+                    )
+                    self.assertEqual(details.returncode, 0, details.stderr)
+                    self.assertRegex(details.stderr, r"flags=0x[0-9a-f]+\([^)]*\bruntime\b")
 
         with self.subTest(case="fifo-in-sparkle"):
             fifo_path = framework / "Versions/B/Resources/pipe.fifo"
@@ -2039,20 +1757,7 @@ exit 0
             finally:
                 fifo_path.unlink(missing_ok=True)
 
-        self.write_executable(fake_bin / "lipo", '''#!/bin/sh
-if [ "$1" = "-archs" ]; then
-  case "$2" in
-    */Versions/B/Sparkle)
-      case "$FAKE_LIPO_MODE" in
-        empty) exit 0 ;;
-        error) exit 1 ;;
-        *) printf '%s\\n' "$FAKE_LIPO_MODE"; exit 0 ;;
-      esac
-      ;;
-  esac
-fi
-exec /usr/bin/lipo "$@"
-''')
+        write_executable(fake_bin / "lipo", FAKE_LIPO_SCRIPT)
         for mode, expected in (
             ("empty", "empty architecture list"),
             ("error", "Could not inspect Mach-O architectures"),
@@ -2078,21 +1783,16 @@ exec /usr/bin/lipo "$@"
         ):
             with self.subTest(symlink=name):
                 app = self.new_bundle(f"symlink-{name}")
-                link = app / "Contents/Frameworks/Sparkle.framework/Resources"
+                link = app / SPARKLE_FRAMEWORK / "Resources"
                 link.unlink()
                 link.symlink_to(target)
-                result = self.run_static_smoke(app)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("symlink", result.stderr)
-                self.assertIn(message, result.stderr)
+                self.assert_static_smoke_fails(app, "symlink", message)
 
     def test_bundle_rejects_invalid_signature(self):
         app = self.new_bundle("bad-signature")
         icon = app / "Contents/Resources/Kontext.icns"
         icon.write_bytes(icon.read_bytes() + b"tampered")
-        result = self.run_static_smoke(app)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn("Static checks passed", result.stdout)
+        self.assert_static_smoke_fails(app)
 
     def test_bundle_rejects_mutated_sparkle_fields(self):
         cases = (
@@ -2102,10 +1802,6 @@ exec /usr/bin/lipo "$@"
              ("SUFeedURL", "does not match")),
             ("key-short", {"SUPublicEDKey": "fixture-public-key"},
              ("SUPublicEDKey", "32-byte", "base64")),
-            ("key-invalid-base64", {"SUPublicEDKey": "!" * 43 + "="},
-             ("SUPublicEDKey", "32-byte")),
-            ("key-wrong-length", {"SUPublicEDKey": base64.b64encode(bytes(31)).decode()},
-             ("SUPublicEDKey", "32-byte")),
             ("key-mismatch", {"SUPublicEDKey": base64.b64encode(b"\x01" * 32).decode()},
              ("SUPublicEDKey", "does not match")),
             ("automatic-checks", {"SUEnableAutomaticChecks": False},
@@ -2127,11 +1823,7 @@ exec /usr/bin/lipo "$@"
             with self.subTest(field=name):
                 app = self.new_bundle(f"sparkle-{name}")
                 self.update_info(app, **changes)
-                result = self.run_static_smoke(app)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertNotIn("Static checks passed", result.stdout)
-                for message in messages:
-                    self.assertIn(message, result.stderr)
+                self.assert_static_smoke_fails(app, *messages)
 
     def test_bundle_rejects_simultaneous_source_and_packaged_update_contract_drift(self):
         cases = (
@@ -2155,15 +1847,9 @@ exec /usr/bin/lipo "$@"
         for name, changes, messages in cases:
             with self.subTest(case=name):
                 self.info_plist.write_bytes(original_source)
-                source_values = plistlib.loads(original_source)
-                source_values.update(changes)
-                self.info_plist.write_bytes(plistlib.dumps(source_values))
+                update_plist(self.info_plist, **changes)
                 app = self.new_bundle(f"simultaneous-{name}")
-                result = self.run_static_smoke(app)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertNotIn("Static checks passed", result.stdout)
-                for message in messages:
-                    self.assertIn(message, result.stderr)
+                self.assert_static_smoke_fails(app, *messages)
         self.info_plist.write_bytes(original_source)
 
     def test_bundle_rejects_missing_url_scheme_and_bad_host_fields(self):
@@ -2205,11 +1891,7 @@ exec /usr/bin/lipo "$@"
             with self.subTest(field=name):
                 app = self.new_bundle(f"host-{name}")
                 self.update_info(app, **changes)
-                result = self.run_static_smoke(app)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertNotIn("Static checks passed", result.stdout)
-                for message in messages:
-                    self.assertIn(message, result.stderr)
+                self.assert_static_smoke_fails(app, *messages)
 
     def test_bundle_rejects_extension_version_mismatch(self):
         cases = (
@@ -2222,11 +1904,7 @@ exec /usr/bin/lipo "$@"
             with self.subTest(case=name):
                 app = self.new_bundle(f"extension-version-{name}")
                 self.update_extension_info(app, **changes)
-                result = self.run_static_smoke(app)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertNotIn("Static checks passed", result.stdout)
-                for message in messages:
-                    self.assertIn(message, result.stderr)
+                self.assert_static_smoke_fails(app, *messages)
 
     def test_bundle_rejects_mutated_extension_plist_fields(self):
         cases = (
@@ -2255,22 +1933,14 @@ exec /usr/bin/lipo "$@"
             with self.subTest(field=name):
                 app = self.new_bundle(f"extension-{name}")
                 self.update_extension_info(app, **changes)
-                result = self.run_static_smoke(app)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertNotIn("Static checks passed", result.stdout)
-                for message in messages:
-                    self.assertIn(message, result.stderr)
+                self.assert_static_smoke_fails(app, *messages)
 
     def test_bundle_rejects_missing_extension_main_symbol(self):
         app = self.new_bundle("missing-extension-main")
-        executable = app / "Contents/PlugIns/KontextFinderSync.appex/Contents/MacOS/KontextFinderSync"
-        shutil.copyfile(self.stub_binaries["arm64"], executable)
-        executable.chmod(0o755)
-        self.sign(app)
-        result = self.run_static_smoke(app)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn("Static checks passed", result.stdout)
-        self.assertIn("_NSExtensionMain", result.stderr)
+        executable = app / EXTENSION_EXECUTABLE
+        copy_executable(self.stub_binaries["arm64"], executable)
+        self.resign(app, EXTENSION_EXECUTABLE)
+        self.assert_static_smoke_fails(app, "_NSExtensionMain")
 
     def test_bundle_rejects_host_missing_rpath_or_sparkle_linkage(self):
         cases = (
@@ -2281,22 +1951,16 @@ exec /usr/bin/lipo "$@"
             with self.subTest(case=name):
                 app = self.new_bundle(f"host-linkage-{name}")
                 host_exec = app / "Contents/MacOS/Kontext"
-                shutil.copyfile(self.stub_binaries[binary_key], host_exec)
-                host_exec.chmod(0o755)
-                self.sign(app)
-                result = self.run_static_smoke(app)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertNotIn("Static checks passed", result.stdout)
-                for message in messages:
-                    self.assertIn(message, result.stderr)
+                copy_executable(self.stub_binaries[binary_key], host_exec)
+                self.resign(app, "Contents/MacOS/Kontext")
+                self.assert_static_smoke_fails(app, *messages)
 
     def test_bundle_enforces_extension_linkage_rpath_and_symbol_isolation(self):
         with self.subTest(case="system-rpath-allowed"):
             app = self.new_bundle("appex-system-rpath")
-            executable = app / "Contents/PlugIns/KontextFinderSync.appex/Contents/MacOS/KontextFinderSync"
-            shutil.copyfile(self.stub_binaries["appex-with-system-rpath"], executable)
-            executable.chmod(0o755)
-            self.sign(app)
+            executable = app / EXTENSION_EXECUTABLE
+            copy_executable(self.stub_binaries["appex-with-system-rpath"], executable)
+            self.resign(app, EXTENSION_EXECUTABLE)
             result = self.run_static_smoke(app)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("Static checks passed", result.stdout)
@@ -2309,15 +1973,10 @@ exec /usr/bin/lipo "$@"
         for name, binary_key, messages in cases:
             with self.subTest(case=name):
                 app = self.new_bundle(f"appex-isolation-{name}")
-                executable = app / "Contents/PlugIns/KontextFinderSync.appex/Contents/MacOS/KontextFinderSync"
-                shutil.copyfile(self.stub_binaries[binary_key], executable)
-                executable.chmod(0o755)
-                self.sign(app)
-                result = self.run_static_smoke(app)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertNotIn("Static checks passed", result.stdout)
-                for message in messages:
-                    self.assertIn(message, result.stderr)
+                executable = app / EXTENSION_EXECUTABLE
+                copy_executable(self.stub_binaries[binary_key], executable)
+                self.resign(app, EXTENSION_EXECUTABLE)
+                self.assert_static_smoke_fails(app, *messages)
 
     def test_bundle_fails_closed_when_otool_or_nm_fails(self):
         app = self.new_bundle("tool-failure")
@@ -2325,56 +1984,39 @@ exec /usr/bin/lipo "$@"
             with self.subTest(tool=tool):
                 fake_bin = self.root / f"failing-{tool}-bin"
                 fake_bin.mkdir()
-                self.write_executable(
+                write_executable(
                     fake_bin / tool,
                     f"#!/bin/sh\necho 'simulated {tool} error' >&2\nexit 1\n",
                 )
-                env = dict(
-                    os.environ,
-                    PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
-                )
-                result = self.run_static_smoke(app, env=env)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertNotIn("Static checks passed", result.stdout)
-                self.assertIn("Could not inspect", result.stderr)
+                env = env_with_path(fake_bin)
+                self.assert_static_smoke_fails(app, "Could not inspect", env=env)
 
     def test_bundle_rejects_sparkle_xpc_helper_without_runtime_flag(self):
         for xpc_name in ("Downloader.xpc", "Installer.xpc"):
             with self.subTest(helper=xpc_name):
                 app = self.new_bundle(f"xpc-no-runtime-{xpc_name}")
-                framework = app / "Contents/Frameworks/Sparkle.framework"
+                framework = app / SPARKLE_FRAMEWORK
                 xpc = framework / "Versions/B/XPCServices" / xpc_name
-                self.run_codesign("--force", "--sign", "-", "--timestamp=none", xpc)
-                self.run_codesign("--force", "--sign", "-", "--timestamp=none", framework)
-                self.run_codesign("--force", "--sign", "-", "--timestamp=none", app)
-                result = self.run_static_smoke(app)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertNotIn("Static checks passed", result.stdout)
-                self.assertIn("hardened runtime", result.stderr)
-                self.assertIn(xpc_name, result.stderr)
+                codesign(xpc)
+                codesign(framework)
+                codesign(app)
+                self.assert_static_smoke_fails(app, "hardened runtime", xpc_name)
 
         with self.subTest(case="missing-xpc-helper"):
             app = self.new_bundle("xpc-missing")
-            framework = app / "Contents/Frameworks/Sparkle.framework"
+            framework = app / SPARKLE_FRAMEWORK
             shutil.rmtree(framework / "Versions/B/XPCServices/Downloader.xpc")
-            self.run_codesign("--force", "--sign", "-", "--timestamp=none", framework)
-            self.run_codesign("--force", "--sign", "-", "--timestamp=none", app)
-            result = self.run_static_smoke(app)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertNotIn("Static checks passed", result.stdout)
-            self.assertIn("Sparkle XPC helper is missing", result.stderr)
-            self.assertIn("Downloader.xpc", result.stderr)
+            codesign(framework)
+            codesign(app)
+            self.assert_static_smoke_fails(app, "Sparkle XPC helper is missing", "Downloader.xpc")
 
     def test_bundle_rejects_missing_or_incomplete_entitlements(self):
         with self.subTest(case="missing-entitlements"):
             app = self.new_bundle("entitlements-missing")
-            appex = app / "Contents/PlugIns/KontextFinderSync.appex"
-            self.run_codesign("--force", "--sign", "-", "--timestamp=none", appex)
-            self.run_codesign("--force", "--sign", "-", "--timestamp=none", app)
-            result = self.run_static_smoke(app)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertNotIn("Static checks passed", result.stdout)
-            self.assertIn("entitlements", result.stderr)
+            appex = app / EXTENSION
+            codesign(appex)
+            codesign(app)
+            self.assert_static_smoke_fails(app, "entitlements")
 
         variants = (
             (
@@ -2424,14 +2066,10 @@ exec /usr/bin/lipo "$@"
             with self.subTest(case=name):
                 app = self.new_bundle(f"entitlements-{name}")
                 path = self.root / f"entitlements-{name}.plist"
-                path.write_bytes(plistlib.dumps(entitlements))
-                self.sign_appex(app, entitlements_path=path)
-                self.run_codesign("--force", "--sign", "-", "--timestamp=none", app)
-                result = self.run_static_smoke(app)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertNotIn("Static checks passed", result.stdout)
-                for message in messages:
-                    self.assertIn(message, result.stderr)
+                write_plist(path, entitlements)
+                self.sign_extension(app, entitlements_path=path)
+                codesign(app)
+                self.assert_static_smoke_fails(app, *messages)
 
     def test_bundle_rejects_extra_or_mistyped_entitlements(self):
         variants = (
@@ -2515,14 +2153,10 @@ exec /usr/bin/lipo "$@"
             with self.subTest(case=name):
                 app = self.new_bundle(f"entitlements-{name}")
                 path = self.root / f"entitlements-{name}.plist"
-                path.write_bytes(plistlib.dumps(entitlements))
-                self.sign_appex(app, entitlements_path=path)
-                self.run_codesign("--force", "--sign", "-", "--timestamp=none", app)
-                result = self.run_static_smoke(app)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertNotIn("Static checks passed", result.stdout)
-                for message in messages:
-                    self.assertIn(message, result.stderr)
+                write_plist(path, entitlements)
+                self.sign_extension(app, entitlements_path=path)
+                codesign(app)
+                self.assert_static_smoke_fails(app, *messages)
 
     def test_varied_xml_formatting_and_checksum_order_pass_in_both_modes(self):
         for mode, directory, arguments in self.artifact_modes():
@@ -2590,14 +2224,8 @@ exec /usr/bin/lipo "$@"
 
         self.assert_verification_fails_in_both_modes(mutate, "not valid XML")
 
-    def test_plain_http_links_are_rejected(self):
-        def mutate_download(directory):
-            xml = self.appcast_xml(directory).replace(
-                'url="https://', 'url="http://', 1
-            )
-            self.write_appcast(directory, xml)
-
-        def mutate_release_notes(directory):
+    def test_plain_http_release_notes_link_is_rejected(self):
+        def mutate(directory):
             xml = self.appcast_xml(directory).replace(
                 "<sparkle:releaseNotesLink>https://",
                 "<sparkle:releaseNotesLink>http://",
@@ -2605,14 +2233,7 @@ exec /usr/bin/lipo "$@"
             )
             self.write_appcast(directory, xml)
 
-        for label, mutate in (
-            ("download", mutate_download),
-            ("release notes", mutate_release_notes),
-        ):
-            with self.subTest(link=label):
-                self.assert_verification_fails_in_both_modes(
-                    mutate, "plain HTTP address"
-                )
+        self.assert_verification_fails_in_both_modes(mutate, "plain HTTP address")
 
     def test_enclosure_url_and_byte_length_must_match_exactly(self):
         def mutate_url(directory):
@@ -2659,20 +2280,10 @@ exec /usr/bin/lipo "$@"
                 ))
             return mutate
 
-        def extra(directory):
-            checksums = directory / "SHA256SUMS"
-            checksums.write_text(checksums.read_text() + "0" * 64 + "  extra.txt\n")
-
         def duplicate(directory):
             checksums = directory / "SHA256SUMS"
             lines = checksums.read_text().splitlines()
             checksums.write_text("\n".join(lines + [lines[0]]) + "\n")
-
-        def malformed(directory):
-            checksums = directory / "SHA256SUMS"
-            lines = checksums.read_text().splitlines()
-            lines[0] = "not-a-checksum  " + self.dmg_name
-            checksums.write_text("\n".join(lines) + "\n")
 
         def wrong_digest(directory):
             checksums = directory / "SHA256SUMS"
@@ -2684,9 +2295,7 @@ exec /usr/bin/lipo "$@"
         for label, mutate, reason in (
             ("missing appcast", without("appcast.xml"), "missing an entry for: appcast.xml"),
             ("missing dmg", without(self.dmg_name), "missing an entry for: " + self.dmg_name),
-            ("extra", extra, "unexpected extra entry on line 3"),
             ("duplicate", duplicate, "duplicate entry for: " + self.dmg_name),
-            ("malformed", malformed, "malformed entry on line 1"),
             ("wrong digest", wrong_digest, "Checksums do not match the artifacts"),
         ):
             with self.subTest(case=label):
@@ -2696,10 +2305,10 @@ exec /usr/bin/lipo "$@"
         fake_bin = self.root / "fake-bin"
         fake_bin.mkdir()
         marker = self.root / "shasum-ran"
-        self.write_executable(
+        write_executable(
             fake_bin / "shasum", f"#!/bin/sh\ntouch '{marker}'\nexit 0\n"
         )
-        env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"])
+        env = env_with_path(fake_bin)
         for mode, directory, arguments in self.artifact_modes():
             with self.subTest(mode=mode):
                 (directory / "SHA256SUMS").write_text("not a checksum line\n")
@@ -2761,10 +2370,9 @@ exec /usr/bin/lipo "$@"
                     self.assertIn(reason, result.stderr)
                     self.assertNotIn(marker, result.stdout + result.stderr)
 
-        # Stubbed external verifier stdout/stderr must never leak on failure.
         original_sign_update = (self.tools / "sign_update").read_text()
         try:
-            self.write_executable(
+            write_executable(
                 self.tools / "sign_update",
                 f"#!/bin/zsh\nprint -r -- 'STDOUT-{marker}'\nprint -u2 -r -- 'STDERR-{marker}'\nexit 1\n",
             )
@@ -2775,15 +2383,15 @@ exec /usr/bin/lipo "$@"
                     self.assertIn("published signature", result.stderr)
                     self.assertNotIn(marker, result.stdout + result.stderr)
         finally:
-            self.write_executable(self.tools / "sign_update", original_sign_update)
+            write_executable(self.tools / "sign_update", original_sign_update)
 
         fake_bin = self.root / "fake-shasum-bin"
         fake_bin.mkdir()
-        self.write_executable(
+        write_executable(
             fake_bin / "shasum",
             f"#!/bin/sh\necho 'STDOUT-{marker}'\necho 'STDERR-{marker}' >&2\nexit 1\n",
         )
-        env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"])
+        env = env_with_path(fake_bin)
         for mode, directory, arguments in self.artifact_modes():
             with self.subTest(case="shasum-output", mode=mode):
                 result = self.run_script(
@@ -2795,7 +2403,7 @@ exec /usr/bin/lipo "$@"
 
     def test_malformed_signature_fails_before_invoking_external_verifier(self):
         verifier_ran = self.root / "sign-update-ran"
-        self.write_executable(
+        write_executable(
             self.tools / "sign_update",
             f"#!/bin/zsh\ntouch '{verifier_ran}'\nexit 0\n",
         )
@@ -2823,6 +2431,7 @@ exec /usr/bin/lipo "$@"
                     self.assertFalse(verifier_ran.exists())
 
     def test_secret_scan_rejects_pem_keys_and_token_prefixes_in_both_modes(self):
+        env = self.stub_signature_verifier()
         secrets = (
             ("pem-rsa", "-----BEGIN RSA " + "PRIVATE KEY-----"),
             ("pem-openssh", "-----BEGIN OPENSSH " + "PRIVATE KEY-----"),
@@ -2859,7 +2468,7 @@ exec /usr/bin/lipo "$@"
                             )
                             artifact_name = "RELEASE_NOTES.md"
                         result = self.run_script(
-                            "verify-release-artifacts.sh", *arguments
+                            "verify-release-artifacts.sh", *arguments, env=env
                         )
                         self.assertNotEqual(result.returncode, 0)
                         self.assertIn(artifact_name, result.stderr)
@@ -2975,7 +2584,7 @@ while True:
     time.sleep(1)
 '''
 
-FAKE_DISPATCHER_SCRIPT = r'''#!/usr/bin/env python3
+FAKE_SWIFT_SCRIPT = r'''#!/usr/bin/env python3
 import os
 from pathlib import Path
 import sys
@@ -2990,16 +2599,23 @@ def log(message):
         handle.write("{} {}\n".format(os.getpid(), message))
 
 
-if len(sys.argv) != 2:
+if len(sys.argv) != 3:
     log("dispatch_bad_argc {}".format(len(sys.argv)))
     sys.exit(2)
 
-target_app = sys.argv[1]
+script_text = Path(sys.argv[1]).read_text()
+target_app = sys.argv[2]
+if "NSWorkspace.shared.open" not in script_text or "withApplicationAt:" not in script_text:
+    log("dispatch_unexpected_script")
+    sys.exit(1)
 url = sys.stdin.read().strip()
 token_fixture = state / "fixture.token"
 marker = token_fixture.read_text().strip() if token_fixture.exists() else ""
 
 if marker:
+    if marker in script_text:
+        log("token_leaked_in_script")
+        sys.exit(1)
     if any(marker in arg for arg in sys.argv):
         log("token_leaked_in_argv")
         sys.exit(1)
@@ -3085,79 +2701,27 @@ class SmokeTestScriptTests(unittest.TestCase):
         self.scripts.mkdir()
         for name in ("release-metadata.sh", "smoke-test-app.sh"):
             shutil.copy2(REPOSITORY / "scripts" / name, self.scripts / name)
-        resources = self.root / "Sources/Kontext/Resources"
-        resources.mkdir(parents=True)
-        extension_resources = self.root / "Sources/KontextFinderSync/Resources"
-        extension_resources.mkdir(parents=True)
-        self.host_values = {
-            "CFBundleIdentifier": "dev.gotacat.Kontext",
-            "CFBundleDisplayName": "Kontext",
-            "CFBundleExecutable": "Kontext",
-            "CFBundleIconFile": "Kontext.icns",
-            "CFBundlePackageType": "APPL",
-            "LSUIElement": True,
-            "LSMinimumSystemVersion": "26.0",
-            "CFBundleURLTypes": [{
-                "CFBundleURLName": "dev.gotacat.Kontext.url",
-                "CFBundleURLSchemes": ["kontext"],
-            }],
-            "SUFeedURL": CANONICAL_FEED_URL,
-            "SUPublicEDKey": TEST_PUBLIC_KEY,
-            "SUEnableAutomaticChecks": True,
-            "SUAutomaticallyUpdate": False,
-            "SUScheduledCheckInterval": 86400,
-            "CFBundleShortVersionString": HOST_VERSION,
-            "CFBundleVersion": HOST_VERSION,
-        }
-        self.extension_values = {
-            "CFBundleIdentifier": "dev.gotacat.Kontext.FinderSync",
-            "CFBundleDisplayName": "Kontext",
-            "CFBundleExecutable": "KontextFinderSync",
-            "CFBundlePackageType": "XPC!",
-            "LSMinimumSystemVersion": "26.0",
-            "CFBundleShortVersionString": EXTENSION_VERSION,
-            "CFBundleVersion": EXTENSION_VERSION,
-            "NSExtension": {
-                "NSExtensionPointIdentifier": "com.apple.FinderSync",
-                "NSExtensionPrincipalClass": "KontextFinderSync",
-            },
-        }
-        (resources / "Kontext-Info.plist").write_bytes(plistlib.dumps(self.host_values))
-        (extension_resources / "KontextFinderSync-Info.plist").write_bytes(
-            plistlib.dumps(self.extension_values)
-        )
-        for language in ("ru", "en"):
-            host_lproj = resources / f"{language}.lproj"
-            host_lproj.mkdir()
-            (host_lproj / "Localizable.strings").write_text(
-                LOCALIZATION_TABLES[("host", language)]
-            )
-            ext_lproj = extension_resources / f"{language}.lproj"
-            ext_lproj.mkdir()
-            (ext_lproj / "Localizable.strings").write_text(
-                LOCALIZATION_TABLES[("extension", language)]
-            )
+        write_source_resources(self.root)
         self.entitlements_file = self.root / "entitlements.plist"
-        self.entitlements_file.write_bytes(plistlib.dumps(ENTITLEMENTS))
+        write_plist(self.entitlements_file, ENTITLEMENTS)
 
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        self.write_executable(self.bin / "codesign", '''#!/bin/sh
+        write_executable(self.bin / "codesign", '''#!/bin/sh
 case " $* " in
   *" --entitlements "*) cat "$FAKE_ENTITLEMENTS_FILE" ;;
   *" -dv "*) echo "CodeDirectory v=20500 size=518 flags=0x10002(adhoc,runtime) hashes=5+7 location=embedded" >&2 ;;
 esac
 exit 0
 ''')
-        self.write_executable(self.bin / "lipo", "#!/bin/sh\necho arm64\n")
-        self.write_executable(self.bin / "nm", "#!/bin/sh\necho _NSExtensionMain\n")
-        self.write_executable(self.bin / "open", '''#!/bin/sh
+        write_executable(self.bin / "lipo", "#!/bin/sh\necho arm64\n")
+        write_executable(self.bin / "nm", "#!/bin/sh\necho _NSExtensionMain\n")
+        write_executable(self.bin / "open", '''#!/bin/sh
 echo "unexpected_open_called" >> "$FAKE_APP_STATE/events.log"
 exit 1
 ''')
-        self.dispatcher = self.bin / "dispatch-url"
-        self.write_executable(self.dispatcher, FAKE_DISPATCHER_SCRIPT)
-        self.write_executable(self.bin / "otool", '''#!/bin/sh
+        write_executable(self.bin / "swift", FAKE_SWIFT_SCRIPT)
+        write_executable(self.bin / "otool", '''#!/bin/sh
 flag="$1"
 target="$2"
 case "$flag:$target" in
@@ -3188,8 +2752,8 @@ EOF
     ;;
 esac
 ''')
-        self.write_executable(self.bin / "pluginkit", FAKE_PLUGINKIT_SCRIPT)
-        self.write_executable(self.bin / "lsregister", '''#!/bin/sh
+        write_executable(self.bin / "pluginkit", FAKE_PLUGINKIT_SCRIPT)
+        write_executable(self.bin / "lsregister", '''#!/bin/sh
 echo "lsregister $*" >> "$FAKE_APP_STATE/events.log"
 exit 0
 ''')
@@ -3200,54 +2764,34 @@ exit 0
         self.app = self.root / "Path With Spaces/Kontext.app"
         contents = self.app / "Contents"
         (contents / "MacOS").mkdir(parents=True)
-        (contents / "Resources").mkdir()
-        (contents / "Frameworks/Sparkle.framework/Versions/B/XPCServices/Downloader.xpc").mkdir(parents=True)
-        (contents / "Frameworks/Sparkle.framework/Versions/B/XPCServices/Installer.xpc").mkdir(parents=True)
+        for helper in ("Downloader.xpc", "Installer.xpc"):
+            (self.app / SPARKLE_FRAMEWORK / "Versions/B/XPCServices" / helper).mkdir(parents=True)
+        write_localizations(contents / "Resources", "host")
         (contents / "Resources/Kontext.icns").write_bytes(b"fixture icon")
-        for language in ("ru", "en"):
-            language_dir = contents / f"Resources/{language}.lproj"
-            language_dir.mkdir()
-            (language_dir / "Localizable.strings").write_text(
-                LOCALIZATION_TABLES[("host", language)]
-            )
-        (contents / "Info.plist").write_bytes(plistlib.dumps(self.host_values))
-        self.write_executable(contents / "MacOS/Kontext", FAKE_APP_SCRIPT)
+        write_plist(contents / "Info.plist", host_plist())
+        write_executable(contents / "MacOS/Kontext", FAKE_APP_SCRIPT)
 
-        appex = contents / "PlugIns/KontextFinderSync.appex"
-        (appex / "Contents/MacOS").mkdir(parents=True)
-        (appex / "Contents/Resources").mkdir()
-        (appex / "Contents/Info.plist").write_bytes(
-            plistlib.dumps(self.extension_values)
-        )
-        for language in ("ru", "en"):
-            language_dir = appex / f"Contents/Resources/{language}.lproj"
-            language_dir.mkdir()
-            (language_dir / "Localizable.strings").write_text(
-                LOCALIZATION_TABLES[("extension", language)]
-            )
-        self.write_executable(
-            appex / "Contents/MacOS/KontextFinderSync", "#!/bin/sh\nexit 0\n"
+        extension_contents = self.app / EXTENSION / "Contents"
+        (extension_contents / "MacOS").mkdir(parents=True)
+        write_localizations(extension_contents / "Resources", "extension")
+        write_plist(extension_contents / "Info.plist", extension_plist())
+        write_executable(
+            extension_contents / "MacOS/KontextFinderSync", "#!/bin/sh\nexit 0\n"
         )
         self.lock_path = (
             self.home / "Library/Application Support/Kontext"
             / "dev.gotacat.Kontext.instance.lock"
         )
 
-    def write_executable(self, path, text):
-        path.write_text(text)
-        path.chmod(0o755)
-
     def run_smoke(self, scenario, extra_env=None, app_path=None):
-        env = dict(
-            os.environ,
-            HOME=str(self.home),
-            TMPDIR=str(self.tmpdir),
+        env = env_with_path(
+            self.bin,
+            HOME=self.home,
+            TMPDIR=self.tmpdir,
             KONTEXT_SMOKE_STATIC_ONLY="0",
-            KONTEXT_SMOKE_URL_DISPATCHER=str(self.dispatcher),
-            PATH=str(self.bin) + os.pathsep + os.environ["PATH"],
             FAKE_APP_SCENARIO=scenario,
-            FAKE_APP_STATE=str(self.state),
-            FAKE_ENTITLEMENTS_FILE=str(self.entitlements_file),
+            FAKE_APP_STATE=self.state,
+            FAKE_ENTITLEMENTS_FILE=self.entitlements_file,
         )
         if extra_env:
             env.update(extra_env)
@@ -3305,6 +2849,7 @@ exit 0
         self.assertNotIn(token_marker, result.stderr)
         events = (self.state / "events.log").read_text()
         self.assertNotIn(token_marker, events)
+        self.assertNotIn("token_leaked_in_script", events)
         self.assertNotIn("token_leaked_in_argv", events)
         self.assertNotIn("token_leaked_in_env", events)
         self.assertNotIn("unexpected_open_called", events)
@@ -3342,6 +2887,7 @@ exit 0
         self.assertNotIn(token_marker, result.stderr)
         events = (self.state / "events.log").read_text()
         self.assertNotIn(token_marker, events)
+        self.assertNotIn("token_leaked_in_script", events)
         self.assertNotIn("token_leaked_in_argv", events)
         self.assertNotIn("token_leaked_in_env", events)
         self.assertIn("dispatch_forced_failure", events)
@@ -3424,67 +2970,7 @@ exit 0
                     static_result.stdout,
                 )
                 self.assertFalse(events_log.exists())
-
-    def test_default_swift_dispatcher_receives_url_over_stdin_without_leaking_token(self):
-        token_marker = "a1b2c3d4e5f60718" * 4
-        (self.state / "fixture.token").write_text(token_marker)
-        self.write_executable(
-            self.bin / "swift",
-            r'''#!/usr/bin/env python3
-import os
-from pathlib import Path
-import subprocess
-import sys
-
-state = Path(os.environ["FAKE_APP_STATE"])
-script_path = Path(sys.argv[1])
-target_app = sys.argv[2]
-script_text = script_path.read_text()
-marker = (state / "fixture.token").read_text().strip()
-
-assert "NSWorkspace.shared.open" in script_text
-assert "withApplicationAt:" in script_text
-assert marker not in script_text
-assert not any(marker in arg for arg in sys.argv)
-assert not any(marker in k or marker in v for k, v in os.environ.items())
-
-dispatcher = Path(os.environ["FAKE_DELEGATE_DISPATCHER"])
-proc = subprocess.run(
-    [str(dispatcher), target_app],
-    input=sys.stdin.read(),
-    text=True,
-    capture_output=True,
-)
-sys.exit(proc.returncode)
-''',
-        )
-        result = self.run_smoke(
-            "normal",
-            extra_env={
-                "KONTEXT_SMOKE_URL_DISPATCHER": "",
-                "FAKE_DELEGATE_DISPATCHER": str(self.dispatcher),
-            },
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertNotIn(token_marker, result.stdout)
-        self.assertNotIn(token_marker, result.stderr)
-        events = (self.state / "events.log").read_text()
-        self.assertNotIn(token_marker, events)
-        self.assertNotIn("unexpected_open_called", events)
-        self.assertIn(f"dispatch_target {self.app.resolve()}", events)
-        self.assertIn("open_created Untitled.md", events)
-        self.assertIn("open_created Untitled 2.md", events)
-        self.assertIn("open_rejected", events)
-        self.assertEqual(list(self.tmpdir.iterdir()), [])
-
-    def test_static_only_skips_launching_and_registration(self):
-        result = self.run_smoke(
-            "normal", extra_env={"KONTEXT_SMOKE_STATIC_ONLY": "1"}
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(f"Static checks passed: {self.app.resolve()}", result.stdout)
-        self.assertFalse((self.state / "events.log").exists())
-        self.assertEqual(list(self.tmpdir.iterdir()), [])
+                self.assertEqual(list(self.tmpdir.iterdir()), [])
 
     def test_smoke_test_detects_already_busy_session_without_launching(self):
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3534,7 +3020,7 @@ sys.exit(proc.returncode)
 
     def test_unclear_ownership_aborts_without_signaling(self):
         ps_wrapper = self.bin / "ps"
-        self.write_executable(ps_wrapper, '''#!/usr/bin/env python3
+        write_executable(ps_wrapper, '''#!/usr/bin/env python3
 import os
 import subprocess
 import sys

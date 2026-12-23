@@ -119,18 +119,12 @@ struct SettingsView: View {
             .padding(.top, 5)
 
             if let message = model.configErrorMessage {
-                Text(message)
-                    .font(.system(size: 10))
-                    .foregroundStyle(AppTheme.danger)
-                    .fixedSize(horizontal: false, vertical: true)
+                errorText(message)
                     .padding(.top, 4)
             }
 
             if let message = model.actionErrorMessage {
-                Text(message)
-                    .font(.system(size: 10))
-                    .foregroundStyle(AppTheme.danger)
-                    .fixedSize(horizontal: false, vertical: true)
+                errorText(message)
                     .padding(.top, 4)
             }
         }
@@ -140,7 +134,6 @@ struct SettingsView: View {
     private func actionRow(_ entry: ActionEntry) -> some View {
         let descriptor = KontextAction.descriptor(for: entry.id)
         let title = model.actionTitle(for: entry.id)
-        let positionValue = model.actionPositionAccessibilityValue(for: entry.id)
         let isVSCodeRow = entry.id == .openInVSCode
 
         return HStack(spacing: 8) {
@@ -161,33 +154,8 @@ struct SettingsView: View {
             Spacer(minLength: 6)
 
             HStack(spacing: 2) {
-                Button {
-                    model.moveActionUp(entry.id)
-                } label: {
-                    Image(systemName: "chevron.up")
-                        .font(.system(size: 10, weight: .semibold))
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(QuietIconButtonStyle())
-                .disabled(!model.canMoveUp(entry.id))
-                .help(text("settings.actions.moveUp", "Move Up"))
-                .accessibilityLabel(Text(model.reorderAccessibilityLabel(for: entry.id, direction: .up)))
-                .accessibilityValue(Text(positionValue))
-
-                Button {
-                    model.moveActionDown(entry.id)
-                } label: {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(QuietIconButtonStyle())
-                .disabled(!model.canMoveDown(entry.id))
-                .help(text("settings.actions.moveDown", "Move Down"))
-                .accessibilityLabel(Text(model.reorderAccessibilityLabel(for: entry.id, direction: .down)))
-                .accessibilityValue(Text(positionValue))
+                reorderButton(for: entry.id, direction: .up)
+                reorderButton(for: entry.id, direction: .down)
             }
 
             Toggle(isOn: Binding(
@@ -204,6 +172,32 @@ struct SettingsView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
+    }
+
+    private func reorderButton(
+        for id: ActionID,
+        direction: SettingsViewModel.ReorderDirection
+    ) -> some View {
+        let isUp = direction == .up
+        return Button {
+            if isUp {
+                model.moveActionUp(id)
+            } else {
+                model.moveActionDown(id)
+            }
+        } label: {
+            Image(systemName: isUp ? "chevron.up" : "chevron.down")
+                .font(.system(size: 10, weight: .semibold))
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(QuietIconButtonStyle())
+        .disabled(isUp ? !model.canMoveUp(id) : !model.canMoveDown(id))
+        .help(isUp
+            ? text("settings.actions.moveUp", "Move Up")
+            : text("settings.actions.moveDown", "Move Down"))
+        .accessibilityLabel(Text(model.reorderAccessibilityLabel(for: id, direction: direction)))
+        .accessibilityValue(Text(model.actionPositionAccessibilityValue(for: id)))
     }
 
     private var vsCodeStatusBadge: some View {
@@ -240,10 +234,7 @@ struct SettingsView: View {
             }
 
             if let message = model.templatesErrorMessage {
-                Text(message)
-                    .font(.system(size: 10))
-                    .foregroundStyle(AppTheme.danger)
-                    .fixedSize(horizontal: false, vertical: true)
+                errorText(message)
             }
         }
         .padding(.horizontal, 10)
@@ -251,9 +242,7 @@ struct SettingsView: View {
     }
 
     private var cardDivider: some View {
-        Rectangle()
-            .fill(AppTheme.text.opacity(0.08))
-            .frame(height: 1)
+        Hairline()
             .padding(.horizontal, 10)
     }
 
@@ -290,34 +279,23 @@ struct SettingsView: View {
             .frame(minHeight: 42)
 
             if model.loginItemRequiresApproval {
-                Button(text("settings.general.openLoginItems", "Approve in System Settings")) {
+                linkButton(text("settings.general.openLoginItems", "Approve in System Settings")) {
                     model.openLoginItemSettings()
                 }
-                .buttonStyle(.plain)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(AppTheme.accent)
-                .pointerStyle(.link)
                 .padding(.bottom, 6)
             }
 
             if let message = model.loginItemErrorMessage {
-                Text(message)
-                    .font(.system(size: 10))
-                    .foregroundStyle(AppTheme.danger)
-                    .fixedSize(horizontal: false, vertical: true)
+                errorText(message)
                     .padding(.bottom, 6)
             }
         }
         .padding(.vertical, 2)
         .overlay(alignment: .top) {
-            Rectangle()
-                .fill(AppTheme.text.opacity(0.08))
-                .frame(height: 1)
+            Hairline()
         }
         .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(AppTheme.text.opacity(0.08))
-                .frame(height: 1)
+            Hairline()
         }
         .padding(.bottom, 12)
     }
@@ -370,19 +348,12 @@ struct SettingsView: View {
                 .disabled(model.isReloadingExtension)
             }
 
-            Button(text("settings.extension.openSystemSettings", "Open System Settings")) {
+            linkButton(text("settings.extension.openSystemSettings", "Open System Settings")) {
                 model.openExtensionSettings()
             }
-            .buttonStyle(.plain)
-            .font(.system(size: 10, weight: .medium))
-            .foregroundStyle(AppTheme.accent)
-            .pointerStyle(.link)
 
             if let message = model.extensionErrorMessage {
-                Text(message)
-                    .font(.system(size: 10))
-                    .foregroundStyle(AppTheme.danger)
-                    .fixedSize(horizontal: false, vertical: true)
+                errorText(message)
             }
         }
         .padding(.horizontal, 10)
@@ -521,13 +492,26 @@ struct SettingsView: View {
         .padding(.horizontal, 16)
         .frame(height: 44)
         .overlay(alignment: .top) {
-            Rectangle()
-                .fill(AppTheme.text.opacity(0.08))
-                .frame(height: 1)
+            Hairline()
         }
     }
 
     // MARK: - Helpers
+
+    private func errorText(_ message: String) -> some View {
+        Text(message)
+            .font(.system(size: 10))
+            .foregroundStyle(AppTheme.danger)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func linkButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .buttonStyle(.plain)
+            .font(.system(size: 10, weight: .medium))
+            .foregroundStyle(AppTheme.accent)
+            .pointerStyle(.link)
+    }
 
     private func text(_ key: String, _ fallback: String) -> String {
         appLocalized(key, fallback: fallback)

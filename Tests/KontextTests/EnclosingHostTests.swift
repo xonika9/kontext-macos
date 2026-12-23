@@ -211,11 +211,7 @@ final class EnclosingHostTests: XCTestCase {
             "CFBundleIdentifier": bundleIdentifier,
             "CFBundlePackageType": "APPL"
         ]
-        let data = try PropertyListSerialization.data(
-            fromPropertyList: plist,
-            format: .xml,
-            options: 0
-        )
+        let data = try encodePlist(plist)
         let infoPlistURL = contentsURL.appendingPathComponent("Info.plist", isDirectory: false)
         try data.write(to: infoPlistURL)
     }

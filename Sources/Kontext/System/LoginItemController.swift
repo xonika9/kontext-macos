@@ -207,23 +207,8 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
             return .foreign
         }
 
-        var data = Data()
-        data.reserveCapacity(Int(fileStat.st_size))
-        var buffer = [UInt8](repeating: 0, count: 4096)
-        while true {
-            let bytesRead = read(descriptor, &buffer, buffer.count)
-            if bytesRead > 0 {
-                if data.count + bytesRead > Self.maxPlistByteCount {
-                    return .foreign
-                }
-                data.append(contentsOf: buffer[0..<bytesRead])
-            } else if bytesRead == 0 {
-                break
-            } else if errno == EINTR {
-                continue
-            } else {
-                return .foreign
-            }
+        guard let data = KontextConstants.readAll(from: descriptor, maxBytes: Self.maxPlistByteCount) else {
+            return .foreign
         }
 
         return isOwnedPlistData(data) ? .owned : .foreign
@@ -296,7 +281,7 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
             }
         }
 
-        let writeSucceeded = fchmod(descriptor, 0o600) == 0 && Self.writeAll(data, to: descriptor)
+        let writeSucceeded = fchmod(descriptor, 0o600) == 0 && KontextConstants.writeAll(data, to: descriptor)
         let writeErrno = errno
         let closeResult = close(descriptor)
         let closeErrno = errno
@@ -325,44 +310,9 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
     func openSystemSettings() {
         SMAppService.openSystemSettingsLoginItems()
     }
-
-    private static func writeAll(_ data: Data, to descriptor: Int32) -> Bool {
-        data.withUnsafeBytes { rawBuffer -> Bool in
-            guard let baseAddress = rawBuffer.bindMemory(to: UInt8.self).baseAddress else {
-                return rawBuffer.isEmpty
-            }
-            var offset = 0
-            while offset < rawBuffer.count {
-                let written = write(descriptor, baseAddress.advanced(by: offset), rawBuffer.count - offset)
-                if written > 0 {
-                    offset += written
-                } else if written == -1 && errno == EINTR {
-                    continue
-                } else {
-                    return false
-                }
-            }
-            return true
-        }
-    }
 }
 
-enum LoginItemError: Error, Equatable, Sendable, LocalizedError {
+enum LoginItemError: Error, Equatable, Sendable {
     case applicationMustBeInstalled
     case foreignLaunchAgent
-
-    var errorDescription: String? {
-        switch self {
-        case .applicationMustBeInstalled:
-            appLocalized(
-                "loginItem.error.applicationMustBeInstalled",
-                fallback: "Move Kontext to the Applications folder and open it from there."
-            )
-        case .foreignLaunchAgent:
-            appLocalized(
-                "loginItem.error.foreignLaunchAgent",
-                fallback: "The login item file is already owned by another application."
-            )
-        }
-    }
 }

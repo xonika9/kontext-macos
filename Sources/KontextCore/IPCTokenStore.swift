@@ -19,11 +19,7 @@ public struct IPCTokenStore {
     }
 
     public static func generateToken() -> String {
-        var rng = SystemRandomNumberGenerator()
-        var bytes = [UInt8](repeating: 0, count: tokenByteCount)
-        for index in bytes.indices {
-            bytes[index] = UInt8.random(in: UInt8.min...UInt8.max, using: &rng)
-        }
+        let bytes = (0..<tokenByteCount).map { _ in UInt8.random(in: .min ... .max) }
 
         let hexDigits = Array("0123456789abcdef".utf8)
         var characters: [UInt8] = []
@@ -79,25 +75,8 @@ public struct IPCTokenStore {
             return nil
         }
 
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 256)
-        while true {
-            let bytesRead = read(descriptor, &buffer, buffer.count)
-            if bytesRead > 0 {
-                if data.count + bytesRead > 256 {
-                    return nil
-                }
-                data.append(contentsOf: buffer[0..<bytesRead])
-            } else if bytesRead == 0 {
-                break
-            } else if errno == EINTR {
-                continue
-            } else {
-                return nil
-            }
-        }
-
-        guard let raw = String(data: data, encoding: .utf8) else {
+        guard let data = KontextConstants.readAll(from: descriptor, maxBytes: 256),
+              let raw = String(data: data, encoding: .utf8) else {
             return nil
         }
         let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)

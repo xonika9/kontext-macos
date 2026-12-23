@@ -90,7 +90,7 @@ final class SettingsViewModel {
         templatesDirectoryURL: URL = KontextConstants.templatesDirectoryURL(),
         bundle: Bundle = .main,
         fileManager: FileManager = .default,
-        refreshExtensionOnInit: Bool = true
+        refreshStatusOnInit: Bool = true
     ) {
         self.configStore = configStore
         self.tokenStore = tokenStore
@@ -107,26 +107,18 @@ final class SettingsViewModel {
 
         let initialConfig = configStore.loadCached()
         self.actions = initialConfig.actions
-        self.configErrorMessage = initialConfig.hasUnsupportedNewerSchemaVersion
-            ? KontextLocalization.localized(
-                "settings.actions.unsupportedSchemaError",
-                bundle: bundle,
-                value: "Settings were created by a newer version of Kontext. Saving is disabled in this version to avoid overwriting them."
-            )
-            : nil
-        self.isVSCodeInstalled = vsCodeLocator.isInstalled
+        self.isVSCodeInstalled = refreshStatusOnInit && vsCodeLocator.isInstalled
         self.extensionStatus = .unknown
-        self.loginItemStatus = loginItem.status
-        if refreshExtensionOnInit {
+        self.loginItemStatus = refreshStatusOnInit ? loginItem.status : .disabled
+        if initialConfig.hasUnsupportedNewerSchemaVersion {
+            configErrorMessage = unsupportedSchemaErrorMessage()
+        }
+        if refreshStatusOnInit {
             refreshExtensionStatus()
         }
     }
 
     // MARK: - Display state
-
-    var installedVersion: String {
-        updates.installedVersion
-    }
 
     var launchAtLogin: Bool {
         loginItemStatus == .enabled || loginItemStatus == .requiresApproval
@@ -156,13 +148,6 @@ final class SettingsViewModel {
         case let .failed(message):
             return message
         }
-    }
-
-    var updateStatusIsError: Bool {
-        if case .failed = updates.state {
-            return true
-        }
-        return false
     }
 
     var extensionStatusText: String {

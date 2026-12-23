@@ -60,14 +60,6 @@ public final class FinderMenuContextStore: @unchecked Sendable {
         self.maxSnapshots = max(1, maxSnapshots)
     }
 
-    public var snapshotCount: Int {
-        lock.withLock { snapshots.count }
-    }
-
-    public var trackedTagCount: Int {
-        lock.withLock { contextsByTag.count }
-    }
-
     /// Registers a menu snapshot and allocates unique positive tags for its actions.
     /// Returns `nil` for `.sidebar`, which Kontext intentionally does not populate.
     public func registerMenu(
@@ -82,33 +74,24 @@ public final class FinderMenuContextStore: @unchecked Sendable {
             var allocatedTags: [Int] = []
             allocatedTags.reserveCapacity(2 + templateIDs.count)
 
-            let copyPathTag = allocateTagLocked()
-            contextsByTag[copyPathTag] = FinderMenuActionContext(
-                menuKind: menuKind,
-                action: .copyPath,
-                templateID: nil
-            )
-            allocatedTags.append(copyPathTag)
-
-            let openInVSCodeTag = allocateTagLocked()
-            contextsByTag[openInVSCodeTag] = FinderMenuActionContext(
-                menuKind: menuKind,
-                action: .openInVSCode,
-                templateID: nil
-            )
-            allocatedTags.append(openInVSCodeTag)
-
-            var templateItems: [FinderMenuTemplateItem] = []
-            templateItems.reserveCapacity(templateIDs.count)
-            for templateID in templateIDs {
+            func register(_ action: ActionID, templateID: String? = nil) -> Int {
                 let tag = allocateTagLocked()
                 contextsByTag[tag] = FinderMenuActionContext(
                     menuKind: menuKind,
-                    action: .createFile,
+                    action: action,
                     templateID: templateID
                 )
                 allocatedTags.append(tag)
-                templateItems.append(FinderMenuTemplateItem(templateID: templateID, tag: tag))
+                return tag
+            }
+
+            let copyPathTag = register(.copyPath)
+            let openInVSCodeTag = register(.openInVSCode)
+            let templateItems = templateIDs.map { templateID in
+                FinderMenuTemplateItem(
+                    templateID: templateID,
+                    tag: register(.createFile, templateID: templateID)
+                )
             }
 
             snapshots.append(allocatedTags)

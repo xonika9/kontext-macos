@@ -1,20 +1,17 @@
 import SwiftUI
 
-struct ScreenHeader<Leading: View, Trailing: View>: View {
+struct ScreenHeader<Trailing: View>: View {
     let title: String
     let subtitle: String
-    let leading: Leading
     let trailing: Trailing
 
     init(
         title: String,
         subtitle: String,
-        @ViewBuilder leading: () -> Leading,
         @ViewBuilder trailing: () -> Trailing
     ) {
         self.title = title
         self.subtitle = subtitle
-        self.leading = leading()
         self.trailing = trailing()
     }
 
@@ -32,7 +29,6 @@ struct ScreenHeader<Leading: View, Trailing: View>: View {
             .lineLimit(1)
 
             HStack(spacing: 2) {
-                leading
                 Spacer(minLength: 0)
                 trailing
             }
@@ -40,24 +36,15 @@ struct ScreenHeader<Leading: View, Trailing: View>: View {
         }
         .frame(height: PopoverLayout.headerHeight)
         .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(AppTheme.text.opacity(0.08))
-                .frame(height: 1)
+            Hairline()
         }
     }
 }
 
-extension ScreenHeader where Leading == EmptyView {
-    init(
-        title: String,
-        subtitle: String,
-        @ViewBuilder trailing: () -> Trailing
-    ) {
-        self.init(
-            title: title,
-            subtitle: subtitle,
-            leading: { EmptyView() },
-            trailing: trailing
-        )
+struct Hairline: View {
+    var body: some View {
+        Rectangle()
+            .fill(AppTheme.text.opacity(0.08))
+            .frame(height: 1)
     }
 }

@@ -13,8 +13,6 @@ extension VSCodeLocating {
 }
 
 struct VSCodeLocator: VSCodeLocating, Sendable {
-    static let fallbackApplicationURL = VSCodeDiscovery.defaultFallbackApplicationURL
-
     private let discovery: VSCodeDiscovery
 
     init(discovery: VSCodeDiscovery = VSCodeDiscovery()) {

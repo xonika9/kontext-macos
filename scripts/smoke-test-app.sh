@@ -16,8 +16,6 @@ appex_executable="$appex_path/Contents/MacOS/KontextFinderSync"
 appex_resources_dir="$appex_path/Contents/Resources"
 smoke_pids=()
 typeset -A smoke_start_tokens
-entitlements_file=
-macho_candidates_file=
 smoke_temp_root=
 url_dispatcher_script=
 registered_app=
@@ -27,8 +25,6 @@ if [[ -z "$lsregister_tool" ]]; then
   lsregister_tool="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 fi
 
-# Ownership comes from the launch itself: the pid is this shell's child and the
-# kernel start time protects against a recycled pid during cleanup.
 process_field() {
   local pid=$1 column=$2 value
   value=$(ps -p "$pid" -o "$column=" 2>/dev/null) || return 1
@@ -172,12 +168,6 @@ cleanup() {
   fi
   if [[ -n "$smoke_temp_root" ]]; then
     rm -rf "$smoke_temp_root"
-  fi
-  if [[ -n "$entitlements_file" ]]; then
-    rm -f "$entitlements_file"
-  fi
-  if [[ -n "$macho_candidates_file" ]]; then
-    rm -f "$macho_candidates_file"
   fi
 }
 
@@ -388,14 +378,6 @@ SWIFT
 
 dispatch_kontext_url() {
   local url=$1
-  if [[ -n "${KONTEXT_SMOKE_URL_DISPATCHER:-}" ]]; then
-    print -rn -- "$url" | "$KONTEXT_SMOKE_URL_DISPATCHER" "$target_app_path" >/dev/null 2>&1 || {
-      print -u2 "Could not dispatch a kontext URL to target application: $target_app_path"
-      return 1
-    }
-    return 0
-  fi
-
   if [[ -z "$url_dispatcher_script" ]]; then
     url_dispatcher_script="$smoke_temp_root/dispatch-url.swift"
     write_url_dispatcher_script "$url_dispatcher_script"
@@ -434,13 +416,19 @@ plutil -lint "$info_plist"
 plutil -lint "$appex_info_plist"
 
 canonical_feed_url="$release_project_url/releases/latest/download/appcast.xml"
-python3 - "$info_plist_path" "$info_plist" "$appex_info_plist" "$canonical_feed_url" <<'PY'
+bundle_identifier="dev.gotacat.Kontext"
+appex_bundle_identifier="dev.gotacat.Kontext.FinderSync"
+python3 - "$info_plist_path" "$info_plist" "$appex_info_plist" "$canonical_feed_url" \
+  "$bundle_identifier" "$appex_bundle_identifier" <<'PY'
 import base64
 import plistlib
 import re
 import sys
 
-source_path, host_path, appex_path, canonical_feed_url = sys.argv[1:5]
+(
+    source_path, host_path, appex_path, canonical_feed_url,
+    bundle_identifier, appex_bundle_identifier,
+) = sys.argv[1:]
 
 
 def fail(message):
@@ -501,7 +489,7 @@ host_info = load_plist(host_path, "Host Info.plist")
 appex_info = load_plist(appex_path, "FinderSync Info.plist")
 
 require_str(
-    host_info, "CFBundleIdentifier", "dev.gotacat.Kontext",
+    host_info, "CFBundleIdentifier", bundle_identifier,
     label="Host Info.plist", message="Unexpected host CFBundleIdentifier",
 )
 require_str(
@@ -546,8 +534,6 @@ for plist_obj, label in ((source_info, "Source Info.plist"), (host_info, "Packag
         fail(f"{label} SUFeedURL must be served over HTTPS: {feed}")
     if feed != canonical_feed_url:
         fail(f"{label} SUFeedURL does not match canonical feed URL {canonical_feed_url}: {feed}")
-if host_info["SUFeedURL"] != source_info["SUFeedURL"]:
-    fail(f"SUFeedURL does not match Kontext-Info.plist: {host_info['SUFeedURL']}")
 
 source_key = require_str(source_info, "SUPublicEDKey", label="Source Info.plist")
 packaged_key = require_str(host_info, "SUPublicEDKey", label="Packaged Info.plist")
@@ -608,7 +594,7 @@ require_str(
 )
 
 require_str(
-    appex_info, "CFBundleIdentifier", "dev.gotacat.Kontext.FinderSync",
+    appex_info, "CFBundleIdentifier", appex_bundle_identifier,
     label="FinderSync Info.plist",
     message="Unexpected FinderSync CFBundleIdentifier",
 )
@@ -652,9 +638,6 @@ require_str(
 )
 PY
 
-bundle_identifier="dev.gotacat.Kontext"
-appex_bundle_identifier="dev.gotacat.Kontext.FinderSync"
-
 compare_resources "$resources_dir" "Host" Kontext.icns ru.lproj en.lproj
 compare_resources "$appex_resources_dir" "FinderSync" ru.lproj en.lproj
 for language in ru en; do
@@ -682,7 +665,8 @@ appex_architectures=$(lipo -archs "$appex_executable" 2>/dev/null) \
 [[ "$appex_architectures" == "arm64" ]] \
   || fail "FinderSync executable must be arm64 only, got: $appex_architectures"
 
-macho_candidates_file=$(mktemp "${TMPDIR:-/tmp}/kontext-macho.XXXXXX")
+smoke_temp_root=$(mktemp -d "${TMPDIR:-/tmp}/kontext-smoke.XXXXXX")
+macho_candidates_file="$smoke_temp_root/macho-candidates.list"
 python3 - "$target_app_path" "$executable" "$appex_executable" "$macho_candidates_file" <<'PY' || exit 1
 import os
 import stat
@@ -801,8 +785,6 @@ while IFS= read -r -d '' binary; do
   [[ "$architectures" == "arm64" ]] \
     || fail "Bundle binary must be arm64 only: $relative_binary ($architectures)"
 done < "$macho_candidates_file"
-rm -f "$macho_candidates_file"
-macho_candidates_file=
 
 python3 - "$executable" "$appex_executable" <<'PY' || exit 1
 import subprocess
@@ -931,7 +913,7 @@ if forbidden_symbols:
     )
 PY
 
-entitlements_file=$(mktemp "${TMPDIR:-/tmp}/kontext-entitlements.XXXXXX")
+entitlements_file="$smoke_temp_root/entitlements.plist"
 codesign -d --entitlements :- "$appex_path" > "$entitlements_file" 2>/dev/null \
   || fail "Could not read entitlements from FinderSync extension: $appex_path"
 [[ -s "$entitlements_file" ]] \
@@ -1076,7 +1058,6 @@ while (( SECONDS < deadline )); do
 done
 [[ -n "$token" ]] || fail "Application did not create a valid IPC token: $token_file"
 
-smoke_temp_root=$(mktemp -d "${TMPDIR:-/tmp}/kontext-smoke.XXXXXX")
 create_dir="$smoke_temp_root/create"
 reject_dir="$smoke_temp_root/reject"
 mkdir -p "$create_dir" "$reject_dir"

@@ -76,7 +76,7 @@ public enum EnclosingHost {
         return hostAppURL
     }
 
-    private static func normalizedPathWithoutTrailingSlashes(_ path: String) -> String {
+    static func normalizedPathWithoutTrailingSlashes(_ path: String) -> String {
         var result = path
         while result.count > 1 && result.hasSuffix("/") {
             result.removeLast()
@@ -101,24 +101,6 @@ public enum EnclosingHost {
             return nil
         }
 
-        var data = Data()
-        data.reserveCapacity(Int(fileStat.st_size))
-        var buffer = [UInt8](repeating: 0, count: 16_384)
-        while true {
-            let bytesRead = read(descriptor, &buffer, buffer.count)
-            if bytesRead > 0 {
-                if data.count + bytesRead > maxInfoPlistByteCount {
-                    return nil
-                }
-                data.append(contentsOf: buffer[0..<bytesRead])
-            } else if bytesRead == 0 {
-                break
-            } else if errno == EINTR {
-                continue
-            } else {
-                return nil
-            }
-        }
-        return data
+        return KontextConstants.readAll(from: descriptor, maxBytes: maxInfoPlistByteCount)
     }
 }

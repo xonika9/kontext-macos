@@ -21,13 +21,9 @@ content_dir="$staging_root/content"
 staged_dmg="$staging_root/$dmg_name"
 install -d "$content_dir"
 
-# ditto keeps symlinks and code signatures inside the bundle intact.
 ditto "$app_path" "$content_dir/Kontext.app"
 ln -s /Applications "$content_dir/Applications"
 
-# ULMO is the LZMA-compressed UDIF format: the image stays a plain mountable
-# volume, but compresses noticeably better than UDZO's zlib. LZMA images mount
-# on macOS 10.15 and newer; the application itself already requires macOS 26.
 hdiutil create \
   -volname "Kontext $display_version" \
   -srcfolder "$content_dir" \
