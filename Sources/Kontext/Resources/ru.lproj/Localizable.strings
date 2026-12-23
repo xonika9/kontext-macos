@@ -9,14 +9,14 @@
 "popover.subtitle" = "Меню в Finder";
 
 "startup.lockError.title" = "Не удалось запустить Kontext";
-"startup.lockError.message" = "Kontext не смог получить доступ к своей служебной папке. Проверьте права доступа к папке Application Support и попробуйте запустить приложение снова.";
+"startup.lockError.message" = "Нет доступа к папке с данными. Проверь права доступа и свободное место на диске, затем снова открой Kontext.";
 
 "settings.startup.ipcTokenErrorTitle" = "Часть действий в Finder недоступна";
-"settings.startup.ipcTokenError" = "Не удалось подготовить связь между Finder и Kontext. «Скопировать путь» работает, но «Открыть в VS Code» и «Создать файл» недоступны. Повторите попытку или перезапустите Kontext.";
+"settings.startup.ipcTokenError" = "Не удалось подготовить связь между Finder и Kontext. «Скопировать путь» работает, но «Открыть в VS Code» и «Создать файл» недоступны. Повтори попытку или перезапусти Kontext.";
 "settings.startup.retry" = "Повторить";
 
 "settings.actions.section" = "Действия в меню Finder";
-"settings.actions.footer" = "Включайте нужные действия и меняйте их порядок. Изменения сразу применяются в Finder.";
+"settings.actions.footer" = "Включай нужные действия и меняй их порядок. Изменения сразу применяются в Finder.";
 "settings.actions.moveUp" = "Переместить выше";
 "settings.actions.moveDown" = "Переместить ниже";
 "settings.actions.moveUpAccessibility" = "Переместить «%@» выше";
@@ -46,8 +46,8 @@
 "settings.extension.reloading" = "Переустанавливаю…";
 "settings.extension.openSystemSettings" = "Открыть системные настройки";
 "settings.extension.refresh" = "Обновить статус";
-"settings.extension.footer" = "Если пункты Kontext не видны в Finder, включите расширение в разделе «Объекты входа и расширения» системных настроек.";
-"settings.extension.autoRegistrationFailed" = "Не удалось автоматически зарегистрировать расширение Finder при запуске. Нажмите «Переустановить» или включите Kontext в системных настройках.";
+"settings.extension.footer" = "Если пункты Kontext не видны в Finder, включи расширение в разделе «Объекты входа и расширения» системных настроек.";
+"settings.extension.autoRegistrationFailed" = "Не удалось автоматически зарегистрировать расширение Finder при запуске. Нажми «Переустановить» или включи Kontext в системных настройках.";
 
 "settings.general.section" = "Система";
 "settings.general.launchAtLogin" = "Запускать при входе";
@@ -62,29 +62,29 @@
 "settings.updates.preparingTitle" = "Подготавливаю обновления…";
 "settings.updates.preparingDetail" = "Проверка станет доступна после подготовки.";
 "settings.updates.checkingButton" = "Проверяю…";
-"settings.updates.check" = "Проверить";
-"settings.updates.checking" = "Проверка обновлений…";
+"settings.updates.checkNow" = "Проверить обновления";
+"settings.updates.checking" = "Проверяю обновления…";
 "settings.updates.upToDate" = "Установлена последняя версия";
 "settings.updates.available" = "Доступна версия %@";
-"settings.updates.availableDetail" = "Установку подтвердите в окне обновления.";
+"settings.updates.availableDetail" = "Подтверди установку в окне обновления.";
 "settings.updates.failedTitle" = "Не удалось проверить обновления";
 
 "finderExtension.error.registrationFailed" = "Не удалось зарегистрировать расширение Finder.";
 
-"loginItem.error.applicationMustBeInstalled" = "Переместите Kontext в папку «Программы» и откройте его оттуда.";
+"loginItem.error.applicationMustBeInstalled" = "Перемести Kontext в папку «Программы» и открой его оттуда.";
 "loginItem.error.foreignLaunchAgent" = "Файл автозапуска уже принадлежит другому приложению.";
 "loginItem.error.enableFailed" = "Не удалось включить автозапуск.";
 "loginItem.error.disableFailed" = "Не удалось выключить автозапуск.";
 
-"update.error.generic" = "Не удалось проверить обновления. Попробуйте позже.";
-"update.error.diskImage" = "Скопируйте приложение в папку «Программы» — обновления нельзя установить с образа диска.";
-"update.error.translocated" = "Скопируйте приложение в папку «Программы» и запустите его оттуда, иначе обновления не установятся.";
+"update.error.generic" = "Не удалось проверить обновления. Попробуй позже.";
+"update.error.diskImage" = "Скопируй приложение в папку «Программы» — обновления нельзя установить с образа диска.";
+"update.error.translocated" = "Скопируй приложение в папку «Программы» и запусти его оттуда, иначе обновления не установятся.";
 "update.error.insecureFeed" = "Адрес обновлений должен использовать HTTPS.";
 "update.error.readData" = "Не удалось прочитать сведения об обновлении.";
-"update.error.download" = "Не удалось загрузить обновление. Проверьте подключение к интернету.";
+"update.error.download" = "Не удалось загрузить обновление. Проверь подключение к интернету.";
 "update.error.authenticity" = "Не удалось проверить подлинность обновления.";
 "update.error.install" = "Не удалось установить обновление.";
-"update.error.preparation" = "Не удалось подготовить обновления. Перезапустите приложение.";
+"update.error.preparation" = "Не удалось подготовить обновления. Перезапусти приложение.";
 "update.error.unavailable" = "Обновления недоступны в этой сборке.";
 "update.installed.version" = "Установлена версия %@";
 "update.installed.versionWithBuild" = "Установлена версия %@ (%@)";

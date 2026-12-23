@@ -46,7 +46,7 @@ case .failed:
         )
         alert.informativeText = appLocalized(
             "startup.lockError.message",
-            fallback: "Kontext couldn't access its support folder. Check permissions for your Application Support folder and try launching again."
+            fallback: "The data folder isn't accessible. Check its permissions and free disk space, then open Kontext again."
         )
         alert.runModal()
     }

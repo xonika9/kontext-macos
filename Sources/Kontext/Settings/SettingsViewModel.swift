@@ -139,10 +139,10 @@ final class SettingsViewModel {
         case .checking:
             return localized("settings.updates.checking", fallback: "Checking for updates…")
         case .upToDate:
-            return localized("settings.updates.upToDate", fallback: "Kontext is up to date.")
+            return localized("settings.updates.upToDate", fallback: "Latest version installed")
         case let .available(version):
             return String(
-                format: localized("settings.updates.available", fallback: "Version %@ is available."),
+                format: localized("settings.updates.available", fallback: "Version %@ is available"),
                 version
             )
         case let .failed(message):
@@ -157,7 +157,7 @@ final class SettingsViewModel {
         case .disabled:
             return localized("settings.extension.status.disabled", fallback: "Disabled")
         case .notRegistered:
-            return localized("settings.extension.status.notRegistered", fallback: "Not Registered")
+            return localized("settings.extension.status.notRegistered", fallback: "Not registered")
         case .unknown:
             return localized("settings.extension.status.unknown", fallback: "Unknown")
         }

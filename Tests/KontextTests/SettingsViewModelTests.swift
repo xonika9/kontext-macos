@@ -876,11 +876,11 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertFalse(model.canCheckForUpdates)
 
         model.updates.handle(.noUpdateFound)
-        XCTAssertEqual(model.updateStatusMessage, "Kontext is up to date.")
+        XCTAssertEqual(model.updateStatusMessage, "Latest version installed")
 
         model.updates.checkForUpdates()
         model.updates.handle(.foundUpdate(version: "26.12.18.1"))
-        XCTAssertEqual(model.updateStatusMessage, "Version 26.12.18.1 is available.")
+        XCTAssertEqual(model.updateStatusMessage, "Version 26.12.18.1 is available")
 
         model.updates.checkForUpdates()
         model.updates.handle(.failed(message: "Couldn't check"))

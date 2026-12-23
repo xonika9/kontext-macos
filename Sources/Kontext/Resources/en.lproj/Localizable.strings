@@ -9,7 +9,7 @@
 "popover.subtitle" = "Finder context menu";
 
 "startup.lockError.title" = "Couldn't launch Kontext";
-"startup.lockError.message" = "Kontext couldn't access its support folder. Check permissions for your Application Support folder and try launching again.";
+"startup.lockError.message" = "The data folder isn't accessible. Check its permissions and free disk space, then open Kontext again.";
 
 "settings.startup.ipcTokenErrorTitle" = "Some Finder actions are unavailable";
 "settings.startup.ipcTokenError" = "Couldn't prepare the connection between Finder and Kontext. Copy Path still works, but Open in VS Code and New File are unavailable. Retry or restart Kontext.";
@@ -39,7 +39,7 @@
 "settings.extension.section" = "Finder Extension";
 "settings.extension.status.enabled" = "Enabled";
 "settings.extension.status.disabled" = "Disabled";
-"settings.extension.status.notRegistered" = "Not Registered";
+"settings.extension.status.notRegistered" = "Not registered";
 "settings.extension.status.unknown" = "Unknown";
 "settings.extension.activeDetail" = "Kontext actions are active in the Finder context menu.";
 "settings.extension.reload" = "Reload";
@@ -58,13 +58,13 @@
 "settings.general.openLoginItems" = "Approve in System Settings";
 
 "settings.updates.section" = "Updates";
-"settings.updates.unavailableTitle" = "Updates Unavailable";
+"settings.updates.unavailableTitle" = "Updates unavailable";
 "settings.updates.preparingTitle" = "Preparing updates…";
-"settings.updates.preparingDetail" = "Checking will become available once ready.";
+"settings.updates.preparingDetail" = "Checking becomes available once setup finishes.";
 "settings.updates.checkingButton" = "Checking…";
-"settings.updates.check" = "Check";
+"settings.updates.checkNow" = "Check for Updates";
 "settings.updates.checking" = "Checking for updates…";
-"settings.updates.upToDate" = "Kontext is up to date";
+"settings.updates.upToDate" = "Latest version installed";
 "settings.updates.available" = "Version %@ is available";
 "settings.updates.availableDetail" = "Confirm installation in the update window.";
 "settings.updates.failedTitle" = "Couldn't check for updates";

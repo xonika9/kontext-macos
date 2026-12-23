@@ -368,7 +368,7 @@ struct SettingsView: View {
             Button(
                 model.updates.state == .checking
                     ? text("settings.updates.checkingButton", "Checking…")
-                    : text("settings.updates.check", "Check")
+                    : text("settings.updates.checkNow", "Check for Updates")
             ) {
                 model.checkForUpdates()
             }
@@ -385,7 +385,7 @@ struct SettingsView: View {
         case .idle:
             model.updates.isAvailable
                 ? text("settings.updates.section", "Updates")
-                : text("settings.updates.unavailableTitle", "Updates Unavailable")
+                : text("settings.updates.unavailableTitle", "Updates unavailable")
         case .checking, .upToDate, .available:
             model.updateStatusMessage ?? ""
         case .failed:
@@ -408,7 +408,7 @@ struct SettingsView: View {
         if model.updates.state == .preparing {
             return text(
                 "settings.updates.preparingDetail",
-                "Checking will become available once ready."
+                "Checking becomes available once setup finishes."
             )
         }
         if case let .failed(message) = model.updates.state {
