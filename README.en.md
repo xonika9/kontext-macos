@@ -55,9 +55,8 @@ By default Copy Path and Open in VS Code are enabled, while New File is off.
 The popover opens when you click the Kontext icon in the menu bar:
 
 - **Finder Menu Actions** — turn actions on or off and arrange them in the order you prefer with the arrow buttons. Next to "Open in VS Code" you can see whether VS Code was found. The "Open Folder" button for custom templates lives here too.
-- **Launch at Login** — toggle auto-launch at login. If macOS needs your approval, a link to System Settings appears right underneath.
 - **Finder Extension** — extension status, the "Reload" button and an "Open System Settings" link. Use the refresh button in the header to recheck status at any time.
-- **Updates** — the "Check" button and the state of the last check.
+- **System** — the Launch at Login switch and the update check. If macOS needs your approval for launch at login, a link to System Settings appears right underneath. Updates show the "Check" button and the state of the last check.
 
 ### Custom templates
 
