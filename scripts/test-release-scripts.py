@@ -73,6 +73,7 @@ def host_plist():
         "SUPublicEDKey": TEST_PUBLIC_KEY,
         "SUEnableAutomaticChecks": True,
         "SUAutomaticallyUpdate": False,
+        "SUVerifyUpdateBeforeExtraction": True,
         "SUScheduledCheckInterval": 86400,
         "CFBundleIdentifier": "dev.gotacat.Kontext",
         "CFBundleDisplayName": "Kontext",
@@ -489,7 +490,11 @@ class ReleaseScriptTests(unittest.TestCase):
             "sk-proj-" + "A" * 24,
             "sk-ant-" + "B" * 24,
             "ghp_" + "B" * 24,
+            "gho_" + "D" * 24,
             "github_pat_" + "C" * 24,
+            "AKIA" + "0123456789ABCDEF",
+            "xoxb-" + "1234567890-abcdef",
+            "AIza" + "0" * 35,
             "-----BEGIN RSA " + "PRIVATE KEY-----",
         ):
             with self.subTest(prefix=marker[:3]):
@@ -1808,6 +1813,8 @@ exit 0
              ("SUEnableAutomaticChecks", "true")),
             ("automatic-update", {"SUAutomaticallyUpdate": True},
              ("SUAutomaticallyUpdate", "false")),
+            ("verify-before-extraction", {"SUVerifyUpdateBeforeExtraction": False},
+             ("SUVerifyUpdateBeforeExtraction", "true")),
             ("check-interval", {"SUScheduledCheckInterval": 60},
              ("SUScheduledCheckInterval", "does not match")),
             ("check-interval-zero", {"SUScheduledCheckInterval": 0},
@@ -1818,6 +1825,8 @@ exit 0
              ("SUEnableAutomaticChecks", "boolean", "str")),
             ("automatic-update-string", {"SUAutomaticallyUpdate": "false"},
              ("SUAutomaticallyUpdate", "boolean", "str")),
+            ("verify-before-extraction-string", {"SUVerifyUpdateBeforeExtraction": "true"},
+             ("SUVerifyUpdateBeforeExtraction", "boolean", "str")),
         )
         for name, changes, messages in cases:
             with self.subTest(field=name):
@@ -1841,6 +1850,11 @@ exit 0
                 "bool-interval",
                 {"SUScheduledCheckInterval": True},
                 ("SUScheduledCheckInterval", "integer", "bool"),
+            ),
+            (
+                "verify-before-extraction-disabled",
+                {"SUVerifyUpdateBeforeExtraction": False},
+                ("SUVerifyUpdateBeforeExtraction",),
             ),
         )
         original_source = self.info_plist.read_bytes()
@@ -2629,33 +2643,54 @@ if os.environ.get("FAKE_DISPATCHER_FAIL") == "1":
 
 parsed = urllib.parse.urlparse(url)
 query = urllib.parse.parse_qs(parsed.query)
+count_file = state / "dispatch.count"
+dispatch_count = int(count_file.read_text().strip()) + 1 if count_file.exists() else 1
+count_file.write_text(str(dispatch_count))
 log("dispatch_target {}".format(target_app))
 log("dispatch {}".format(parsed.scheme + "://" + parsed.netloc))
+
+
+def maybe_kill_primary():
+    kill_on = os.environ.get("FAKE_DISPATCHER_KILL_PRIMARY_ON")
+    if kill_on and int(kill_on) == dispatch_count:
+        primary_pid_file = state / "primary.pid"
+        if primary_pid_file.exists():
+            os.kill(int(primary_pid_file.read_text().strip()), 9)
+            log("primary_killed_on_dispatch {}".format(dispatch_count))
+
+
 if parsed.scheme != "kontext" or parsed.netloc != "run":
+    maybe_kill_primary()
     sys.exit(0)
 token_path = home / "Library/Application Support/Kontext/ipc.token"
 token = token_path.read_text().strip() if token_path.exists() else ""
 supplied = query.get("token", [""])[0]
 if not token or supplied != token:
     log("open_rejected")
+    maybe_kill_primary()
     sys.exit(0)
 if query.get("action", [""])[0] != "createFile":
     log("open_ignored")
+    maybe_kill_primary()
     sys.exit(0)
 target = query.get("target", [""])[0]
 if not target or not os.path.isdir(target):
     log("open_missing_target")
+    maybe_kill_primary()
     sys.exit(0)
 extension = "md" if query.get("template", [""])[0] == "md" else "txt"
-index = 1
-while True:
-    name = "Untitled.{}".format(extension) if index == 1 else "Untitled {}.{}".format(index, extension)
-    candidate = Path(target) / name
-    if not candidate.exists():
-        candidate.write_text("")
-        log("open_created {}".format(name))
-        break
-    index += 1
+copies = 2 if (dispatch_count == 1 and os.environ.get("FAKE_DISPATCHER_DUPLICATE_FIRST") == "1") else 1
+for _ in range(copies):
+    index = 1
+    while True:
+        name = "Untitled.{}".format(extension) if index == 1 else "Untitled {}.{}".format(index, extension)
+        candidate = Path(target) / name
+        if not candidate.exists():
+            candidate.write_text("")
+            log("open_created {}".format(name))
+            break
+        index += 1
+maybe_kill_primary()
 sys.exit(0)
 '''
 
@@ -2988,6 +3023,27 @@ exit 0
         self.addCleanup(os.close, probe)
         with self.assertRaises(BlockingIOError):
             fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_smoke_test_rejects_duplicate_file_creation_on_first_dispatch(self):
+        result = self.run_smoke(
+            "normal", extra_env={"FAKE_DISPATCHER_DUPLICATE_FIRST": "1"}
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Smoke create directory after first createFile", result.stderr)
+        self.assertIn("Untitled 2.md", result.stderr)
+        self.assertTrue(self.wait_not_running(self.read_pid("primary.pid")))
+
+    def test_smoke_test_rejects_primary_exit_after_url_dispatch(self):
+        for label, dispatch_num in (("after-first-create", "1"), ("after-bad-token", "3")):
+            with self.subTest(point=label):
+                for entry in list(self.state.iterdir()):
+                    entry.unlink()
+                result = self.run_smoke(
+                    "normal", extra_env={"FAKE_DISPATCHER_KILL_PRIMARY_ON": dispatch_num}
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Application exited while handling a kontext URL", result.stderr)
+                self.assertTrue(self.wait_not_running(self.read_pid("primary.pid")))
 
     def test_concurrent_foreign_launch_is_never_signaled(self):
         result = self.run_smoke("concurrent_foreign")

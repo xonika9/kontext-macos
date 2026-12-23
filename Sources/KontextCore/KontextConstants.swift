@@ -14,11 +14,12 @@ public enum KontextConstants {
 
     /// Resolves the real user home directory even inside a sandboxed `.appex`,
     /// where `FileManager.default.homeDirectoryForCurrentUser` points at the sandbox container.
+    /// Fails closed to `/var/empty` when the user record is unavailable.
     public static func realHomeDirectoryURL() -> URL {
         if let passwd = getpwuid(getuid()), let directory = passwd.pointee.pw_dir {
             return URL(fileURLWithPath: String(cString: directory), isDirectory: true)
         }
-        return FileManager.default.homeDirectoryForCurrentUser
+        return URL(fileURLWithPath: "/var/empty", isDirectory: true)
     }
 
     public static func supportDirectoryURL() -> URL {

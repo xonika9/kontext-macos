@@ -98,14 +98,20 @@ public enum FileTemplateCatalog {
         }
 
         var customTemplates: [FileTemplate] = []
+        var isComplete = true
         for entry in entries {
             let name = entry.lastPathComponent
             guard !name.hasPrefix(".") else {
                 continue
             }
-            guard let values = try? entry.resourceValues(forKeys: resourceKeys),
-                  values.isRegularFile == true,
-                  values.isSymbolicLink != true else {
+            let values: URLResourceValues
+            do {
+                values = try entry.resourceValues(forKeys: resourceKeys)
+            } catch {
+                isComplete = false
+                continue
+            }
+            guard values.isRegularFile == true, values.isSymbolicLink != true else {
                 continue
             }
             customTemplates.append(
@@ -129,7 +135,7 @@ public enum FileTemplateCatalog {
         }
 
         templates.append(contentsOf: customTemplates)
-        return TemplateLoadResult(templates: templates, isComplete: true)
+        return TemplateLoadResult(templates: templates, isComplete: isComplete)
     }
 
     static func isMissingDirectoryError(_ error: Error) -> Bool {

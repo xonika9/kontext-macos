@@ -71,6 +71,38 @@ final class TemplateCacheTests: XCTestCase {
         XCTAssertEqual(recoveredLoad.map(\.id), ["txt", "md", "custom:Brief.md"])
     }
 
+    func testTemplateCacheRetriesAfterUnreadableEntryWithUnchangedDirectoryStamp() throws {
+        let directory = try makeTempDirectory()
+        try Data("# Brief".utf8).write(to: directory.appendingPathComponent("Brief.md"))
+
+        let fileManager = UnreadableEntryFileManager()
+        let results = LockedTestState<[TemplateLoadResult]>([])
+        let cache = TemplateCache(
+            templatesDirectoryURL: directory,
+            loader: { url in
+                let result = FileTemplateCatalog.loadTemplatesResult(
+                    templatesDirectory: url,
+                    fileManager: fileManager
+                )
+                results.withLock { $0.append(result) }
+                return result
+            }
+        )
+        let stamp = TemplateCache.directoryStamp(for: directory)
+        let readableIDs = ["txt", "md", "custom:Brief.md"]
+
+        XCTAssertEqual(cache.loadTemplates().map(\.id), readableIDs)
+        XCTAssertEqual(results.value.map(\.isComplete), [false])
+
+        fileManager.listsUnreadableEntry.withLock { $0 = false }
+        XCTAssertEqual(TemplateCache.directoryStamp(for: directory), stamp)
+        XCTAssertEqual(cache.loadTemplates().map(\.id), readableIDs)
+        XCTAssertEqual(results.value.map(\.isComplete), [false, true])
+
+        _ = cache.loadTemplates()
+        XCTAssertEqual(results.value.count, 2, "A complete result must be cached")
+    }
+
     func testTemplateCacheDoesNotOverwriteNewerSnapshotAfterMidFlightInvalidation() {
         let directory = URL(fileURLWithPath: "/tmp/kontext-test-invalidation", isDirectory: true)
         let staleStamp = TemplateDirectoryStamp.present(
@@ -255,5 +287,19 @@ final class TemplateCacheTests: XCTestCase {
         XCTAssertEqual(emptyCache.loadTemplates(), FileTemplateCatalog.builtInTemplates)
         XCTAssertEqual(emptyCache.loadTemplates(), FileTemplateCatalog.builtInTemplates)
         XCTAssertEqual(emptyLoads.value, 1)
+    }
+}
+
+/// Lists an extra entry with no file behind it, so reading its resource values throws.
+private final class UnreadableEntryFileManager: FileManager, @unchecked Sendable {
+    let listsUnreadableEntry = LockedTestState(true)
+
+    override func contentsOfDirectory(
+        at url: URL,
+        includingPropertiesForKeys keys: [URLResourceKey]?,
+        options mask: FileManager.DirectoryEnumerationOptions = []
+    ) throws -> [URL] {
+        let entries = try super.contentsOfDirectory(at: url, includingPropertiesForKeys: keys, options: mask)
+        return listsUnreadableEntry.value ? [url.appendingPathComponent("Unreadable.md")] + entries : entries
     }
 }

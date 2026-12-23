@@ -80,21 +80,12 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
         }
         let vsCodeAppURL = openInVSCodeEnabled ? VSCodeDiscovery().locateApplication() : nil
 
-        let visibleActions: [(ActionEntry, ActionDescriptor)] = config.actions.compactMap { entry in
-            guard entry.isEnabled,
-                  let descriptor = KontextAction.descriptor(for: entry.id),
-                  descriptor.supportedContexts.contains(mappedKind) else {
-                return nil
-            }
-            switch entry.id {
-            case .copyPath:
-                return (entry, descriptor)
-            case .openInVSCode:
-                return vsCodeAppURL != nil ? (entry, descriptor) : nil
-            case .createFile:
-                return !templates.isEmpty ? (entry, descriptor) : nil
-            }
-        }
+        let visibleActions = FinderMenuActions.visibleActions(
+            config: config,
+            menuKind: mappedKind,
+            isVSCodeAvailable: vsCodeAppURL != nil,
+            templates: templates
+        )
 
         guard !visibleActions.isEmpty,
               let registration = menuContextStore.registerMenu(
@@ -107,9 +98,9 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
         let bundle = Bundle(for: KontextFinderSync.self)
         let menu = NSMenu(title: "Kontext")
 
-        for (entry, descriptor) in visibleActions {
+        for descriptor in visibleActions {
             let title = localized(descriptor.localizationKey, bundle: bundle)
-            switch entry.id {
+            switch descriptor.id {
             case .copyPath:
                 let item = makeItem(
                     title: title,

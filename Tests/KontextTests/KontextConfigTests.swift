@@ -587,6 +587,44 @@ final class KontextConfigTests: XCTestCase {
         XCTAssertEqual(try store.load(), updated)
     }
 
+    func testSaveRefusesToOverwriteOversizedConfigAndPreservesExactBytes() throws {
+        let directory = try makeTempDirectory()
+        let fileURL = directory.appendingPathComponent("config.json")
+        let newerJSON = Data("{\"schemaVersion\":2,\"actions\":[]}".utf8)
+        let oversizedData = newerJSON
+            + Data(repeating: 0x20, count: KontextConfigStore.maxConfigBytes + 1 - newerJSON.count)
+        try oversizedData.write(to: fileURL)
+
+        XCTAssertThrowsError(try KontextConfigStore(fileURL: fileURL).save(.default)) { error in
+            XCTAssertEqual(error as? KontextConfigStoreError, .fileTooLarge)
+        }
+
+        XCTAssertEqual(try Data(contentsOf: fileURL), oversizedData)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["config.json"])
+    }
+
+    func testSaveRefusesToReplaceSymlinkedConfigAndPreservesLinkAndTarget() throws {
+        let root = try makeTempDirectory()
+        let directory = root.appendingPathComponent("Support", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let targetURL = root.appendingPathComponent("external.json")
+        let targetData = Data("{\"schemaVersion\":1,\"actions\":[]}".utf8)
+        try targetData.write(to: targetURL)
+        let fileURL = directory.appendingPathComponent("config.json")
+        try FileManager.default.createSymbolicLink(at: fileURL, withDestinationURL: targetURL)
+
+        XCTAssertThrowsError(try KontextConfigStore(fileURL: fileURL).save(.default)) { error in
+            XCTAssertEqual(error as? KontextConfigStoreError, .openFailed(ELOOP))
+        }
+
+        XCTAssertEqual(
+            try FileManager.default.destinationOfSymbolicLink(atPath: fileURL.path),
+            targetURL.path
+        )
+        XCTAssertEqual(try Data(contentsOf: targetURL), targetData)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["config.json"])
+    }
+
     func testSaveFailureDuringAtomicReplaceLeavesExistingFileAndCacheUnchanged() throws {
         let directory = try makeTempDirectory()
         let fileURL = directory.appendingPathComponent("config.json")

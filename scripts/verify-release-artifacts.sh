@@ -186,7 +186,7 @@ fi
   shasum -a 256 --check --status SHA256SUMS >/dev/null 2>&1
 ) || fail "Checksums do not match the artifacts"
 
-if ! offending_artifact=$(python3 - "$signature" "$public_ed_key" "${text_artifacts[@]}" <<'PY'
+if ! offending_artifact=$(python3 - "$signature" "$public_ed_key" "${secret_token_patterns[@]}" -- "${text_artifacts[@]}" <<'PY'
 import base64
 import binascii
 from pathlib import Path
@@ -194,20 +194,15 @@ import re
 import sys
 
 signature, public_key = sys.argv[1:3]
-paths = sys.argv[3:]
+rest = sys.argv[3:]
+separator = rest.index("--")
+raw_patterns = rest[:separator]
+paths = rest[separator + 1:]
 
 SPARKLE_PRIVATE_KEY_BYTES = 32
 SPARKLE_LEGACY_PRIVATE_KEY_BYTES = 96
 
-SECRET_PATTERNS = (
-    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY"),
-    re.compile(r"(?<![A-Za-z0-9_-])gh[pousr]_[A-Za-z0-9_]{20,}"),
-    re.compile(r"(?<![A-Za-z0-9_-])github_pat_[A-Za-z0-9_]{20,}"),
-    re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}"),
-    re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9])"),
-    re.compile(r"(?<![A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,}"),
-    re.compile(r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])"),
-)
+SECRET_PATTERNS = tuple(re.compile(pattern, re.MULTILINE) for pattern in raw_patterns)
 
 
 def decode(token):

@@ -507,10 +507,7 @@ struct SettingsView: View {
 
     private func linkButton(_ title: String, action: @escaping () -> Void) -> some View {
         Button(title, action: action)
-            .buttonStyle(.plain)
-            .font(.system(size: 10, weight: .medium))
-            .foregroundStyle(AppTheme.accent)
-            .pointerStyle(.link)
+            .buttonStyle(AccentLinkButtonStyle())
     }
 
     private func text(_ key: String, _ fallback: String) -> String {

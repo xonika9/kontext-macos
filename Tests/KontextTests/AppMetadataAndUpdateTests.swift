@@ -321,6 +321,20 @@ final class UpdateViewModelTests: XCTestCase {
         XCTAssertTrue(model.canCheck)
     }
 
+    func testRefocusingAnOpenUpdateSessionKeepsTheFoundVersion() {
+        let checker = UpdateCheckerSpy()
+        let model = makeModel(checker: checker)
+
+        model.checkForUpdates()
+        checker.sessionInProgress = true
+        model.handle(.foundUpdate(version: "26.12.18.1"))
+        model.checkForUpdates()
+
+        XCTAssertEqual(model.state, .available(version: "26.12.18.1"))
+        XCTAssertTrue(model.canCheck)
+        XCTAssertEqual(checker.checkCount, 2)
+    }
+
     func testAbsenceOfAnUpdateIsShownAsUpToDate() {
         let checker = UpdateCheckerSpy()
         let model = makeModel(checker: checker)

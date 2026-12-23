@@ -40,6 +40,16 @@ set_release_paths "${KONTEXT_RELEASE_DIR:-"$release_repo_root/dist/release"}"
 
 sparkle_tools="$release_repo_root/.build/artifacts/sparkle/Sparkle/bin"
 
+secret_token_patterns=(
+  '-----BEGIN [A-Z0-9 ]*PRIVATE KEY'
+  '(^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}'
+  '(^|[^A-Za-z0-9_-])gh[pousr]_[A-Za-z0-9_-]{20,}'
+  '(^|[^A-Za-z0-9_-])github_pat_[A-Za-z0-9_-]{20,}'
+  '(^|[^A-Za-z0-9])(AKIA|ASIA)[0-9A-Z]{16}([^A-Za-z0-9]|$)'
+  '(^|[^A-Za-z0-9_-])xox[baprs]-[A-Za-z0-9-]{10,}'
+  '(^|[^A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}([^A-Za-z0-9_-]|$)'
+)
+
 require_command() {
   local tool=$1
   command -v "$tool" >/dev/null 2>&1 || fail "Required tool is missing: $tool"

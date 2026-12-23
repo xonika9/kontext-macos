@@ -19,6 +19,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let templatesDirectoryURL: URL
     private let currentVersion: String
     private let fileManager: FileManager
+    private let terminationGracePeriod: TimeInterval
+    private let replyToTermination: @MainActor (Bool) -> Void
 
     let updates: UpdateViewModel
     let settings: SettingsViewModel
@@ -29,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var updaterStartup: Task<Void, Never>?
     private var extensionRegistrationTask: Task<Void, Never>?
     private var incomingCommandTasks: [UUID: Task<Void, Never>] = [:]
+    private var terminationGraceTimer: Timer?
     private var isTerminating = false
 
     override convenience init() {
@@ -64,7 +67,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         appBundleURL: URL = Bundle.main.bundleURL,
         templatesDirectoryURL: URL = KontextConstants.templatesDirectoryURL(),
         currentVersion: String = AppMetadata.canonicalVersion,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        terminationGracePeriod: TimeInterval = 5,
+        replyToTermination: @escaping @MainActor (Bool) -> Void = {
+            NSApplication.shared.reply(toApplicationShouldTerminate: $0)
+        }
     ) {
         self.tokenReader = tokenReader ?? { tokenStore.readToken() }
         self.extensionManager = extensionManager
@@ -75,6 +82,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         self.templatesDirectoryURL = templatesDirectoryURL
         self.currentVersion = currentVersion
         self.fileManager = fileManager
+        self.terminationGracePeriod = terminationGracePeriod
+        self.replyToTermination = replyToTermination
         self.updates = updates
         self.settings = SettingsViewModel(
             configStore: configStore,
@@ -122,6 +131,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         for url in bufferedURLs {
             handleIncomingURL(url)
         }
+    }
+
+    /// Lets running commands finish so quitting never leaves a half-copied template behind.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        _ = sender
+        guard terminationGraceTimer == nil else {
+            return .terminateLater
+        }
+        guard !incomingCommandTasks.isEmpty else {
+            return .terminateNow
+        }
+
+        // A run loop timer instead of `Task.sleep`: when `terminate` is called from a main-queue
+        // block, the nested termination loop does not drain the main queue, so tasks cannot resume.
+        let timer = Timer(timeInterval: terminationGracePeriod, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.finishDeferredTermination()
+            }
+        }
+        terminationGraceTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        RunLoop.main.add(timer, forMode: .modalPanel)
+
+        Task { [weak self] in
+            await self?.waitForIncomingURLCommands()
+            self?.finishDeferredTermination()
+        }
+        return .terminateLater
+    }
+
+    private func finishDeferredTermination() {
+        guard let timer = terminationGraceTimer else {
+            return
+        }
+        timer.invalidate()
+        terminationGraceTimer = nil
+        replyToTermination(true)
     }
 
     func applicationWillTerminate(_ notification: Notification) {

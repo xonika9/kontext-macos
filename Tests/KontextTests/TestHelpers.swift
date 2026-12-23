@@ -55,7 +55,9 @@ extension XCTestCase {
         singleInstanceGate: SingleInstanceGate? = nil,
         vsCodeLocator: any VSCodeLocating = FakeVSCodeLocator(url: nil),
         tokenReader: (() -> String?)? = nil,
-        appBundleURL: URL? = nil
+        appBundleURL: URL? = nil,
+        terminationGracePeriod: TimeInterval = 5,
+        replyToTermination: @escaping @MainActor (Bool) -> Void = { _ in }
     ) throws -> AppDelegate {
         let root = try root ?? makeTempDirectory(prefix: "kontext-appdelegate")
         let templatesURL = root.appendingPathComponent("Templates", isDirectory: true)
@@ -87,7 +89,9 @@ extension XCTestCase {
             tokenReader: tokenReader,
             appBundleURL: appBundleURL ?? root,
             templatesDirectoryURL: templatesURL,
-            currentVersion: "26.12.18.1"
+            currentVersion: "26.12.18.1",
+            terminationGracePeriod: terminationGracePeriod,
+            replyToTermination: replyToTermination
         )
     }
 }

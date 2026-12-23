@@ -36,6 +36,10 @@ final class SparkleUpdaterService: UpdateChecking {
         controller.updater.canCheckForUpdates
     }
 
+    var sessionInProgress: Bool {
+        controller.updater.sessionInProgress
+    }
+
     func checkForUpdates() {
         NSApplication.shared.activate()
         controller.updater.checkForUpdates()

@@ -10,6 +10,7 @@ enum UpdateState: Equatable, Sendable {
 @MainActor
 protocol UpdateChecking: AnyObject {
     var canCheckForUpdates: Bool { get }
+    var sessionInProgress: Bool { get }
     func checkForUpdates()
 }
 

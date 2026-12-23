@@ -31,6 +31,8 @@ final class IPCTokenStoreTests: XCTestCase {
         let tokenURL = directory.appendingPathComponent("Support/ipc.token")
         try FileManager.default.createDirectory(at: tokenURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data("not-a-valid-token".utf8).write(to: tokenURL)
+        // Without 0600 the permission check rejects the file before its content is validated.
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tokenURL.path)
 
         let store = IPCTokenStore(fileURL: tokenURL)
         XCTAssertNil(store.readToken())

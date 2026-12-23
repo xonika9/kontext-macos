@@ -108,7 +108,7 @@ final class ActionURLCodecTests: XCTestCase {
     func testRejectsWrongScheme() {
         let url = makeURL(scheme: "https", action: "copyPath", token: token, targets: ["/tmp"])
 
-        XCTAssertThrowsError(try ActionURLCodec.decode(url)) { error in
+        XCTAssertThrowsError(try ActionURLCodec.decode(url, expectedToken: token)) { error in
             XCTAssertEqual(error as? ActionURLCodecError, .invalidScheme)
         }
     }
@@ -116,34 +116,31 @@ final class ActionURLCodecTests: XCTestCase {
     func testRejectsWrongHost() {
         let url = makeURL(host: "other", action: "copyPath", token: token, targets: ["/tmp"])
 
-        XCTAssertThrowsError(try ActionURLCodec.decode(url)) { error in
+        XCTAssertThrowsError(try ActionURLCodec.decode(url, expectedToken: token)) { error in
             XCTAssertEqual(error as? ActionURLCodecError, .invalidHost)
         }
     }
 
     func testRejectsUnknownAndMissingActionID() {
         let unknownURL = makeURL(action: "runShell", token: token, targets: ["/tmp"])
-        XCTAssertThrowsError(try ActionURLCodec.decode(unknownURL)) { error in
+        XCTAssertThrowsError(try ActionURLCodec.decode(unknownURL, expectedToken: token)) { error in
             XCTAssertEqual(error as? ActionURLCodecError, .invalidAction)
         }
 
         let missingActionURL = makeURL(action: nil, token: token, targets: ["/tmp"])
-        XCTAssertThrowsError(try ActionURLCodec.decode(missingActionURL)) { error in
+        XCTAssertThrowsError(try ActionURLCodec.decode(missingActionURL, expectedToken: token)) { error in
             XCTAssertEqual(error as? ActionURLCodecError, .invalidAction)
         }
     }
 
     func testRejectsMissingWrongAndEmptyToken() {
         let missingTokenURL = makeURL(action: "copyPath", token: nil, targets: ["/tmp"])
-        XCTAssertThrowsError(try ActionURLCodec.decode(missingTokenURL)) { error in
-            XCTAssertEqual(error as? ActionURLCodecError, .missingToken)
-        }
         XCTAssertThrowsError(try ActionURLCodec.decode(missingTokenURL, expectedToken: token)) { error in
             XCTAssertEqual(error as? ActionURLCodecError, .missingToken)
         }
 
         let emptyTokenURL = makeURL(action: "copyPath", token: "", targets: ["/tmp"])
-        XCTAssertThrowsError(try ActionURLCodec.decode(emptyTokenURL)) { error in
+        XCTAssertThrowsError(try ActionURLCodec.decode(emptyTokenURL, expectedToken: token)) { error in
             XCTAssertEqual(error as? ActionURLCodecError, .missingToken)
         }
 
@@ -270,7 +267,7 @@ final class ActionURLCodecTests: XCTestCase {
         let oversizedForeignURL = URL(string: oversizedForeignString)!
         XCTAssertEqual(oversizedForeignURL.absoluteString.utf8.count, ActionURLCodec.maxEncodedURLBytes + 1)
 
-        XCTAssertThrowsError(try ActionURLCodec.decode(oversizedForeignURL)) { error in
+        XCTAssertThrowsError(try ActionURLCodec.decode(oversizedForeignURL, expectedToken: token)) { error in
             XCTAssertEqual(error as? ActionURLCodecError, .urlTooLarge(ActionURLCodec.maxEncodedURLBytes + 1))
         }
     }

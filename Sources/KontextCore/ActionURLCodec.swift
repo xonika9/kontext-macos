@@ -77,7 +77,7 @@ public enum ActionURLCodec {
         return url
     }
 
-    public static func decode(_ url: URL, expectedToken: String? = nil) throws -> KontextCommand {
+    public static func decode(_ url: URL, expectedToken: String) throws -> KontextCommand {
         try validateURLSize(url)
 
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
@@ -134,10 +134,8 @@ public enum ActionURLCodec {
         guard !token.isEmpty else {
             throw ActionURLCodecError.missingToken
         }
-        if let expectedToken {
-            guard !expectedToken.isEmpty, IPCTokenStore.constantTimeEquals(token, expectedToken) else {
-                throw ActionURLCodecError.tokenMismatch
-            }
+        guard !expectedToken.isEmpty, IPCTokenStore.constantTimeEquals(token, expectedToken) else {
+            throw ActionURLCodecError.tokenMismatch
         }
 
         guard !targetValues.isEmpty else {

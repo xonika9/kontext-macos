@@ -77,7 +77,11 @@ final class UpdateViewModel {
             return
         }
 
-        state = .checking
+        // During an open session Sparkle only refocuses its window and reports nothing back,
+        // so moving to `.checking` would leave the state stuck there.
+        if !checker.sessionInProgress {
+            state = .checking
+        }
         checker.checkForUpdates()
     }
 

@@ -117,6 +117,37 @@ session_is_busy() {
   return 0
 }
 
+session_lock_held() {
+  python3 - "$instance_lock" <<'PY'
+import fcntl
+import os
+import stat
+import struct
+import sys
+
+path = sys.argv[1]
+flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+if hasattr(os, "O_CLOEXEC"):
+    flags |= os.O_CLOEXEC
+
+try:
+    fd = os.open(path, flags)
+except OSError:
+    sys.exit(1)
+
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(1)
+    probe = struct.pack("qqihh", 0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)
+    result = fcntl.fcntl(fd, fcntl.F_GETLK, probe)
+    _, _, _, lock_type, _ = struct.unpack("qqihh", result)
+    sys.exit(0 if lock_type != fcntl.F_UNLCK else 1)
+finally:
+    os.close(fd)
+PY
+}
+
 cleanup_smoke_processes() {
   local pid deadline
   if (( ${#smoke_pids[@]} == 0 )); then
@@ -399,6 +430,22 @@ wait_for_file() {
   [[ -f "$file_path" ]]
 }
 
+assert_directory_entries() {
+  local directory=$1 label=$2
+  shift 2
+  local -a expected=("$@") actual=()
+  local entry
+  while IFS= read -r -d '' entry; do
+    actual+=("${entry:t}")
+  done < <(find "$directory" -mindepth 1 -maxdepth 1 -print0)
+  expected=(${(o)expected})
+  actual=(${(o)actual})
+  local expected_list=${(j:, :)expected}
+  local actual_list=${(j:, :)actual}
+  [[ "${(j:,:)actual}" == "${(j:,:)expected}" ]] \
+    || fail "${label} must contain exactly [${expected_list}]; found [${actual_list}]"
+}
+
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -570,6 +617,17 @@ require_bool(
     host_info, "SUAutomaticallyUpdate", False,
     label="Packaged Info.plist",
     message="SUAutomaticallyUpdate must be false so the user confirms installation",
+)
+
+require_bool(
+    source_info, "SUVerifyUpdateBeforeExtraction", True,
+    label="Source Info.plist",
+    message="Source Info.plist must enable SUVerifyUpdateBeforeExtraction so updates are verified before unpacking",
+)
+require_bool(
+    host_info, "SUVerifyUpdateBeforeExtraction", True,
+    label="Packaged Info.plist",
+    message="SUVerifyUpdateBeforeExtraction must be true so updates are verified before unpacking",
 )
 
 for plist_obj, label in ((source_info, "Source Info.plist"), (host_info, "Packaged Info.plist")):
@@ -1002,13 +1060,19 @@ fi
 
 launch_instance
 primary_pid=$launched_pid
-sleep 1
-if ! require_owned_running "$primary_pid" "Application exited during smoke test: $target_app_path"; then
-  exit 1
-fi
-if ! session_is_busy; then
-  fail "Application did not claim the user session lock: $instance_lock"
-fi
+deadline=$((SECONDS + 10))
+while true; do
+  if ! require_owned_running "$primary_pid" "Application exited during smoke test: $target_app_path"; then
+    exit 1
+  fi
+  if session_lock_held; then
+    break
+  fi
+  if (( SECONDS >= deadline )); then
+    fail "Application did not claim the user session lock: $instance_lock"
+  fi
+  sleep 0.1
+done
 
 launch_instance
 second_pid=$launched_pid
@@ -1071,11 +1135,15 @@ dispatch_kontext_url "$create_url" || exit 1
 if ! wait_for_file "$create_dir/Untitled.md"; then
   fail "Authenticated kontext://run createFile did not create Untitled.md in $create_dir"
 fi
+assert_directory_entries "$create_dir" "Smoke create directory after first createFile" "Untitled.md"
+require_owned_running "$primary_pid" "Application exited while handling a kontext URL: $target_app_path" || exit 1
 
 dispatch_kontext_url "$create_url" || exit 1
 if ! wait_for_file "$create_dir/Untitled 2.md"; then
   fail "Authenticated kontext://run createFile did not create Untitled 2.md in $create_dir"
 fi
+assert_directory_entries "$create_dir" "Smoke create directory after second createFile" "Untitled.md" "Untitled 2.md"
+require_owned_running "$primary_pid" "Application exited while handling a kontext URL: $target_app_path" || exit 1
 
 bad_token=$(printf '0%.0s' {1..64})
 reject_url="kontext://run?action=createFile&target=$(encode_url_component "$reject_dir")&template=md&token=$bad_token"
@@ -1084,6 +1152,8 @@ sleep 1
 if [[ -n "$(find "$reject_dir" -mindepth 1 -print -quit)" ]]; then
   fail "kontext://run with an invalid token created a file in $reject_dir"
 fi
+assert_directory_entries "$create_dir" "Smoke create directory after URL checks" "Untitled.md" "Untitled 2.md"
+require_owned_running "$primary_pid" "Application exited while handling a kontext URL: $target_app_path" || exit 1
 
 registered_appex=1
 pluginkit -a "$appex_path" >/dev/null 2>&1 \
@@ -1110,5 +1180,7 @@ while true; do
 done
 registered_appex=
 registered_app=
+
+require_owned_running "$primary_pid" "Application exited while handling a kontext URL: $target_app_path" || exit 1
 
 print "Smoke test passed: $target_app_path"

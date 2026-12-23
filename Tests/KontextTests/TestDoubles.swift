@@ -13,6 +13,7 @@ struct FakeVSCodeLocator: VSCodeLocating {
 @MainActor
 final class UpdateCheckerSpy: UpdateChecking {
     var canCheckForUpdates = true
+    var sessionInProgress = false
     private(set) var checkCount = 0
 
     func checkForUpdates() {

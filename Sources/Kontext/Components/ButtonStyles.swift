@@ -109,6 +109,30 @@ struct PopoverSecondaryButtonStyle: ButtonStyle {
     }
 }
 
+struct AccentLinkButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        StyleBody(configuration: configuration)
+    }
+
+    private struct StyleBody: View {
+        let configuration: ButtonStyleConfiguration
+
+        @State private var isHovering = false
+
+        var body: some View {
+            configuration.label
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(
+                    isHovering || configuration.isPressed
+                        ? AppTheme.accentHover
+                        : AppTheme.accent
+                )
+                .pointerStyle(.link)
+                .onHover { isHovering = $0 }
+        }
+    }
+}
+
 struct QuietQuitButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         StyleBody(configuration: configuration)
@@ -121,7 +145,7 @@ struct QuietQuitButtonStyle: ButtonStyle {
 
         var body: some View {
             configuration.label
-                .font(.system(size: 11, weight: .medium))
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(
                     isHovering || configuration.isPressed
                         ? AppTheme.danger
@@ -130,7 +154,7 @@ struct QuietQuitButtonStyle: ButtonStyle {
                 .padding(.horizontal, 8)
                 .frame(height: 26)
                 .background {
-                    RoundedRectangle(cornerRadius: 6)
+                    RoundedRectangle(cornerRadius: 7)
                         .fill(
                             configuration.isPressed
                                 ? AppTheme.dangerSoft
