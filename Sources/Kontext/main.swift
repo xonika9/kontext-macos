@@ -27,8 +27,13 @@ case .secondary:
             app.sendEvent(event)
         }
     }
-    for url in earlyURLInterceptor.drainBufferedURLs() {
-        SingleInstanceGate.shared.forwardURLToPrimary(url)
+    let bufferedURLs = earlyURLInterceptor.drainBufferedURLs()
+    if bufferedURLs.isEmpty {
+        SingleInstanceGate.shared.requestActivationOfRunningInstance()
+    } else {
+        for url in bufferedURLs {
+            SingleInstanceGate.shared.forwardURLToPrimary(url)
+        }
     }
     exit(EXIT_SUCCESS)
 

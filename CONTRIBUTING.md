@@ -26,7 +26,12 @@ After changing release scripts or their regression tests:
 
 ```sh
 python3 scripts/test-release-scripts.py
+scripts/release-checks.sh --guards-only
 ```
+
+`scripts/release-checks.sh --guards-only` runs the static hygiene scan and
+version/changelog metadata checks without version monotonicity, building, or
+smoke tests.
 
 After changing packaging, bundled resources or application metadata:
 
@@ -37,12 +42,14 @@ scripts/smoke-test-app.sh dist/Kontext.app
 ```
 
 `scripts/package-app.sh` replaces the ignored `dist/Kontext.app` artifact and
-already runs the static smoke checks. The full smoke test launches that copy,
-and only one instance may own a user session, so quit the installed app first —
-the script reports the bundle identity and the session lock file that is in the
-way. The smoke test registers and unregisters the staged extension and sets
-`KONTEXT_SMOKE_SKIP_REGISTRATION=1` so a development copy never re-registers
-its extension over the installed one.
+already runs the static smoke checks. The full smoke test launches that copy in
+a fresh temporary `KONTEXT_DATA_DIR` (cleaned up on exit) alongside
+`KONTEXT_SMOKE_SKIP_REGISTRATION=1`, so it runs without quitting an installed
+`/Applications/Kontext.app`, never re-registers its extension over the installed
+one, and still refuses to run against `/Applications/Kontext.app` or
+`~/Applications/Kontext.app`. It verifies the single-instance lock,
+authenticated `kontext://run` handling, and staged extension registration
+(unregistering it again on exit).
 
 There is no automated UI test suite. Inspect affected Finder menu and Settings
 flows visually when you change the interface, and check the live Finder

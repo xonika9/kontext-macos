@@ -4,6 +4,19 @@ set -euo pipefail
 
 source "${0:A:h}/release-metadata.sh"
 
+guards_only=0
+while (( $# > 0 )); do
+  case "$1" in
+    --guards-only)
+      guards_only=1
+      ;;
+    *)
+      fail "Unknown option: $1 (usage: scripts/release-checks.sh [--guards-only])"
+      ;;
+  esac
+  shift
+done
+
 step() {
   print "\n=== $1 ==="
 }
@@ -135,6 +148,16 @@ elif (( hygiene_status != 0 )); then
   exit 1
 fi
 print "no key, token, or local path patterns found"
+
+if (( guards_only )); then
+  step "version metadata"
+  require_calendar_version
+  require_matching_extension_version
+  extract_release_notes >/dev/null || exit 1
+  print "$canonical_version metadata is consistent"
+  print "\nStatic release guards passed for $canonical_version"
+  exit 0
+fi
 
 step "release script tests"
 (cd "$release_repo_root" && python3 scripts/test-release-scripts.py)

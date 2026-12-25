@@ -297,11 +297,98 @@ final class LoginItemControllerTests: XCTestCase {
         XCTAssertEqual(notRegisteredSystem.registerCount, 1)
         XCTAssertEqual(directService.status, .enabled)
     }
+
+    func testMainAppLoginItemServiceRegisterRemovesOwnedFallbackAndPreservesForeignFallback() throws {
+        let ownedDir = try makeTempDirectory(prefix: "KontextMainAppRegisterOwnedFallback")
+        let (ownedFallback, ownedPlistURL, _) = makeService(in: ownedDir)
+        try ownedFallback.register()
+        XCTAssertEqual(ownedFallback.status, .enabled)
+
+        let systemService = StubSystemLoginItemService(status: .notRegistered)
+        let mainService = MainAppLoginItemService(service: systemService, fallback: ownedFallback)
+        try mainService.register()
+
+        XCTAssertEqual(systemService.registerCount, 1)
+        XCTAssertEqual(ownedFallback.status, .disabled)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ownedPlistURL.path))
+
+        let foreignDir = try makeTempDirectory(prefix: "KontextMainAppRegisterForeignFallback")
+        let (foreignFallback, foreignPlistURL, _) = makeService(in: foreignDir)
+        let foreignData = try launchAgentPlist(["ProgramArguments": ["/bin/echo", "foreign"]])
+        try foreignData.write(to: foreignPlistURL, options: .atomic)
+
+        let systemServiceForForeign = StubSystemLoginItemService(status: .notRegistered)
+        let mainServiceWithForeign = MainAppLoginItemService(
+            service: systemServiceForForeign,
+            fallback: foreignFallback
+        )
+        try mainServiceWithForeign.register()
+
+        XCTAssertEqual(systemServiceForForeign.registerCount, 1)
+        XCTAssertEqual(try Data(contentsOf: foreignPlistURL), foreignData)
+    }
+
+    func testMainAppLoginItemServiceRegisterFailurePreservesOwnedFallback() throws {
+        let tempDir = try makeTempDirectory(prefix: "KontextMainAppRegisterFail")
+        let (fallback, plistURL, _) = makeService(in: tempDir)
+        try fallback.register()
+        XCTAssertEqual(fallback.status, .enabled)
+
+        let failingSystem = StubSystemLoginItemService(status: .notRegistered)
+        failingSystem.registerError = NSError(domain: "KontextTests", code: 42)
+        let mainService = MainAppLoginItemService(service: failingSystem, fallback: fallback)
+
+        XCTAssertThrowsError(try mainService.register())
+        XCTAssertEqual(fallback.status, .enabled)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: plistURL.path))
+    }
+
+    func testMainAppLoginItemServiceStatusReconcilesStaleOwnedFallbackOnlyWhenSystemEnabled() throws {
+        let tempDir = try makeTempDirectory(prefix: "KontextMainAppStatusReconcile")
+        let (fallback, plistURL, _) = makeService(in: tempDir)
+        try fallback.register()
+        XCTAssertEqual(fallback.status, .enabled)
+
+        let notRegisteredService = MainAppLoginItemService(
+            service: StubSystemLoginItemService(status: .notRegistered),
+            fallback: fallback
+        )
+        XCTAssertEqual(notRegisteredService.status, .enabled)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: plistURL.path))
+
+        let requiresApprovalService = MainAppLoginItemService(
+            service: StubSystemLoginItemService(status: .requiresApproval),
+            fallback: fallback
+        )
+        XCTAssertEqual(requiresApprovalService.status, .requiresApproval)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: plistURL.path))
+
+        let enabledService = MainAppLoginItemService(
+            service: StubSystemLoginItemService(status: .enabled),
+            fallback: fallback
+        )
+        XCTAssertEqual(enabledService.status, .enabled)
+        XCTAssertEqual(fallback.status, .disabled)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: plistURL.path))
+
+        let foreignDir = try makeTempDirectory(prefix: "KontextMainAppStatusForeign")
+        let (foreignFallback, foreignPlistURL, _) = makeService(in: foreignDir)
+        let foreignData = try launchAgentPlist(["KeepAlive": true])
+        try foreignData.write(to: foreignPlistURL, options: .atomic)
+
+        let enabledWithForeign = MainAppLoginItemService(
+            service: StubSystemLoginItemService(status: .enabled),
+            fallback: foreignFallback
+        )
+        XCTAssertEqual(enabledWithForeign.status, .enabled)
+        XCTAssertEqual(try Data(contentsOf: foreignPlistURL), foreignData)
+    }
 }
 
 @MainActor
 private final class StubSystemLoginItemService: SystemLoginItemServicing {
     var status: SMAppService.Status
+    var registerError: Error?
     private(set) var registerCount = 0
     private(set) var unregisterCount = 0
 
@@ -311,6 +398,9 @@ private final class StubSystemLoginItemService: SystemLoginItemServicing {
 
     func register() throws {
         registerCount += 1
+        if let registerError {
+            throw registerError
+        }
         status = .enabled
     }
 

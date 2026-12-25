@@ -54,6 +54,110 @@ final class AppDelegatePopoverTests: XCTestCase {
         XCTAssertNil(root.appearance)
     }
 
+    func testPopoverAnimationRespectsReduceMotionAndUpdatesOnAccessibilityNotification() throws {
+        let motionState = MotionPreferenceStub(reduceMotion: false)
+        let workspaceCenter = NotificationCenter()
+
+        let delegate = try makeIsolatedAppDelegate(
+            reduceMotionEnabled: { motionState.read() },
+            workspaceNotificationCenter: workspaceCenter
+        )
+        delegate.configurePopover()
+        XCTAssertTrue(delegate.popover.animates)
+
+        motionState.reduceMotion = true
+        workspaceCenter.post(
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil
+        )
+        XCTAssertFalse(delegate.popover.animates)
+
+        motionState.reduceMotion = false
+        workspaceCenter.post(
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil
+        )
+        XCTAssertTrue(delegate.popover.animates)
+    }
+
+    func testConfigurePopoverStartsNonAnimatedWhenReduceMotionIsEnabled() throws {
+        let delegate = try makeIsolatedAppDelegate(reduceMotionEnabled: { true })
+        delegate.configurePopover()
+        XCTAssertFalse(delegate.popover.animates)
+    }
+
+    func testShowPopoverRefreshesReduceMotionPreferenceBeforeShowing() throws {
+        let motionState = MotionPreferenceStub(reduceMotion: false)
+        let delegate = try makeIsolatedAppDelegate(reduceMotionEnabled: { motionState.read() })
+        delegate.configurePopover()
+        XCTAssertTrue(delegate.popover.animates)
+
+        motionState.reduceMotion = true
+        _ = delegate.applicationShouldHandleReopen(NSApplication.shared, hasVisibleWindows: false)
+        XCTAssertFalse(delegate.popover.animates)
+
+        motionState.reduceMotion = false
+        _ = delegate.applicationShouldHandleReopen(NSApplication.shared, hasVisibleWindows: false)
+        XCTAssertTrue(delegate.popover.animates)
+    }
+
+    func testPopoverAccessibilityObserverIsRemovedOnTerminationAndReconfiguration() throws {
+        let motionState = MotionPreferenceStub(reduceMotion: false)
+        let workspaceCenter = NotificationCenter()
+
+        let delegate = try makeIsolatedAppDelegate(
+            reduceMotionEnabled: { motionState.read() },
+            workspaceNotificationCenter: workspaceCenter
+        )
+        delegate.configurePopover()
+        delegate.configurePopover()
+        let countAfterConfigure = motionState.queryCount
+
+        motionState.reduceMotion = true
+        workspaceCenter.post(
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil
+        )
+        XCTAssertEqual(
+            motionState.queryCount,
+            countAfterConfigure + 1,
+            "Re-configuring the popover must replace rather than stack observers"
+        )
+        XCTAssertFalse(delegate.popover.animates)
+
+        delegate.applicationWillTerminate(
+            Notification(name: NSApplication.willTerminateNotification)
+        )
+        let countAfterTerminate = motionState.queryCount
+        motionState.reduceMotion = false
+        workspaceCenter.post(
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil
+        )
+        XCTAssertEqual(motionState.queryCount, countAfterTerminate)
+        XCTAssertFalse(delegate.popover.animates)
+    }
+
+    func testPopoverAccessibilityObserverIsRemovedOnDeinit() throws {
+        let motionState = MotionPreferenceStub(reduceMotion: false)
+        let workspaceCenter = NotificationCenter()
+
+        do {
+            let delegate = try makeIsolatedAppDelegate(
+                reduceMotionEnabled: { motionState.read() },
+                workspaceNotificationCenter: workspaceCenter
+            )
+            delegate.configurePopover()
+        }
+
+        let countAfterDeinit = motionState.queryCount
+        workspaceCenter.post(
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil
+        )
+        XCTAssertEqual(motionState.queryCount, countAfterDeinit)
+    }
+
     private func makeMouseEvent(
         type: NSEvent.EventType,
         modifiers: NSEvent.ModifierFlags
@@ -71,5 +175,20 @@ final class AppDelegatePopoverTests: XCTestCase {
                 pressure: 1
             )
         )
+    }
+}
+
+@MainActor
+private final class MotionPreferenceStub {
+    var reduceMotion: Bool
+    private(set) var queryCount = 0
+
+    init(reduceMotion: Bool) {
+        self.reduceMotion = reduceMotion
+    }
+
+    func read() -> Bool {
+        queryCount += 1
+        return reduceMotion
     }
 }

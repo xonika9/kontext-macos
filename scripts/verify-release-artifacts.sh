@@ -156,8 +156,18 @@ PY
 [[ -n "$signature" ]] || fail "Could not read the EdDSA signature"
 
 [[ -x "$sparkle_tools/sign_update" ]] || fail "Signature verifier is missing: sign_update. Run 'swift build' first."
-"$sparkle_tools/sign_update" --verify "$dmg_path" "$signature" >/dev/null 2>&1 \
-  || fail "The disk image does not match the published signature"
+[[ "$keychain_timeout_seconds" =~ '^[1-9][0-9]*$' ]] \
+  || fail "Timeout for Sparkle sign_update --verify must be a positive integer number of seconds, got: $keychain_timeout_seconds"
+sign_verify_status=0
+run_with_timeout "$keychain_timeout_seconds" "Sparkle sign_update --verify" \
+  "$sparkle_tools/sign_update" --verify "$dmg_path" "$signature" >/dev/null 2>&1 \
+  || sign_verify_status=$?
+if (( sign_verify_status == 124 )); then
+  print -u2 "Timed out waiting for Sparkle sign_update --verify after ${keychain_timeout_seconds}s (macOS Keychain may be waiting for interactive approval)"
+  exit 124
+elif (( sign_verify_status != 0 )); then
+  fail "The disk image does not match the published signature"
+fi
 
 # Sparkle's sign_update --verify checks against the Keychain key pair, so also
 # check the published signature directly against the trusted source public key.

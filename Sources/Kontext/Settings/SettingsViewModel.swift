@@ -78,8 +78,12 @@ final class SettingsViewModel {
     @ObservationIgnored private var hasAutomaticExtensionRegistrationFailure = false
 
     init(
-        configStore: KontextConfigStore = KontextConfigStore(),
-        tokenStore: any IPCTokenManaging = IPCTokenStore(),
+        configStore: KontextConfigStore = KontextConfigStore(
+            fileURL: KontextConstants.configFileURL(in: KontextConstants.hostSupportDirectoryURL())
+        ),
+        tokenStore: any IPCTokenManaging = IPCTokenStore(
+            fileURL: KontextConstants.ipcTokenFileURL(in: KontextConstants.hostSupportDirectoryURL())
+        ),
         vsCodeLocator: any VSCodeLocating = VSCodeLocator(),
         extensionManager: any FinderExtensionManaging = FinderExtensionManager(),
         loginItem: LoginItemController = LoginItemController(),
@@ -87,7 +91,9 @@ final class SettingsViewModel {
         notifications: any NotificationPosting = DistributedNotificationPoster(),
         workspaceOpener: any WorkspaceOpening = SystemWorkspaceOpener(),
         appBundleURL: URL = Bundle.main.bundleURL,
-        templatesDirectoryURL: URL = KontextConstants.templatesDirectoryURL(),
+        templatesDirectoryURL: URL = KontextConstants.templatesDirectoryURL(
+            in: KontextConstants.hostSupportDirectoryURL()
+        ),
         bundle: Bundle = .main,
         fileManager: FileManager = .default,
         refreshStatusOnInit: Bool = true

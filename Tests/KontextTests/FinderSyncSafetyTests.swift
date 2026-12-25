@@ -57,6 +57,23 @@ final class FinderSyncSafetyTests: XCTestCase {
         )
     }
 
+    func testFinderSyncNeverUsesHostDataDirectoryOverride() throws {
+        let code = try finderSyncCode()
+
+        XCTAssertFalse(
+            code.contains("hostSupportDirectoryURL"),
+            "Sandboxed FinderSync must stay anchored to the real user home via KontextConstants.supportDirectoryURL()"
+        )
+        XCTAssertFalse(
+            code.contains("KONTEXT_DATA_DIR"),
+            "Sandboxed FinderSync must not honor KONTEXT_DATA_DIR"
+        )
+        XCTAssertFalse(
+            code.contains("dataDirectoryEnvironmentKey"),
+            "Sandboxed FinderSync must not honor KONTEXT_DATA_DIR"
+        )
+    }
+
     private func finderSyncCode() throws -> String {
         let sourceURL = repositoryRoot.appendingPathComponent("Sources/KontextFinderSync/FinderSync.swift")
         return try String(contentsOf: sourceURL, encoding: .utf8)

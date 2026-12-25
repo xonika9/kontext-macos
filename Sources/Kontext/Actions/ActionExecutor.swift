@@ -246,7 +246,9 @@ final class ActionExecutor: @unchecked Sendable {
         fileRevealer: any FileRevealing = SystemFileRevealer(),
         fileManager: FileManager = .default,
         templateCatalog: (any TemplateCatalogProviding)? = nil,
-        templatesDirectoryURL: URL = KontextConstants.templatesDirectoryURL(),
+        templatesDirectoryURL: URL = KontextConstants.templatesDirectoryURL(
+            in: KontextConstants.hostSupportDirectoryURL()
+        ),
         beforeCreateCandidate: @escaping @Sendable (URL) -> Void = { _ in },
         writeChunk: @escaping @Sendable (Int32, UnsafeRawPointer, Int) -> Int = { fd, buffer, count in
             Darwin.write(fd, buffer, count)

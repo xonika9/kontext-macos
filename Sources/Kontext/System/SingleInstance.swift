@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import KontextCore
@@ -116,15 +117,45 @@ enum InstanceIdentity {
         Bundle.main.bundleIdentifier ?? fallbackBundleIdentifier
     }
 
-    static func lockURL(bundleIdentifier: String) -> URL {
-        KontextConstants.supportDirectoryURL()
+    static func lockURL(
+        bundleIdentifier: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        KontextConstants.hostSupportDirectoryURL(environment: environment)
             .appendingPathComponent("\(bundleIdentifier).instance.lock", isDirectory: false)
     }
 
     static func activationNotificationName(
-        bundleIdentifier: String
+        bundleIdentifier: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Notification.Name {
-        Notification.Name("\(bundleIdentifier).activateRunningInstance")
+        scopedNotificationName(
+            base: "\(bundleIdentifier).activateRunningInstance",
+            environment: environment
+        )
+    }
+
+    static func forwardedURLNotificationName(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Notification.Name {
+        scopedNotificationName(
+            base: KontextConstants.forwardedURLNotification.rawValue,
+            environment: environment
+        )
+    }
+
+    private static func scopedNotificationName(
+        base: String,
+        environment: [String: String]
+    ) -> Notification.Name {
+        guard let override = KontextConstants.validatedOverrideDirectoryURL(
+            from: environment[KontextConstants.dataDirectoryEnvironmentKey]
+        ) else {
+            return Notification.Name(base)
+        }
+        let digest = SHA256.hash(data: Data(override.path.utf8))
+        let suffix = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        return Notification.Name("\(base).\(suffix)")
     }
 }
 
@@ -165,7 +196,9 @@ final class ForwardedURLQueue: @unchecked Sendable {
     private let lock = NSLock()
 
     init(
-        directoryURL: URL = KontextConstants.pendingURLsDirectoryURL(),
+        directoryURL: URL = KontextConstants.pendingURLsDirectoryURL(
+            in: KontextConstants.hostSupportDirectoryURL()
+        ),
         fileManager: FileManager = .default,
         maxAge: TimeInterval = ForwardedURLQueue.defaultMaxAge,
         tempFileGracePeriod: TimeInterval = ForwardedURLQueue.defaultTempFileGracePeriod,
@@ -448,9 +481,11 @@ final class DistributedActivationChannel: InstanceActivationChannel {
 
     init(
         name: Notification.Name,
-        forwardedURLName: Notification.Name = KontextConstants.forwardedURLNotification,
+        forwardedURLName: Notification.Name = InstanceIdentity.forwardedURLNotificationName(),
         center: any InstanceNotificationCenter = DistributedNotificationCenter.default(),
-        pendingURLsDirectory: URL = KontextConstants.pendingURLsDirectoryURL()
+        pendingURLsDirectory: URL = KontextConstants.pendingURLsDirectoryURL(
+            in: KontextConstants.hostSupportDirectoryURL()
+        )
     ) {
         self.name = name
         self.forwardedURLName = forwardedURLName
@@ -565,15 +600,30 @@ final class SingleInstanceGate {
         }
     }
 
-    convenience init(bundleIdentifier: String) {
+    convenience init(
+        bundleIdentifier: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) {
+        let supportDirectory = KontextConstants.hostSupportDirectoryURL(environment: environment)
         let name = InstanceIdentity.activationNotificationName(
-            bundleIdentifier: bundleIdentifier
+            bundleIdentifier: bundleIdentifier,
+            environment: environment
+        )
+        let forwardedURLName = InstanceIdentity.forwardedURLNotificationName(
+            environment: environment
         )
         self.init(
             lock: InstanceLock(
-                url: InstanceIdentity.lockURL(bundleIdentifier: bundleIdentifier)
+                url: InstanceIdentity.lockURL(
+                    bundleIdentifier: bundleIdentifier,
+                    environment: environment
+                )
             ),
-            channel: DistributedActivationChannel(name: name)
+            channel: DistributedActivationChannel(
+                name: name,
+                forwardedURLName: forwardedURLName,
+                pendingURLsDirectory: KontextConstants.pendingURLsDirectoryURL(in: supportDirectory)
+            )
         )
     }
 
@@ -610,7 +660,6 @@ final class SingleInstanceGate {
         }
 
         guard acquired else {
-            requestActivationOfRunningInstance()
             claim = .secondary
             return .secondary
         }
@@ -655,7 +704,10 @@ final class SingleInstanceGate {
         onForwardedURL(url)
     }
 
-    private func requestActivationOfRunningInstance() {
+    func requestActivationOfRunningInstance() {
+        guard claim == .secondary else {
+            return
+        }
         for attempt in 0..<Self.activationAttempts {
             if attempt > 0 {
                 sleep(Self.activationRetryDelay)

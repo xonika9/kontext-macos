@@ -21,12 +21,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let fileManager: FileManager
     private let terminationGracePeriod: TimeInterval
     private let replyToTermination: @MainActor (Bool) -> Void
+    private let reduceMotionEnabled: @MainActor () -> Bool
+    private let workspaceNotificationCenter: NotificationCenter
 
     let updates: UpdateViewModel
     let settings: SettingsViewModel
 
     let popover = NSPopover()
     private var appearanceObservation: NSKeyValueObservation?
+    private var accessibilityDisplayObserver: (any NSObjectProtocol)?
     private var statusItem: NSStatusItem?
     private var updater: SparkleUpdaterService?
     private var updaterStartup: Task<Void, Never>?
@@ -36,19 +39,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var isTerminating = false
 
     override convenience init() {
+        let supportDirectory = KontextConstants.hostSupportDirectoryURL()
+        let templatesDirectory = KontextConstants.templatesDirectoryURL(in: supportDirectory)
         self.init(
-            tokenStore: IPCTokenStore(),
-            configStore: KontextConfigStore(),
+            tokenStore: IPCTokenStore(
+                fileURL: KontextConstants.ipcTokenFileURL(in: supportDirectory)
+            ),
+            configStore: KontextConfigStore(
+                fileURL: KontextConstants.configFileURL(in: supportDirectory)
+            ),
             extensionManager: FinderExtensionManager(),
             loginItem: LoginItemController(),
             updates: UpdateViewModel(),
-            executor: ActionExecutor(),
+            executor: ActionExecutor(templatesDirectoryURL: templatesDirectory),
             earlyURLInterceptor: .shared,
             singleInstanceGate: .shared,
             vsCodeLocator: VSCodeLocator(),
             notifications: DistributedNotificationPoster(),
             workspaceOpener: SystemWorkspaceOpener(),
-            templatesDirectoryURL: KontextConstants.templatesDirectoryURL()
+            templatesDirectoryURL: templatesDirectory
         )
     }
 
@@ -66,13 +75,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         workspaceOpener: any WorkspaceOpening = SystemWorkspaceOpener(),
         tokenReader: (() -> String?)? = nil,
         appBundleURL: URL = Bundle.main.bundleURL,
-        templatesDirectoryURL: URL = KontextConstants.templatesDirectoryURL(),
+        templatesDirectoryURL: URL = KontextConstants.templatesDirectoryURL(
+            in: KontextConstants.hostSupportDirectoryURL()
+        ),
         currentVersion: String = AppMetadata.canonicalVersion,
         fileManager: FileManager = .default,
         terminationGracePeriod: TimeInterval = 5,
         replyToTermination: @escaping @MainActor (Bool) -> Void = {
             NSApplication.shared.reply(toApplicationShouldTerminate: $0)
-        }
+        },
+        reduceMotionEnabled: @escaping @MainActor () -> Bool = {
+            NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        },
+        workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter
     ) {
         self.tokenReader = tokenReader ?? { tokenStore.readToken() }
         self.extensionManager = extensionManager
@@ -85,6 +100,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         self.fileManager = fileManager
         self.terminationGracePeriod = terminationGracePeriod
         self.replyToTermination = replyToTermination
+        self.reduceMotionEnabled = reduceMotionEnabled
+        self.workspaceNotificationCenter = workspaceNotificationCenter
         self.updates = updates
         self.settings = SettingsViewModel(
             configStore: configStore,
@@ -103,11 +120,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         super.init()
     }
 
+    isolated deinit {
+        removePopoverObservers()
+    }
+
     // MARK: - Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         _ = notification
         prepareSupportDirectory()
+        settings.refreshLoginItemStatus()
         configureMainMenu()
         configurePopover()
         configureStatusItem()
@@ -176,6 +198,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         cancelUpdaterStartup()
         extensionRegistrationTask?.cancel()
         extensionRegistrationTask = nil
+        removePopoverObservers()
         popover.performClose(nil)
         statusItem = nil
     }
@@ -354,6 +377,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     // MARK: - Popover
 
     func configurePopover() {
+        removePopoverObservers()
         // Without this a popover inherits the menu bar appearance, which follows the
         // wallpaper instead of the system theme.
         appearanceObservation = NSApplication.shared.observe(
@@ -364,13 +388,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self?.popover.appearance = application.effectiveAppearance
             }
         }
+        accessibilityDisplayObserver = workspaceNotificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            Self.dispatchToMain {
+                self?.updatePopoverMotionPreference()
+            }
+        }
         popover.behavior = .transient
-        popover.animates = true
+        updatePopoverMotionPreference()
         popover.delegate = self
         popover.contentSize = NSSize(
             width: PopoverLayout.width,
             height: PopoverLayout.height
         )
+    }
+
+    private func updatePopoverMotionPreference() {
+        popover.animates = !reduceMotionEnabled()
+    }
+
+    private func removePopoverObservers() {
+        appearanceObservation?.invalidate()
+        appearanceObservation = nil
+        if let accessibilityDisplayObserver {
+            workspaceNotificationCenter.removeObserver(accessibilityDisplayObserver)
+            self.accessibilityDisplayObserver = nil
+        }
     }
 
     func installPopoverContentIfNeeded() {
@@ -411,6 +457,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func showPopover() {
+        updatePopoverMotionPreference()
         guard let button = statusItem?.button else {
             return
         }

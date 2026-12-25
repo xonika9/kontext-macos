@@ -8,6 +8,7 @@ public enum KontextConstants {
     public static let urlHost = "run"
     public static let vsCodeBundleIdentifier = "com.microsoft.VSCode"
     public static let vsCodeFallbackApplicationPath = "/Applications/Visual Studio Code.app"
+    public static let dataDirectoryEnvironmentKey = "KONTEXT_DATA_DIR"
 
     public static let configChangedNotification = Notification.Name("dev.gotacat.Kontext.configDidChange")
     public static let forwardedURLNotification = Notification.Name("dev.gotacat.Kontext.forwardedURL")
@@ -29,19 +30,46 @@ public enum KontextConstants {
             .appendingPathComponent("Kontext", isDirectory: true)
     }
 
-    public static func configFileURL() -> URL {
-        supportDirectoryURL().appendingPathComponent("config.json", isDirectory: false)
+    /// Validates a `KONTEXT_DATA_DIR` override: it must be an absolute, non-root, NUL-free path.
+    public static func validatedOverrideDirectoryURL(from rawValue: String?) -> URL? {
+        guard let rawValue, !rawValue.isEmpty, rawValue.hasPrefix("/") else {
+            return nil
+        }
+        guard !rawValue.unicodeScalars.contains("\0") else {
+            return nil
+        }
+        let standardized = URL(fileURLWithPath: rawValue, isDirectory: true).standardizedFileURL
+        guard standardized.path != "/", standardized.path.hasPrefix("/") else {
+            return nil
+        }
+        return standardized
     }
 
-    public static func ipcTokenFileURL() -> URL {
-        supportDirectoryURL().appendingPathComponent("ipc.token", isDirectory: false)
+    /// Resolves the host app's support directory, honoring a validated `KONTEXT_DATA_DIR`
+    /// override for isolated runs while leaving `supportDirectoryURL()` anchored to the
+    /// real user home for the sandboxed Finder extension.
+    public static func hostSupportDirectoryURL(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        if let override = validatedOverrideDirectoryURL(from: environment[dataDirectoryEnvironmentKey]) {
+            return override
+        }
+        return supportDirectoryURL()
     }
 
-    public static func templatesDirectoryURL() -> URL {
-        supportDirectoryURL().appendingPathComponent("Templates", isDirectory: true)
+    public static func configFileURL(in directory: URL? = nil) -> URL {
+        (directory ?? supportDirectoryURL()).appendingPathComponent("config.json", isDirectory: false)
     }
 
-    public static func pendingURLsDirectoryURL() -> URL {
-        supportDirectoryURL().appendingPathComponent("pending-urls", isDirectory: true)
+    public static func ipcTokenFileURL(in directory: URL? = nil) -> URL {
+        (directory ?? supportDirectoryURL()).appendingPathComponent("ipc.token", isDirectory: false)
+    }
+
+    public static func templatesDirectoryURL(in directory: URL? = nil) -> URL {
+        (directory ?? supportDirectoryURL()).appendingPathComponent("Templates", isDirectory: true)
+    }
+
+    public static func pendingURLsDirectoryURL(in directory: URL? = nil) -> URL {
+        (directory ?? supportDirectoryURL()).appendingPathComponent("pending-urls", isDirectory: true)
     }
 }

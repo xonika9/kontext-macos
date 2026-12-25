@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# `swift build` and `swift test` require the macOS 26 SDK, which is not yet
+# available on GitHub-hosted `macos-15` runners. Until a macOS 26 runner is
+# available, CI verifies plists/localizations, static release guards and
+# metadata parity (without version monotonicity, which fails on tagged release
+# commits), and the release-script regression suite.
+jobs:
+  verify:
+    timeout-minutes: 20
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Lint plists and localizations
+        run: |
+          plutil -lint \
+            Sources/Kontext/Resources/Kontext-Info.plist \
+            Sources/KontextFinderSync/Resources/KontextFinderSync-Info.plist \
+            Sources/KontextFinderSync/Resources/KontextFinderSync.entitlements \
+            Sources/Kontext/Resources/en.lproj/Localizable.strings \
+            Sources/Kontext/Resources/ru.lproj/Localizable.strings \
+            Sources/KontextFinderSync/Resources/en.lproj/Localizable.strings \
+            Sources/KontextFinderSync/Resources/ru.lproj/Localizable.strings
+      - name: Run static release guards and metadata checks
+        run: scripts/release-checks.sh --guards-only
+      - name: Run release script tests
+        run: python3 scripts/test-release-scripts.py

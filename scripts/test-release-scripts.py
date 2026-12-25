@@ -709,6 +709,180 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertIn("full smoke test failed", failing.stderr)
         self.assertFalse(artifacts_marker.exists())
 
+    def test_release_checks_guards_only_runs_static_guards_and_rejects_unknown_flags(self):
+        nested_marker = self.root / "nested-tests-ran"
+        build_marker = self.root / "build-ran"
+        package_marker = self.root / "package-ran"
+        smoke_marker = self.root / "smoke-ran"
+        artifacts_marker = self.root / "artifacts-ran"
+        fake_bin = self.prepare_release_check_repo(
+            swift_script='#!/bin/sh\ntouch "$BUILD_MARKER"\nexit 0\n'
+        )
+        write_executable(
+            self.scripts / "test-release-scripts.py",
+            f"#!/usr/bin/env python3\nfrom pathlib import Path\nPath({str(nested_marker)!r}).touch()\n",
+        )
+        write_executable(
+            self.scripts / "package-app.sh",
+            f"#!/bin/sh\ntouch '{package_marker}'\nexit 0\n",
+        )
+        write_executable(
+            self.scripts / "smoke-test-app.sh",
+            f"#!/bin/sh\ntouch '{smoke_marker}'\nexit 0\n",
+        )
+        write_executable(
+            self.scripts / "build-release-artifacts.sh",
+            f"#!/bin/sh\ntouch '{artifacts_marker}'\nexit 0\n",
+        )
+        # Tag the current version so full release-checks.sh would fail monotonicity.
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "fixture")
+        self.git("tag", f"v{HOST_VERSION}")
+
+        env = env_with_path(fake_bin, BUILD_MARKER=build_marker)
+        all_markers = (
+            nested_marker, build_marker, package_marker, smoke_marker, artifacts_marker
+        )
+
+        result = self.run_script("release-checks.sh", "--guards-only", env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Static release guards passed", result.stdout)
+        for marker in all_markers:
+            self.assertFalse(marker.exists(), f"{marker.name} must not run under --guards-only")
+
+        unknown = self.run_script("release-checks.sh", "--unknown-flag", env=env)
+        self.assertNotEqual(unknown.returncode, 0)
+        self.assertIn("Unknown option: --unknown-flag", unknown.stderr)
+        for marker in all_markers:
+            self.assertFalse(marker.exists())
+
+        secret_file = self.root / "leaked.txt"
+        secret_token = "sk-proj-" + "Z" * 24
+        secret_file.write_text(secret_token + "\n")
+        try:
+            secret_fail = self.run_script("release-checks.sh", "--guards-only", env=env)
+            self.assertNotEqual(secret_fail.returncode, 0)
+            self.assertIn("leaked.txt", secret_fail.stderr)
+            self.assertNotIn(secret_token, secret_fail.stdout + secret_fail.stderr)
+        finally:
+            secret_file.unlink()
+
+        local_user = "bo" + "b"
+        path_file = self.root / "local-path.txt"
+        path_file.write_text(f"/Users/{local_user}/Documents/notes.md\n")
+        try:
+            path_fail = self.run_script("release-checks.sh", "--guards-only", env=env)
+            self.assertNotEqual(path_fail.returncode, 0)
+            self.assertIn("local-path.txt:1: local-home-path", path_fail.stderr)
+            self.assertNotIn(local_user, path_fail.stdout + path_fail.stderr)
+        finally:
+            path_file.unlink()
+
+        original_ext_plist = self.extension_info_plist.read_bytes()
+        try:
+            update_plist(self.extension_info_plist, CFBundleVersion="26.11.22.9")
+            parity_fail = self.run_script("release-checks.sh", "--guards-only", env=env)
+            self.assertNotEqual(parity_fail.returncode, 0)
+            self.assertIn("FinderSync CFBundleVersion", parity_fail.stderr)
+        finally:
+            self.extension_info_plist.write_bytes(original_ext_plist)
+
+    def test_run_with_timeout_succeeds_and_terminates_hung_process_group(self):
+        fast = subprocess.run(
+            [
+                "/bin/zsh", "-c",
+                "source scripts/release-metadata.sh; run_with_timeout 5 'fast check' /bin/sh -c 'printf ok'",
+            ],
+            cwd=self.root, text=True, capture_output=True, timeout=20,
+        )
+        self.assertEqual(fast.returncode, 0, fast.stdout + fast.stderr)
+        self.assertEqual(fast.stdout, "ok")
+
+        invalid = subprocess.run(
+            [
+                "/bin/zsh", "-c",
+                "source scripts/release-metadata.sh; run_with_timeout 0 'invalid check' /usr/bin/true",
+            ],
+            cwd=self.root, text=True, capture_output=True, timeout=20,
+        )
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn("positive integer", invalid.stderr)
+
+        pids_file = self.root / "hung-pids.txt"
+        hung_helper = self.root / "hung-helper.sh"
+        write_executable(
+            hung_helper,
+            "#!/bin/sh\n"
+            "/bin/sleep 30 &\n"
+            "child=$!\n"
+            f"printf '%s %s\\n' \"$$\" \"$child\" > '{pids_file}'\n"
+            "wait \"$child\"\n",
+        )
+        started = time.monotonic()
+        timed_out = subprocess.run(
+            [
+                "/bin/zsh", "-c",
+                f"source scripts/release-metadata.sh; run_with_timeout 1 'hung helper' '{hung_helper}'",
+            ],
+            cwd=self.root, text=True, capture_output=True, timeout=20,
+        )
+        elapsed = time.monotonic() - started
+        self.assertEqual(timed_out.returncode, 124, timed_out.stdout + timed_out.stderr)
+        self.assertIn("Timed out waiting for hung helper after 1s", timed_out.stderr)
+        self.assertIn("Keychain", timed_out.stderr)
+        self.assertLess(elapsed, 8.0)
+
+        parent_pid, child_pid = map(int, pids_file.read_text().split())
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            alive = []
+            for pid in (parent_pid, child_pid):
+                probe = subprocess.run(
+                    ["/bin/ps", "-p", str(pid), "-o", "stat="],
+                    text=True, capture_output=True,
+                )
+                state = probe.stdout.strip()
+                if probe.returncode == 0 and state and not state.startswith("Z"):
+                    alive.append(pid)
+            if not alive:
+                break
+            time.sleep(0.05)
+        self.assertEqual(alive, [], f"Timed-out process group members still alive: {alive}")
+
+    def test_sparkle_keychain_helpers_respect_timeout_env(self):
+        self.git("init", "-q")
+        (self.root / "CHANGELOG.md").write_text(
+            "## 26.11.22.1 — 2026-11-22\n\nFixture notes.\n"
+        )
+        write_executable(self.scripts / "make-dmg.sh", '''#!/bin/zsh
+source "${0:A:h}/release-metadata.sh"
+print -r -- fixture-disk-image > "$dmg_path"
+''')
+        write_executable(
+            self.tools / "generate_appcast",
+            "#!/bin/sh\n/bin/sleep 30\n",
+        )
+        build_timeout = self.run_script(
+            "build-release-artifacts.sh",
+            env=dict(os.environ, KONTEXT_KEYCHAIN_TIMEOUT_SECONDS="1"),
+        )
+        self.assertEqual(build_timeout.returncode, 124, build_timeout.stdout + build_timeout.stderr)
+        self.assertIn("Timed out waiting for Sparkle generate_appcast after 1s", build_timeout.stderr)
+
+        artifacts = self.root / "dist/release"
+        self.make_artifacts(artifacts)
+        (artifacts / "RELEASE_NOTES.md").write_text("Fixture notes\n")
+        write_executable(
+            self.tools / "sign_update",
+            "#!/bin/sh\n/bin/sleep 30\n",
+        )
+        verify_timeout = self.run_script(
+            "verify-release-artifacts.sh",
+            env=dict(os.environ, KONTEXT_KEYCHAIN_TIMEOUT_SECONDS="1"),
+        )
+        self.assertEqual(verify_timeout.returncode, 124, verify_timeout.stdout + verify_timeout.stderr)
+        self.assertIn("Timed out waiting for Sparkle sign_update --verify after 1s", verify_timeout.stderr)
+
     def check_version(self, short, canonical, heading,
                       extension_short=None, extension_canonical=None):
         extension_short = short if extension_short is None else extension_short
@@ -2499,7 +2673,8 @@ import sys
 import time
 
 home = Path(os.environ["HOME"])
-support_dir = home / "Library/Application Support/Kontext"
+data_dir_env = os.environ.get("KONTEXT_DATA_DIR", "")
+support_dir = Path(data_dir_env) if data_dir_env else (home / "Library/Application Support/Kontext")
 lock_path = support_dir / "dev.gotacat.Kontext.instance.lock"
 token_path = support_dir / "ipc.token"
 state = Path(os.environ["FAKE_APP_STATE"])
@@ -2537,14 +2712,16 @@ launches = state / "launches"
 count = int(launches.read_text()) if launches.exists() else 0
 count += 1
 launches.write_text(str(count))
-log("launch {} {} skip_registration={}".format(
-    count, scenario, os.environ.get("KONTEXT_SMOKE_SKIP_REGISTRATION", "")))
+if data_dir_env:
+    (state / "data_dir.path").write_text(data_dir_env)
+log("launch {} {} skip_registration={} data_dir={}".format(
+    count, scenario, os.environ.get("KONTEXT_SMOKE_SKIP_REGISTRATION", ""), data_dir_env))
 if count == 1:
     (state / "primary.pid").write_text("{}\n".format(os.getpid()))
 elif count == 2:
     (state / "second.pid").write_text("{}\n".format(os.getpid()))
 
-if scenario == "concurrent_foreign":
+if scenario == "concurrent_foreign" and count == 1:
     child_env = dict(os.environ, FAKE_APP_ROLE="foreign_holder")
     subprocess.Popen(
         [sys.executable, __file__],
@@ -2561,6 +2738,9 @@ if scenario == "concurrent_foreign":
             sys.exit(2)
         time.sleep(0.02)
     log("foreign_ready")
+    # Keep primary alive briefly after the foreign holder takes the lock so the
+    # lock-wait loop is guaranteed to poll while both processes exist.
+    time.sleep(0.25)
 
 if scenario == "hung_second" and count >= 2:
     install_handlers()
@@ -2662,7 +2842,11 @@ def maybe_kill_primary():
 if parsed.scheme != "kontext" or parsed.netloc != "run":
     maybe_kill_primary()
     sys.exit(0)
-token_path = home / "Library/Application Support/Kontext/ipc.token"
+data_dir_file = state / "data_dir.path"
+if data_dir_file.exists():
+    token_path = Path(data_dir_file.read_text().strip()) / "ipc.token"
+else:
+    token_path = home / "Library/Application Support/Kontext/ipc.token"
 token = token_path.read_text().strip() if token_path.exists() else ""
 supplied = query.get("token", [""])[0]
 if (not token or supplied != token) and os.environ.get("FAKE_DISPATCHER_IGNORE_TOKEN") != "1":
@@ -2895,6 +3079,10 @@ exit 0
         self.assertIn("primary_claimed", events)
         self.assertIn("launch 2 normal skip_registration=1", events)
         self.assertIn("secondary_exit", events)
+        data_dir_text = (self.state / "data_dir.path").read_text().strip()
+        self.assertTrue(data_dir_text.startswith(str(self.tmpdir.resolve())))
+        self.assertIn(f"launch 1 normal skip_registration=1 data_dir={data_dir_text}", events)
+        self.assertIn(f"launch 2 normal skip_registration=1 data_dir={data_dir_text}", events)
         self.assertIn("open_created Untitled.md", events)
         self.assertIn("open_created Untitled 2.md", events)
         self.assertIn("open_rejected", events)
@@ -3009,18 +3197,17 @@ exit 0
                 self.assertFalse(events_log.exists())
                 self.assertEqual(list(self.tmpdir.iterdir()), [])
 
-    def test_smoke_test_detects_already_busy_session_without_launching(self):
+    def test_smoke_test_succeeds_while_real_session_lock_is_held(self):
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         descriptor = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         self.addCleanup(os.close, descriptor)
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
         result = self.run_smoke("normal")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("dev.gotacat.Kontext", result.stderr)
-        self.assertIn(str(self.lock_path), result.stderr)
-        self.assertIn("owns this user session", result.stderr)
-        self.assertFalse((self.state / "events.log").exists())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"Smoke test passed: {self.app.resolve()}", result.stdout)
+        self.assertFalse((self.lock_path.parent / "ipc.token").exists())
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
         probe = os.open(self.lock_path, os.O_RDWR)
         self.addCleanup(os.close, probe)
         with self.assertRaises(BlockingIOError):
@@ -3070,6 +3257,7 @@ exit 0
         self.assertIn("Application exited during smoke test", result.stderr)
         foreign_pid = self.read_pid("foreign.pid")
         self.assertTrue(self.process_running(foreign_pid))
+        self.assertFalse((self.state / "second.pid").exists())
         self.assertFalse((self.state / "signal.marker").exists())
         events = (self.state / "events.log").read_text()
         self.assertIn("foreign_claimed", events)

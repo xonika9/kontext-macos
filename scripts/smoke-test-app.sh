@@ -17,6 +17,7 @@ appex_resources_dir="$appex_path/Contents/Resources"
 smoke_pids=()
 typeset -A smoke_start_tokens
 smoke_temp_root=
+smoke_data_dir=
 url_dispatcher_script=
 registered_app=
 registered_appex=
@@ -96,7 +97,7 @@ require_owned_running() {
 launched_pid=
 launch_instance() {
   local pid token
-  env KONTEXT_SMOKE_SKIP_REGISTRATION=1 "$executable" >/dev/null 2>&1 &
+  env KONTEXT_SMOKE_SKIP_REGISTRATION=1 KONTEXT_DATA_DIR="$smoke_data_dir" "$executable" >/dev/null 2>&1 &
   pid=$!
   [[ "$pid" == <-> && "$pid" != 0 ]] || fail "Could not start application: $target_app_path"
   smoke_pids+=("$pid")
@@ -117,7 +118,9 @@ session_is_busy() {
 }
 
 session_lock_held() {
-  python3 - "$instance_lock" <<'PY'
+  local expected_pid=${1:-}
+  python3 - "$instance_lock" "$expected_pid" <<'PY'
+import ctypes
 import fcntl
 import os
 import stat
@@ -125,6 +128,7 @@ import struct
 import sys
 
 path = sys.argv[1]
+expected_pid_raw = sys.argv[2] if len(sys.argv) > 2 else ""
 flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 if hasattr(os, "O_CLOEXEC"):
     flags |= os.O_CLOEXEC
@@ -141,7 +145,76 @@ try:
     probe = struct.pack("qqihh", 0, 0, 0, fcntl.F_WRLCK, os.SEEK_SET)
     result = fcntl.fcntl(fd, fcntl.F_GETLK, probe)
     _, _, _, lock_type, _ = struct.unpack("qqihh", result)
-    sys.exit(0 if lock_type != fcntl.F_UNLCK else 1)
+    if lock_type == fcntl.F_UNLCK:
+        sys.exit(1)
+    if not expected_pid_raw:
+        sys.exit(0)
+    try:
+        expected_pid = int(expected_pid_raw)
+    except ValueError:
+        sys.exit(1)
+
+    # BSD flock(2) reports l_pid == -1 via F_GETLK on macOS; verify that
+    # expected_pid itself holds an open vnode descriptor to this exact inode
+    # with XNU's FHASLOCK (0x4000) fileglob flag set.
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+    libproc.proc_pidinfo.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int
+    ]
+    libproc.proc_pidinfo.restype = ctypes.c_int
+    libproc.proc_pidfdinfo.argtypes = [
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int
+    ]
+    libproc.proc_pidfdinfo.restype = ctypes.c_int
+
+    PROC_PIDLISTFDS = 1
+    PROC_PIDFDVNODEINFO = 1
+    PROX_FDTYPE_VNODE = 1
+    VNODE_FDINFO_SIZE = 176
+    FHASLOCK = 0x4000
+
+    class ProcFDInfo(ctypes.Structure):
+        _fields_ = [("proc_fd", ctypes.c_int32), ("proc_fdtype", ctypes.c_uint32)]
+
+    target_dev = st.st_dev & 0xFFFFFFFF
+    target_ino = st.st_ino
+
+    fd_entry_size = ctypes.sizeof(ProcFDInfo)
+    fds = None
+    got = 0
+    for _ in range(2):
+        buf_size = libproc.proc_pidinfo(expected_pid, PROC_PIDLISTFDS, 0, None, 0)
+        if buf_size <= 0:
+            sys.exit(1)
+        count = (buf_size // fd_entry_size) + 16
+        fds = (ProcFDInfo * count)()
+        got = libproc.proc_pidinfo(
+            expected_pid, PROC_PIDLISTFDS, 0, fds, ctypes.sizeof(fds)
+        )
+        if got <= 0:
+            sys.exit(1)
+        if got < ctypes.sizeof(fds):
+            break
+
+    vnode_buf = ctypes.create_string_buffer(VNODE_FDINFO_SIZE)
+    for index in range(got // fd_entry_size):
+        if fds[index].proc_fdtype != PROX_FDTYPE_VNODE:
+            continue
+        size = libproc.proc_pidfdinfo(
+            expected_pid,
+            fds[index].proc_fd,
+            PROC_PIDFDVNODEINFO,
+            vnode_buf,
+            VNODE_FDINFO_SIZE,
+        )
+        if size < 40:
+            continue
+        fi_openflags = struct.unpack_from("I", vnode_buf.raw, 0)[0]
+        vst_dev, _, _, vst_ino = struct.unpack_from("IHHQ", vnode_buf.raw, 24)
+        if vst_dev == target_dev and vst_ino == target_ino and (fi_openflags & FHASLOCK):
+            sys.exit(0)
+
+    sys.exit(1)
 finally:
     os.close(fd)
 PY
@@ -723,6 +796,7 @@ appex_architectures=$(lipo -archs "$appex_executable" 2>/dev/null) \
   || fail "FinderSync executable must be arm64 only, got: $appex_architectures"
 
 smoke_temp_root=$(mktemp -d "${TMPDIR:-/tmp}/kontext-smoke.XXXXXX")
+smoke_temp_root=${smoke_temp_root:A}
 macho_candidates_file="$smoke_temp_root/macho-candidates.list"
 python3 - "$target_app_path" "$executable" "$appex_executable" "$macho_candidates_file" <<'PY' || exit 1
 import os
@@ -1049,11 +1123,11 @@ if [[ "${KONTEXT_SMOKE_STATIC_ONLY:-0}" == "1" ]]; then
   exit 0
 fi
 
-instance_lock="$HOME/Library/Application Support/Kontext/$bundle_identifier.instance.lock"
+smoke_data_dir="$smoke_temp_root/data"
+instance_lock="$smoke_data_dir/$bundle_identifier.instance.lock"
 if session_is_busy; then
-  print -u2 "Another copy of Kontext already owns this user session (bundle $bundle_identifier)."
+  print -u2 "Another copy of Kontext already owns this smoke data directory (bundle $bundle_identifier)."
   print -u2 "Session lock is held: $instance_lock"
-  print -u2 "Quit the running copy before running the smoke test."
   exit 1
 fi
 
@@ -1064,7 +1138,7 @@ while true; do
   if ! require_owned_running "$primary_pid" "Application exited during smoke test: $target_app_path"; then
     exit 1
   fi
-  if session_lock_held; then
+  if session_lock_held "$primary_pid"; then
     break
   fi
   if (( SECONDS >= deadline )); then
@@ -1105,7 +1179,7 @@ if ! require_owned_running "$primary_pid" "The original instance exited during s
   exit 1
 fi
 
-token_file="$HOME/Library/Application Support/Kontext/ipc.token"
+token_file="$smoke_data_dir/ipc.token"
 token=
 deadline=$((SECONDS + 5))
 while (( SECONDS < deadline )); do

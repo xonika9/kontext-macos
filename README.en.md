@@ -134,7 +134,7 @@ scripts/package-app.sh
 scripts/smoke-test-app.sh dist/Kontext.app
 ```
 
-The bundle lands in `dist/Kontext.app`. The full smoke test launches the packaged copy, so quit the installed Kontext first: only one instance may run in a user session. Environment details, working in Xcode and the rules for changes are in [CONTRIBUTING.md](CONTRIBUTING.md); the release process is in [docs/RELEASING.md](docs/RELEASING.md).
+The bundle lands in `dist/Kontext.app`. The smoke test launches the packaged copy in an isolated temporary data directory, so you do not need to quit the installed Kontext. Environment details, working in Xcode and the rules for changes are in [CONTRIBUTING.md](CONTRIBUTING.md); the release process is in [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Contributing and security
 

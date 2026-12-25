@@ -39,20 +39,23 @@ SwiftPM may need the network to fetch dependencies and binary artifacts,
 especially on the first build.
 
 ```sh
-scripts/release-checks.sh            # the whole mandatory gate
-scripts/build-release-artifacts.sh   # dmg, appcast.xml, checksums, notes
-scripts/verify-release-artifacts.sh  # verify what was built
-scripts/next-version.sh              # the next calendar version
+scripts/release-checks.sh                # the whole mandatory gate
+scripts/release-checks.sh --guards-only  # static hygiene and version/changelog checks only
+scripts/build-release-artifacts.sh       # dmg, appcast.xml, checksums, notes
+scripts/verify-release-artifacts.sh      # verify what was built
+scripts/next-version.sh                  # the next calendar version
 ```
 
-`scripts/release-checks.sh` scans tracked and untracked non-ignored text files
-for key, token and local home-path patterns, runs the release-script regression
-tests, checks the calendar version, parity across both plists, strict monotonic
-increase against local git tags and the dated `CHANGELOG.md` section, then
-builds, runs the test suite, packages the application and extension, smoke-tests
-the bundle including the single-instance guard, authenticated `kontext://run`
-handling and extension registration, and finally builds and verifies the release
-artifacts.
+`scripts/release-checks.sh --guards-only` runs the static hygiene scan and
+version/changelog metadata checks without version monotonicity, release-script
+tests, building, or smoke tests. The full `scripts/release-checks.sh` gate scans
+tracked and untracked non-ignored text files for key, token and local home-path
+patterns, runs the release-script regression tests, checks the calendar version,
+parity across both plists, strict monotonic increase against local git tags and
+the dated `CHANGELOG.md` section, then builds, runs the test suite, packages the
+application and extension, smoke-tests the bundle including the single-instance
+guard, authenticated `kontext://run` handling and extension registration, and
+finally builds and verifies the release artifacts.
 
 `scripts/package-app.sh` builds release binaries, assembles `dist/Kontext.app`
 with `Contents/PlugIns/KontextFinderSync.appex`, thins `Sparkle.framework` to
@@ -65,23 +68,31 @@ the host would re-sign the extension and overwrite its entitlements. The script
 finishes with `codesign --verify --deep --strict` and the static bundle checks.
 
 `scripts/smoke-test-app.sh` runs the static checks by default and then launches
-the packaged copy. It verifies that a second copy exits, checks that `ipc.token`
-is an owned `0600` regular file, dispatches authenticated `kontext://run`
-commands directly to the tested bundle over stdin (never passing the token in
-process arguments) to create `Untitled.md` and `Untitled 2.md` and reject a bad
-token, and registers the extension with `pluginkit` before unregistering it
-again on exit. Full launch mode refuses to run against an installed
-`/Applications/Kontext.app` or `~/Applications/Kontext.app` so cleanup cannot
-unregister an installed copy; `KONTEXT_SMOKE_STATIC_ONLY=1` stops after the
-static checks without launching anything and still works on installed copies:
+the packaged copy in a fresh temporary `KONTEXT_DATA_DIR` (cleaned up on exit)
+alongside `KONTEXT_SMOKE_SKIP_REGISTRATION=1`, so it runs without quitting
+`/Applications/Kontext.app` and never touches the user's real
+`~/Library/Application Support/Kontext/` data. It verifies that a second copy
+exits, checks that `ipc.token` is an owned `0600` regular file, dispatches
+authenticated `kontext://run` commands directly to the tested bundle over stdin
+(never passing the token in process arguments) to create `Untitled.md` and
+`Untitled 2.md` and reject a bad token, and registers the extension with
+`pluginkit` before unregistering it again on exit. Full launch mode still
+refuses to run against an installed `/Applications/Kontext.app` or
+`~/Applications/Kontext.app` so cleanup cannot unregister an installed copy;
+`KONTEXT_SMOKE_STATIC_ONLY=1` stops after the static checks without launching
+anything and still works on installed copies:
 
 ```sh
 KONTEXT_SMOKE_STATIC_ONLY=1 scripts/smoke-test-app.sh dist/Kontext.app
 ```
 
-The smoke test launches the app with `KONTEXT_SMOKE_SKIP_REGISTRATION=1` so a
-development bundle does not re-register its extension over the installed copy.
-The same variable can be used when launching a development copy by hand.
+`KONTEXT_DATA_DIR` (a validated absolute, non-root, NUL-free path; invalid
+values fall back to default) redirects host-only data, the session lock,
+`ipc.token`, `pending-urls/`, `config.json` and `Templates/`, and scopes
+distributed instance notifications without affecting `KontextFinderSync`, which
+stays anchored to the real user home via `getpwuid`.
+`KONTEXT_SMOKE_SKIP_REGISTRATION=1` skips automatic extension registration and
+can also be used when launching a development copy by hand.
 
 `scripts/build-release-artifacts.sh` builds and verifies all four artifacts
 (`Kontext-<version>.dmg`, `appcast.xml`, `SHA256SUMS`, `RELEASE_NOTES.md`) in a
@@ -98,15 +109,27 @@ accessing the Keychain or publishing anything:
 python3 scripts/test-release-scripts.py
 ```
 
-Two things routinely surprise a first run:
+### The Keychain timeout
 
-- The smoke test launches the packaged copy, and only one instance may own a
-  user session. Quit the installed Kontext first; the script reports the bundle
-  identity and the session lock file (`~/Library/Application Support/Kontext/dev.gotacat.Kontext.instance.lock`)
-  that is in the way.
-- Building the update metadata reads the private EdDSA key from the Keychain,
-  and macOS may put an authorization dialog on screen and wait. The gate then
-  looks like it hangs with no output. Answer it once with «Всегда разрешать».
+Building the update metadata and verifying signatures reads the private EdDSA
+key from the login Keychain through Sparkle's `generate_appcast` and
+`sign_update`, and macOS may put an authorization dialog on screen and wait. An
+unattended gate would otherwise look like it hangs with no output.
+
+`scripts/release-metadata.sh` wraps those tools in `run_with_timeout`, controlled
+by `KONTEXT_KEYCHAIN_TIMEOUT_SECONDS` (a positive integer, default `20`). When
+the timeout expires the whole process group is terminated and the command ends
+with a non-zero status (`124`) and a message that macOS Keychain may be waiting
+for interactive approval; a headless run therefore fails cleanly instead of
+hanging. To let a real release pass, answer the Keychain dialog once with
+«Всегда разрешать», or raise the timeout for that run:
+
+```sh
+KONTEXT_KEYCHAIN_TIMEOUT_SECONDS=120 scripts/release-checks.sh
+```
+
+A timeout exit is a blocker, not a passing check. Never treat it as a success or
+silently skip the signing step.
 
 ## Development copies and stale registrations
 
@@ -156,7 +179,8 @@ extension status.
    The default invocation checks local `dist/release`, which cannot prove that
    the published files are correct. A downloaded set does not need
    `RELEASE_NOTES.md`; local preparation still requires it. Missing
-   `sign_update` blocks verification instead of skipping the signature check.
+   `sign_update` or a Keychain timeout blocks verification instead of skipping
+   the signature check.
 
 `appcast.xml` must be attached to **every** release. The feed address resolves
 to the newest release, so a release published without it breaks updating for
@@ -206,6 +230,10 @@ moved or overwritten; a mistake is corrected by the next version.
 
 - **Artifacts broke, nothing is published yet.** Delete `dist/release`, fix the
   cause, run `scripts/release-checks.sh` again.
+- **The Keychain prompt timed out or signing is blocked.** This is a blocker for
+  the gate. Answer the dialog or increase `KONTEXT_KEYCHAIN_TIMEOUT_SECONDS`,
+  then rerun the failed check; do not bypass `generate_appcast` or
+  `sign_update`.
 - **Published, and the application is unusable.** Ship the next patch version
   the normal way. Its `appcast.xml` becomes current immediately, because the
   feed always points at the newest release.

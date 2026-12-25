@@ -49,7 +49,8 @@ print -r -- "$notes" > "$staging_release_notes_path"
   print -r -- "$notes"
 } > "$staging_sparkle_notes_path"
 
-"$sparkle_tools/generate_appcast" \
+run_with_timeout "$keychain_timeout_seconds" "Sparkle generate_appcast" \
+  "$sparkle_tools/generate_appcast" \
   --download-url-prefix "$download_url_prefix" \
   --link "$release_project_url" \
   --full-release-notes-url "$release_project_url/blob/main/CHANGELOG.md" \

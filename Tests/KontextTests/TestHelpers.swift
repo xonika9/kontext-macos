@@ -57,7 +57,9 @@ extension XCTestCase {
         tokenReader: (() -> String?)? = nil,
         appBundleURL: URL? = nil,
         terminationGracePeriod: TimeInterval = 5,
-        replyToTermination: @escaping @MainActor (Bool) -> Void = { _ in }
+        replyToTermination: @escaping @MainActor (Bool) -> Void = { _ in },
+        reduceMotionEnabled: @escaping @MainActor () -> Bool = { false },
+        workspaceNotificationCenter: NotificationCenter = NotificationCenter()
     ) throws -> AppDelegate {
         let root = try root ?? makeTempDirectory(prefix: "kontext-appdelegate")
         let templatesURL = root.appendingPathComponent("Templates", isDirectory: true)
@@ -91,7 +93,9 @@ extension XCTestCase {
             templatesDirectoryURL: templatesURL,
             currentVersion: "26.12.18.1",
             terminationGracePeriod: terminationGracePeriod,
-            replyToTermination: replyToTermination
+            replyToTermination: replyToTermination,
+            reduceMotionEnabled: reduceMotionEnabled,
+            workspaceNotificationCenter: workspaceNotificationCenter
         )
     }
 }

@@ -303,14 +303,109 @@ final class InstanceIdentityTests: XCTestCase {
     func testActivationChannelIsScopedToTheBundleIdentifier() {
         XCTAssertEqual(
             InstanceIdentity.activationNotificationName(
-                bundleIdentifier: "dev.gotacat.Kontext"
+                bundleIdentifier: "dev.gotacat.Kontext",
+                environment: [:]
             ),
             Notification.Name("dev.gotacat.Kontext.activateRunningInstance")
+        )
+        XCTAssertEqual(
+            InstanceIdentity.forwardedURLNotificationName(environment: [:]),
+            KontextConstants.forwardedURLNotification
         )
         XCTAssertEqual(
             KontextConstants.forwardedURLNotification,
             Notification.Name("dev.gotacat.Kontext.forwardedURL")
         )
+    }
+
+    func testDataDirectoryOverrideValidationAndFallback() {
+        let defaultSupport = KontextConstants.supportDirectoryURL()
+
+        XCTAssertNil(KontextConstants.validatedOverrideDirectoryURL(from: nil))
+        XCTAssertNil(KontextConstants.validatedOverrideDirectoryURL(from: ""))
+        XCTAssertNil(KontextConstants.validatedOverrideDirectoryURL(from: "relative/path"))
+        XCTAssertNil(KontextConstants.validatedOverrideDirectoryURL(from: "./kontext-data"))
+        XCTAssertNil(KontextConstants.validatedOverrideDirectoryURL(from: "/"))
+        XCTAssertNil(KontextConstants.validatedOverrideDirectoryURL(from: "///"))
+        XCTAssertNil(KontextConstants.validatedOverrideDirectoryURL(from: "/.."))
+        XCTAssertNil(KontextConstants.validatedOverrideDirectoryURL(from: "/nonexistent/.."))
+        XCTAssertNil(KontextConstants.validatedOverrideDirectoryURL(from: "/tmp/kontext\0evil"))
+
+        let valid = KontextConstants.validatedOverrideDirectoryURL(from: "/tmp/kontext-isolated/nested/../data/")
+        XCTAssertEqual(valid?.path, "/tmp/kontext-isolated/data")
+        XCTAssertEqual(valid?.hasDirectoryPath, true)
+
+        XCTAssertEqual(
+            KontextConstants.hostSupportDirectoryURL(environment: [:]),
+            defaultSupport
+        )
+        XCTAssertEqual(
+            KontextConstants.hostSupportDirectoryURL(
+                environment: [KontextConstants.dataDirectoryEnvironmentKey: "relative/path"]
+            ),
+            defaultSupport
+        )
+        XCTAssertEqual(
+            KontextConstants.hostSupportDirectoryURL(
+                environment: [KontextConstants.dataDirectoryEnvironmentKey: "/"]
+            ),
+            defaultSupport
+        )
+        XCTAssertEqual(
+            KontextConstants.hostSupportDirectoryURL(
+                environment: [KontextConstants.dataDirectoryEnvironmentKey: "/tmp/bad\0path"]
+            ),
+            defaultSupport
+        )
+
+        let overrideEnv = [KontextConstants.dataDirectoryEnvironmentKey: "/tmp/kontext-smoke-data"]
+        let resolvedOverride = KontextConstants.hostSupportDirectoryURL(environment: overrideEnv)
+        XCTAssertEqual(resolvedOverride.path, "/tmp/kontext-smoke-data")
+        XCTAssertEqual(
+            KontextConstants.configFileURL(in: resolvedOverride).path,
+            "/tmp/kontext-smoke-data/config.json"
+        )
+        XCTAssertEqual(
+            KontextConstants.ipcTokenFileURL(in: resolvedOverride).path,
+            "/tmp/kontext-smoke-data/ipc.token"
+        )
+        XCTAssertEqual(
+            KontextConstants.templatesDirectoryURL(in: resolvedOverride).path,
+            "/tmp/kontext-smoke-data/Templates"
+        )
+        XCTAssertEqual(
+            KontextConstants.pendingURLsDirectoryURL(in: resolvedOverride).path,
+            "/tmp/kontext-smoke-data/pending-urls"
+        )
+        XCTAssertEqual(
+            KontextConstants.configFileURL().deletingLastPathComponent(),
+            defaultSupport,
+            "Default KontextConstants paths must remain anchored to the real user home for KontextFinderSync"
+        )
+
+        let overrideLock = InstanceIdentity.lockURL(
+            bundleIdentifier: "dev.gotacat.Kontext",
+            environment: overrideEnv
+        )
+        XCTAssertEqual(overrideLock.path, "/tmp/kontext-smoke-data/dev.gotacat.Kontext.instance.lock")
+
+        let overrideActivation = InstanceIdentity.activationNotificationName(
+            bundleIdentifier: "dev.gotacat.Kontext",
+            environment: overrideEnv
+        )
+        let defaultActivation = InstanceIdentity.activationNotificationName(
+            bundleIdentifier: "dev.gotacat.Kontext",
+            environment: [:]
+        )
+        XCTAssertNotEqual(overrideActivation, defaultActivation)
+        XCTAssertFalse(
+            overrideActivation.rawValue.contains("kontext-smoke-data"),
+            "Scoped distributed notification names must not leak filesystem paths"
+        )
+
+        let overrideForwarded = InstanceIdentity.forwardedURLNotificationName(environment: overrideEnv)
+        XCTAssertNotEqual(overrideForwarded, KontextConstants.forwardedURLNotification)
+        XCTAssertFalse(overrideForwarded.rawValue.contains("kontext-smoke-data"))
     }
 }
 
@@ -360,7 +455,7 @@ final class SingleInstanceGateTests: XCTestCase {
         XCTAssertEqual(receivedURLs, [first, second, third])
     }
 
-    func testSecondCopyAsksTheRunningOneToComeForwardAndGivesUp() throws {
+    func testSecondCopyClaimsWithoutActivatingAndRequestsActivationOnlyWhenAsked() throws {
         let lockURL = try makeTempDirectory(prefix: "kontext-gate").appendingPathComponent("instance.lock")
         let primaryChannel = ActivationChannelSpy()
         let primary = try makeGate(channel: primaryChannel, lockURL: lockURL)
@@ -373,6 +468,18 @@ final class SingleInstanceGateTests: XCTestCase {
         }
 
         XCTAssertEqual(secondary.claimSession(), .secondary)
+        XCTAssertEqual(
+            secondaryChannel.postedRequests,
+            0,
+            "claimSession() must not unconditionally activate Settings or sleep before checking for incoming URLs"
+        )
+        XCTAssertTrue(sleeps.value.isEmpty)
+        XCTAssertFalse(
+            secondaryChannel.isObserving,
+            "A copy that is about to exit must not register observers"
+        )
+
+        secondary.requestActivationOfRunningInstance()
         XCTAssertGreaterThan(
             SingleInstanceGate.activationAttempts,
             1,
@@ -389,10 +496,60 @@ final class SingleInstanceGateTests: XCTestCase {
                 count: SingleInstanceGate.activationAttempts - 1
             )
         )
-        XCTAssertFalse(
-            secondaryChannel.isObserving,
-            "A copy that is about to exit must not register observers"
+    }
+
+    func testSecondCopyForwardingURLDoesNotRequestActivationOrSleep() throws {
+        let lockURL = try makeTempDirectory(prefix: "kontext-gate").appendingPathComponent("instance.lock")
+        let primaryChannel = ActivationChannelSpy()
+        let primary = try makeGate(channel: primaryChannel, lockURL: lockURL)
+        XCTAssertEqual(primary.claimSession(), .primary)
+
+        let secondaryChannel = ActivationChannelSpy()
+        let sleeps = LockedTestState<[Duration]>([])
+        let secondary = try makeGate(channel: secondaryChannel, lockURL: lockURL) { duration in
+            sleeps.withLock { $0.append(duration) }
+        }
+
+        XCTAssertEqual(secondary.claimSession(), .secondary)
+        let url = URL(string: "kontext://run?action=copyPath&token=abc&target=%2Ftmp")!
+        secondary.forwardURLToPrimary(url)
+
+        XCTAssertEqual(secondaryChannel.postedURLs, [url])
+        XCTAssertEqual(secondaryChannel.postedRequests, 0)
+        XCTAssertTrue(sleeps.value.isEmpty)
+    }
+
+    func testRequestActivationIsNoOpUnlessSecondary() throws {
+        let primaryChannel = ActivationChannelSpy()
+        let primary = try makeGate(channel: primaryChannel)
+        primary.requestActivationOfRunningInstance()
+        XCTAssertEqual(primaryChannel.postedRequests, 0)
+
+        XCTAssertEqual(primary.claimSession(), .primary)
+        primary.requestActivationOfRunningInstance()
+        XCTAssertEqual(primaryChannel.postedRequests, 0)
+
+        let directory = try makeTempDirectory(prefix: "kontext-gate-failed")
+        let blocker = directory.appendingPathComponent("blocker")
+        try Data("not a directory".utf8).write(to: blocker)
+        let failedChannel = ActivationChannelSpy()
+        let failed = try makeGate(channel: failedChannel, lockURL: blocker.appendingPathComponent("instance.lock"))
+        XCTAssertEqual(failed.claimSession(), .failed)
+        failed.requestActivationOfRunningInstance()
+        XCTAssertEqual(failedChannel.postedRequests, 0)
+    }
+
+    func testMainActivatesRunningInstanceOnlyWhenNoBufferedURLArrived() throws {
+        let source = try String(
+            contentsOf: repositoryRoot.appendingPathComponent("Sources/Kontext/main.swift"),
+            encoding: .utf8
         )
+        let drain = try XCTUnwrap(source.range(of: "earlyURLInterceptor.drainBufferedURLs()"))
+        let activate = try XCTUnwrap(source.range(of: "SingleInstanceGate.shared.requestActivationOfRunningInstance()"))
+        let forward = try XCTUnwrap(source.range(of: "SingleInstanceGate.shared.forwardURLToPrimary(url)"))
+        XCTAssertLessThan(drain.lowerBound, activate.lowerBound)
+        XCTAssertLessThan(drain.lowerBound, forward.lowerBound)
+        XCTAssertTrue(source.contains("if bufferedURLs.isEmpty"))
     }
 
     func testOversizedURLIsNotForwardedOrBufferedBySingleInstanceGate() throws {

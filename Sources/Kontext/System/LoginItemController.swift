@@ -108,15 +108,16 @@ final class MainAppLoginItemService: LoginItemServicing {
     var status: LoginItemController.Status {
         switch service.status {
         case .notRegistered:
-            fallback?.status == .enabled ? .enabled : .disabled
+            return fallback?.status == .enabled ? .enabled : .disabled
         case .enabled:
-            .enabled
+            try? fallback?.unregister()
+            return .enabled
         case .requiresApproval:
-            .requiresApproval
+            return .requiresApproval
         case .notFound:
-            fallback?.status ?? .unavailable
+            return fallback?.status ?? .unavailable
         @unknown default:
-            .unavailable
+            return .unavailable
         }
     }
 
@@ -128,6 +129,7 @@ final class MainAppLoginItemService: LoginItemServicing {
             try fallback.register()
         } else {
             try service.register()
+            try? fallback?.unregister()
         }
     }
 
