@@ -1372,7 +1372,7 @@ exec /bin/mv "$@"
         fake_bin = self.root / "bin"
         fake_bin.mkdir()
         write_executable(
-            fake_bin / "date", '#!/bin/sh\n[ "$TZ" = Europe/Moscow ] && echo 26.11.2\n')
+            fake_bin / "date", '#!/bin/sh\n[ "$TZ" = UTC ] && echo 26.11.2\n')
         env = env_with_path(fake_bin)
 
         def next_version():
