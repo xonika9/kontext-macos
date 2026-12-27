@@ -174,7 +174,7 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
 
     private enum ExistingPlistState {
         case missing
-        case owned
+        case owned(Int32)
         case foreign
     }
 
@@ -202,9 +202,10 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
     }
 
     var status: LoginItemController.Status {
-        guard case .owned = inspectExistingPlist() else {
+        guard case let .owned(descriptor) = inspectExistingPlist() else {
             return .disabled
         }
+        close(descriptor)
         return .enabled
     }
 
@@ -213,9 +214,6 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
         guard descriptor >= 0 else {
             return errno == ENOENT ? .missing : .foreign
         }
-        defer {
-            close(descriptor)
-        }
 
         var fileStat = stat()
         guard fstat(descriptor, &fileStat) == 0,
@@ -223,14 +221,20 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
               fileStat.st_uid == getuid(),
               fileStat.st_size > 0,
               fileStat.st_size <= Self.maxPlistByteCount else {
+            close(descriptor)
             return .foreign
         }
 
         guard let data = KontextConstants.readAll(from: descriptor, maxBytes: Self.maxPlistByteCount) else {
+            close(descriptor)
             return .foreign
         }
 
-        return isOwnedPlistData(data) ? .owned : .foreign
+        guard isOwnedPlistData(data) else {
+            close(descriptor)
+            return .foreign
+        }
+        return .owned(descriptor)
     }
 
     private func isOwnedPlistData(_ data: Data) -> Bool {
@@ -297,9 +301,25 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
     }
 
     func register() throws {
-        let initialState = inspectExistingPlist()
-        if case .foreign = initialState {
+        switch inspectExistingPlist() {
+        case .foreign:
             throw LoginItemError.foreignLaunchAgent
+        case let .owned(descriptor):
+            defer {
+                close(descriptor)
+            }
+            var fileStat = stat()
+            guard fstat(descriptor, &fileStat) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            if (fileStat.st_mode & 0o7777) != 0o600 {
+                guard fchmod(descriptor, 0o600) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            }
+            return
+        case .missing:
+            break
         }
 
         let definition: [String: Any] = [
@@ -343,24 +363,7 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
             unlinkat(directoryDescriptor, tempName, 0)
         }
         let tempURL = directory.appendingPathComponent(tempName, isDirectory: false)
-
-        switch initialState {
-        case .missing:
-            try publishExclusivelyOrThrow(from: tempURL)
-        case .owned:
-            switch inspectExistingPlist() {
-            case .owned:
-                guard rename(tempURL.path, plistURL.path) == 0 else {
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                }
-            case .missing:
-                try publishExclusivelyOrThrow(from: tempURL)
-            case .foreign:
-                throw LoginItemError.foreignLaunchAgent
-            }
-        case .foreign:
-            throw LoginItemError.foreignLaunchAgent
-        }
+        try publishExclusivelyOrThrow(from: tempURL)
     }
 
     private func publishExclusivelyOrThrow(from tempURL: URL) throws {
@@ -375,9 +378,10 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
     }
 
     func unregister() throws {
-        guard case .owned = inspectExistingPlist() else {
+        guard case let .owned(descriptor) = inspectExistingPlist() else {
             return
         }
+        close(descriptor)
         if unlink(plistURL.path) != 0 && errno != ENOENT {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }

@@ -1088,8 +1088,16 @@ PY
 
 for sparkle_helper in "XPCServices/Downloader.xpc" "XPCServices/Installer.xpc" "Updater.app" "Autoupdate"; do
   helper_path="$sparkle_framework/Versions/B/$sparkle_helper"
-  [[ -e "$helper_path" ]] \
-    || fail "Sparkle helper is missing from the bundle: $helper_path"
+  case "$sparkle_helper" in
+    Autoupdate)
+      [[ -f "$helper_path" && -x "$helper_path" ]] \
+        || fail "Sparkle helper is missing or not executable: $helper_path"
+      ;;
+    *)
+      [[ -d "$helper_path" ]] \
+        || fail "Sparkle helper bundle is missing or not a directory: $helper_path"
+      ;;
+  esac
   helper_codesign_info=$(codesign -dv "$helper_path" 2>&1) \
     || fail "Could not inspect code signature of Sparkle helper: $helper_path"
   print -r -- "$helper_codesign_info" | grep -Eq 'flags=0x[0-9a-fA-F]+\(([^,)]+,)*runtime(,[^,)]+)*\)' \

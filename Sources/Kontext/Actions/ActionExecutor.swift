@@ -338,6 +338,14 @@ final class ActionExecutor: @unchecked Sendable {
             }
         }
 
+        let directoryFD = Self.openDirectory(at: directory)
+        guard directoryFD >= 0 else {
+            throw ActionExecutorError.creationFailed
+        }
+        defer {
+            _ = Darwin.close(directoryFD)
+        }
+
         let (existingNames, caseSensitive) = existingEntryNames(in: directory)
         var index = FileTemplateCatalog.nextAvailableIndex(
             baseName: template.baseName,
@@ -347,16 +355,16 @@ final class ActionExecutor: @unchecked Sendable {
             caseSensitive: caseSensitive
         )
 
-        let tempURL = directory.appendingPathComponent(
-            ".kontext-new-\(UUID().uuidString).tmp",
-            isDirectory: false
-        )
-        let tempFD = Self.openExclusiveFile(at: tempURL)
+        let tempName = ".kontext-new-\(UUID().uuidString).tmp"
+        let tempFD = Self.openExclusiveFile(in: directoryFD, named: tempName)
         guard tempFD >= 0 else {
             throw ActionExecutorError.creationFailed
         }
+        var shouldRemoveTemp = true
         defer {
-            Self.unlinkFile(at: tempURL)
+            if shouldRemoveTemp {
+                _ = Self.unlinkEntry(at: tempName, in: directoryFD)
+            }
         }
 
         if let sourceFD, !copyBytes(from: sourceFD, to: tempFD) {
@@ -364,6 +372,10 @@ final class ActionExecutor: @unchecked Sendable {
             throw ActionExecutorError.creationFailed
         }
         if Self.isTaskCancelled {
+            _ = Darwin.close(tempFD)
+            throw ActionExecutorError.creationFailed
+        }
+        if Darwin.fchmod(tempFD, mode_t(0o644)) != 0 {
             _ = Darwin.close(tempFD)
             throw ActionExecutorError.creationFailed
         }
@@ -383,10 +395,16 @@ final class ActionExecutor: @unchecked Sendable {
                 fileExtension: template.fileExtension,
                 index: index
             )
+            let candidateName = FileTemplateCatalog.candidateName(
+                baseName: template.baseName,
+                fileExtension: template.fileExtension,
+                index: index
+            )
             beforeCreateCandidate(candidate)
 
-            switch Self.publishExclusive(from: tempURL, to: candidate) {
+            switch Self.publishExclusive(in: directoryFD, from: tempName, to: candidateName) {
             case .published:
+                shouldRemoveTemp = false
                 return candidate
             case .alreadyExists:
                 collisionRetries += 1
@@ -440,10 +458,25 @@ final class ActionExecutor: @unchecked Sendable {
         return fd
     }
 
-    private static func openExclusiveFile(at url: URL) -> Int32 {
+    private static func openDirectory(at url: URL) -> Int32 {
         url.path.withCString { path in
             while true {
-                let descriptor = Darwin.open(
+                let descriptor = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+                if descriptor >= 0 {
+                    return descriptor
+                }
+                if errno != EINTR {
+                    return -1
+                }
+            }
+        }
+    }
+
+    private static func openExclusiveFile(in directoryFD: Int32, named name: String) -> Int32 {
+        name.withCString { path in
+            while true {
+                let descriptor = Darwin.openat(
+                    directoryFD,
                     path,
                     O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
                     mode_t(0o644)
@@ -462,11 +495,21 @@ final class ActionExecutor: @unchecked Sendable {
         withUnsafeCurrentTask { $0?.isCancelled ?? false }
     }
 
-    private static func publishExclusive(from tempURL: URL, to destinationURL: URL) -> PublishResult {
-        tempURL.path.withCString { fromPath in
-            destinationURL.path.withCString { toPath in
+    private static func publishExclusive(
+        in directoryFD: Int32,
+        from tempName: String,
+        to destinationName: String
+    ) -> PublishResult {
+        tempName.withCString { fromPath in
+            destinationName.withCString { toPath in
                 while true {
-                    if Darwin.renamex_np(fromPath, toPath, UInt32(RENAME_EXCL)) == 0 {
+                    if Darwin.renameatx_np(
+                        directoryFD,
+                        fromPath,
+                        directoryFD,
+                        toPath,
+                        UInt32(RENAME_EXCL)
+                    ) == 0 {
                         return .published
                     }
                     let code = errno
@@ -477,7 +520,7 @@ final class ActionExecutor: @unchecked Sendable {
                         return .alreadyExists
                     }
                     if code == ENOTSUP {
-                        return linkExclusive(fromPath: fromPath, toPath: toPath)
+                        return linkExclusive(in: directoryFD, fromPath: fromPath, toPath: toPath)
                     }
                     return .failed
                 }
@@ -485,9 +528,13 @@ final class ActionExecutor: @unchecked Sendable {
         }
     }
 
-    private static func linkExclusive(fromPath: UnsafePointer<CChar>, toPath: UnsafePointer<CChar>) -> PublishResult {
+    private static func linkExclusive(
+        in directoryFD: Int32,
+        fromPath: UnsafePointer<CChar>,
+        toPath: UnsafePointer<CChar>
+    ) -> PublishResult {
         while true {
-            if Darwin.link(fromPath, toPath) == 0 {
+            if Darwin.linkat(directoryFD, fromPath, directoryFD, toPath, 0) == 0 {
                 return .published
             }
             let code = errno
@@ -547,8 +594,9 @@ final class ActionExecutor: @unchecked Sendable {
         }
     }
 
-    private static func unlinkFile(at url: URL) {
-        _ = url.path.withCString { Darwin.unlink($0) }
+    @discardableResult
+    private static func unlinkEntry(at name: String, in directoryFD: Int32) -> Int32 {
+        name.withCString { Darwin.unlinkat(directoryFD, $0, 0) }
     }
 
     @discardableResult
