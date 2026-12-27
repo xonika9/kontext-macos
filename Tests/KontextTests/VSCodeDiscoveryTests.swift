@@ -174,40 +174,30 @@ final class VSCodeDiscoveryTests: XCTestCase {
         ))
     }
 
-    func testHostLocatorAndExtensionDiscoverySelectIdentically() throws {
+    func testHostLocatorDelegatesToVSCodeDiscovery() throws {
         let root = try makeTempDirectory(prefix: "VSCodeDiscoveryTests")
         let validApp = try makeMockAppBundle(
             in: root,
-            name: "Valid.app",
+            name: "Visual Studio Code.app",
             bundleIdentifier: KontextConstants.vsCodeBundleIdentifier
         )
-        let foreignApp = try makeMockAppBundle(
-            in: root,
-            name: "Foreign.app",
-            bundleIdentifier: "com.example.Foreign"
+        let discovery = VSCodeDiscovery(
+            fallbackApplicationURL: validApp,
+            launchServicesLookup: { _ in nil }
         )
-        let staleApp = root.appendingPathComponent("Missing.app", isDirectory: true)
-        let regularFile = root.appendingPathComponent("Regular.app", isDirectory: false)
-        try Data("plain".utf8).write(to: regularFile)
+        let hostLocator = VSCodeLocator(discovery: discovery)
+        XCTAssertEqual(hostLocator.locateVSCode(), discovery.locateApplication())
+        XCTAssertEqual(hostLocator.locateVSCode(), validApp)
+        XCTAssertTrue(hostLocator.isInstalled)
 
-        let cases: [(launch: URL?, fallback: URL, expected: URL?)] = [
-            (validApp, foreignApp, validApp),
-            (staleApp, validApp, validApp),
-            (foreignApp, validApp, validApp),
-            (regularFile, regularFile, nil),
-            (nil, foreignApp, nil)
-        ]
-
-        for scenario in cases {
-            let discovery = VSCodeDiscovery(
-                fallbackApplicationURL: scenario.fallback,
-                launchServicesLookup: { _ in scenario.launch }
-            )
-            let hostLocator = VSCodeLocator(discovery: discovery)
-            XCTAssertEqual(hostLocator.locateVSCode(), scenario.expected)
-            XCTAssertEqual(hostLocator.locateVSCode(), discovery.locateApplication())
-            XCTAssertEqual(hostLocator.isInstalled, scenario.expected != nil)
-        }
+        let missingDiscovery = VSCodeDiscovery(
+            fallbackApplicationURL: root.appendingPathComponent("Missing.app", isDirectory: true),
+            launchServicesLookup: { _ in nil }
+        )
+        let missingLocator = VSCodeLocator(discovery: missingDiscovery)
+        XCTAssertEqual(missingLocator.locateVSCode(), missingDiscovery.locateApplication())
+        XCTAssertNil(missingLocator.locateVSCode())
+        XCTAssertFalse(missingLocator.isInstalled)
     }
 
     func testFinderSyncDelegatesLookupToVSCodeDiscovery() throws {

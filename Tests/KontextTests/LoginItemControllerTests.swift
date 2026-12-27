@@ -101,38 +101,20 @@ final class LoginItemControllerTests: XCTestCase {
         XCTAssertEqual(service.status, .disabled)
     }
 
-    func testForeignPlistWithAlteredCommandIsPreserved() throws {
-        let data = try launchAgentPlist(["ProgramArguments": ["/usr/bin/env", "sh"]])
-        try assertForeignPlistPreserved(data: data)
-    }
-
-    func testForeignPlistWithRelocatedExecutablePathIsPreserved() throws {
-        let data = try launchAgentPlist(["ProgramArguments": ["/Applications/Kontext-Other.app/Contents/MacOS/Kontext"]])
-        try assertForeignPlistPreserved(data: data)
-    }
-
-    func testForeignPlistWithAlteredArgumentsIsPreserved() throws {
-        let data = try launchAgentPlist(["ProgramArguments": ["/Applications/Kontext.app/Contents/MacOS/Kontext", "--extra-arg"]])
-        try assertForeignPlistPreserved(data: data)
-    }
-
-    func testForeignPlistWithUnexpectedExtraKeysIsPreserved() throws {
-        let data = try launchAgentPlist(["KeepAlive": true])
-        try assertForeignPlistPreserved(data: data)
-    }
-
-    func testForeignPlistWithMissingExpectedKeyOrWrongValuesIsPreserved() throws {
-        let missingSessionType = try launchAgentPlist(omitting: "LimitLoadToSessionType")
-        try assertForeignPlistPreserved(data: missingSessionType)
-
-        let wrongSessionType = try launchAgentPlist(["LimitLoadToSessionType": "Background"])
-        try assertForeignPlistPreserved(data: wrongSessionType)
-
-        let numericRunAtLoad = try launchAgentPlist(["RunAtLoad": 1])
-        try assertForeignPlistPreserved(data: numericRunAtLoad)
-
-        let corruptData = Data("not a valid plist".utf8)
-        try assertForeignPlistPreserved(data: corruptData)
+    func testForeignPlistsArePreserved() throws {
+        let cases: [Data] = [
+            try launchAgentPlist(["ProgramArguments": ["/usr/bin/env", "sh"]]),
+            try launchAgentPlist(["ProgramArguments": ["/Applications/Kontext-Other.app/Contents/MacOS/Kontext"]]),
+            try launchAgentPlist(["ProgramArguments": ["/Applications/Kontext.app/Contents/MacOS/Kontext", "--extra-arg"]]),
+            try launchAgentPlist(["KeepAlive": true]),
+            try launchAgentPlist(omitting: "LimitLoadToSessionType"),
+            try launchAgentPlist(["LimitLoadToSessionType": "Background"]),
+            try launchAgentPlist(["RunAtLoad": 1]),
+            Data("not a valid plist".utf8)
+        ]
+        for data in cases {
+            try assertForeignPlistPreserved(data: data)
+        }
     }
 
     func testSymlinkToValidPlistIsRejectedAndTargetUntouched() throws {

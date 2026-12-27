@@ -8,13 +8,7 @@ final class FinderMenuContextTests: XCTestCase {
     private let initialFileURL = URL(fileURLWithPath: "/Users/example/Projects/App/Old.swift", isDirectory: false)
     private let freshFileURL = URL(fileURLWithPath: "/Users/example/Projects/App/Fresh.swift", isDirectory: false)
 
-    func testClickingMenuAAfterMenuBAndConfigInvalidationUsesMenuAContextAndFreshSelection() throws {
-        let tempDir = try makeTempDirectory(prefix: "FinderMenuContextTests")
-
-        let configStore = KontextConfigStore(fileURL: tempDir.appendingPathComponent("config.json"))
-        try configStore.save(.default)
-        _ = configStore.loadCached()
-
+    func testClickingMenuAAfterMenuBUsesMenuAContextAndFreshSelection() throws {
         let store = FinderMenuContextStore()
 
         let menuA = try XCTUnwrap(
@@ -30,8 +24,6 @@ final class FinderMenuContextTests: XCTestCase {
                 templateIDs: ["md", "custom:beta.sh", "txt"]
             )
         )
-
-        configStore.invalidateCacheStamp()
 
         let freshSelection = [freshFileURL]
         let freshTargeted = parentURL

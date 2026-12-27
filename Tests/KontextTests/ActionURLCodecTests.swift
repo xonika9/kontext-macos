@@ -9,7 +9,9 @@ final class ActionURLCodecTests: XCTestCase {
         let targets = [
             URL(fileURLWithPath: "/Users/example/Documents/Мои документы/отчёт \"финал\".pdf"),
             URL(fileURLWithPath: "/Users/example/Documents/projects/agent-skills/README.md"),
-            URL(fileURLWithPath: "/Users/example/Desktop/space folder/quote's file.txt")
+            URL(fileURLWithPath: "/Users/example/Desktop/space folder/quote's file.txt"),
+            URL(fileURLWithPath: "/tmp/отчёт 100% + черновик & правки.md"),
+            URL(fileURLWithPath: "/tmp/папка/a&b+c%20d — финал.txt")
         ]
         let command = KontextCommand(
             action: .openInVSCode,
@@ -418,25 +420,6 @@ final class ActionURLCodecTests: XCTestCase {
         XCTAssertThrowsError(try ActionURLCodec.encode(command)) { error in
             XCTAssertEqual(error as? ActionURLCodecError, .invalidTarget)
         }
-    }
-
-    func testRoundTripPreservesOrderAndSpecialCharactersInMultipleTargets() throws {
-        let targets = [
-            URL(fileURLWithPath: "/tmp/отчёт 100% + черновик & правки.md"),
-            URL(fileURLWithPath: "/tmp/папка/a&b+c%20d — финал.txt")
-        ]
-        let command = KontextCommand(
-            action: .openInVSCode,
-            targets: targets,
-            templateID: nil,
-            token: token
-        )
-
-        let url = try ActionURLCodec.encode(command)
-        let decoded = try ActionURLCodec.decode(url, expectedToken: token)
-
-        XCTAssertEqual(decoded.targets.map(\.path), targets.map(\.path))
-        XCTAssertEqual(decoded, command)
     }
 
     func testToleratesUnknownQueryKeysWhileStillRejectingInvalidToken() throws {

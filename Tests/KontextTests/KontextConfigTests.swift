@@ -40,131 +40,74 @@ final class KontextConfigTests: XCTestCase {
         XCTAssertEqual(loaded.actions.map(\.isEnabled), [true, false, true])
     }
 
-    func testDecodeIgnoresUnknownActionIDsAndAppendsMissingKnownActions() throws {
-        let json = """
-        {
-          "schemaVersion": 1,
-          "actions": [
-            { "id": "futureAction", "isEnabled": true },
-            { "id": "openInVSCode", "isEnabled": false },
-            { "id": "copyPath", "isEnabled": false },
-            { "id": {}, "isEnabled": true }
-          ]
+    func testDecodeNormalizesUnknownDuplicateAndMissingKnownActions() throws {
+        func config(_ entries: [(ActionID, Bool)]) -> KontextConfig {
+            KontextConfig(actions: entries.map { ActionEntry(id: $0.0, isEnabled: $0.1) })
         }
-        """
-        let config = try JSONDecoder().decode(KontextConfig.self, from: Data(json.utf8))
+        let cases: [(name: String, json: String, expected: KontextConfig)] = [
+            (
+                "unknown IDs and missing known actions",
+                #"{"schemaVersion":1,"actions":[{"id":"futureAction","isEnabled":true},{"id":"openInVSCode","isEnabled":false},{"id":"copyPath","isEnabled":false},{"id":{},"isEnabled":true}]}"#,
+                config([(.openInVSCode, false), (.copyPath, false), (.createFile, false)])
+            ),
+            (
+                "duplicates and invalid enabled values",
+                #"{"schemaVersion":1,"actions":[{"id":"copyPath"},{"id":"copyPath","isEnabled":true},{"id":"createFile","isEnabled":"yes"}]}"#,
+                config([(.copyPath, true), (.createFile, false), (.openInVSCode, true)])
+            ),
+            ("empty actions array", #"{"actions": []}"#, .default),
+            (
+                "unknown entries alongside a known action",
+                #"{"actions":[{"id":"futureAction","isEnabled":true},"unexpectedEntry",{"id":"createFile","isEnabled":true}]}"#,
+                config([(.createFile, true), (.copyPath, true), (.openInVSCode, true)])
+            )
+        ]
 
-        XCTAssertEqual(config.actions.map(\.id), [.openInVSCode, .copyPath, .createFile])
-        XCTAssertEqual(config.actions.map(\.isEnabled), [false, false, false])
-    }
-
-    func testDecodeDeduplicatesKnownActionsAndUsesDefaultEnabledWhenMissing() throws {
-        let json = """
-        {
-          "schemaVersion": 1,
-          "actions": [
-            { "id": "copyPath" },
-            { "id": "copyPath", "isEnabled": true },
-            { "id": "createFile", "isEnabled": "yes" }
-          ]
+        for testCase in cases {
+            let config = try JSONDecoder().decode(KontextConfig.self, from: Data(testCase.json.utf8))
+            XCTAssertEqual(config.schemaVersion, KontextConfig.currentSchemaVersion, testCase.name)
+            XCTAssertEqual(config, testCase.expected, testCase.name)
         }
-        """
-        let config = try JSONDecoder().decode(KontextConfig.self, from: Data(json.utf8))
-
-        XCTAssertEqual(config.actions.map(\.id), [.copyPath, .createFile, .openInVSCode])
-        XCTAssertEqual(config.actions.map(\.isEnabled), [true, false, true])
     }
 
-    func testCorruptJSONRetainsCachedLastValidConfig() throws {
-        let directory = try makeTempDirectory()
-        let fileURL = directory.appendingPathComponent("config.json")
-        let store = KontextConfigStore(fileURL: fileURL)
+    func testCacheRetainsLastValidConfigAcrossCorruptionAndPicksUpReplacement() throws {
+        for invalidateBeforeCorruption in [false, true] {
+            let directory = try makeTempDirectory()
+            let fileURL = directory.appendingPathComponent("config.json")
+            let store = KontextConfigStore(fileURL: fileURL)
+            let first = KontextConfig(actions: [
+                ActionEntry(id: .openInVSCode, isEnabled: false),
+                ActionEntry(id: .copyPath, isEnabled: true),
+                ActionEntry(id: .createFile, isEnabled: true)
+            ])
+            try store.save(first)
+            XCTAssertEqual(store.loadCached(), first)
 
-        var custom = KontextConfig.default
-        custom.actions = [
-            ActionEntry(id: .openInVSCode, isEnabled: false),
-            ActionEntry(id: .copyPath, isEnabled: true),
-            ActionEntry(id: .createFile, isEnabled: true)
-        ]
-        try store.save(custom)
-        XCTAssertEqual(store.loadCached(), custom)
+            if invalidateBeforeCorruption {
+                store.invalidateCacheStamp()
+            }
+            try Data("{ definitely not valid json".utf8).write(to: fileURL)
+            XCTAssertEqual(store.loadCached(), first)
+            XCTAssertEqual(store.loadCached(), first)
 
-        try Data("{ definitely not valid json".utf8).write(to: fileURL)
-
-        let cached = store.loadCached()
-        XCTAssertEqual(cached, custom)
-        XCTAssertEqual(store.loadCached(), custom)
+            let second = KontextConfig(actions: [
+                ActionEntry(id: .createFile, isEnabled: false),
+                ActionEntry(id: .copyPath, isEnabled: true),
+                ActionEntry(id: .openInVSCode, isEnabled: true)
+            ])
+            try KontextConfigStore(fileURL: fileURL).save(second)
+            XCTAssertEqual(store.loadCached(), second)
+        }
     }
 
-    func testCorruptJSONFallsBackToDefaultsOnColdRead() throws {
+    func testCorruptOrMissingFileFallsBackToDefaultsOnColdRead() throws {
         let directory = try makeTempDirectory()
-        let fileURL = directory.appendingPathComponent("config.json")
-        try Data("not json at all".utf8).write(to: fileURL)
+        let corruptURL = directory.appendingPathComponent("config.json")
+        try Data("not json at all".utf8).write(to: corruptURL)
+        XCTAssertEqual(KontextConfigStore(fileURL: corruptURL).loadCached(), .default)
 
-        let store = KontextConfigStore(fileURL: fileURL)
-        XCTAssertEqual(store.loadCached(), .default)
-    }
-
-    func testMissingFileFallsBackToDefaults() throws {
-        let directory = try makeTempDirectory()
-        let store = KontextConfigStore(fileURL: directory.appendingPathComponent("missing/config.json"))
-
-        XCTAssertEqual(store.loadCached(), .default)
-    }
-
-    func testCachePicksUpReplacementValidConfigAfterFailedRead() throws {
-        let directory = try makeTempDirectory()
-        let fileURL = directory.appendingPathComponent("config.json")
-        let reader = KontextConfigStore(fileURL: fileURL)
-
-        var first = KontextConfig.default
-        first.actions[0].isEnabled = false
-        try reader.save(first)
-        XCTAssertEqual(reader.loadCached(), first)
-
-        try Data("broken".utf8).write(to: fileURL)
-        XCTAssertEqual(reader.loadCached(), first)
-
-        var second = KontextConfig.default
-        second.actions = [
-            ActionEntry(id: .createFile, isEnabled: true),
-            ActionEntry(id: .openInVSCode, isEnabled: false),
-            ActionEntry(id: .copyPath, isEnabled: true)
-        ]
-        let writer = KontextConfigStore(fileURL: fileURL)
-        try writer.save(second)
-
-        XCTAssertEqual(reader.loadCached(), second)
-    }
-
-    func testInvalidateCacheStampRetainsLastValidConfigThenPicksUpNewConfig() throws {
-        let directory = try makeTempDirectory()
-        let fileURL = directory.appendingPathComponent("config.json")
-        let store = KontextConfigStore(fileURL: fileURL)
-
-        var first = KontextConfig.default
-        first.actions = [
-            ActionEntry(id: .copyPath, isEnabled: true),
-            ActionEntry(id: .openInVSCode, isEnabled: false),
-            ActionEntry(id: .createFile, isEnabled: true)
-        ]
-        try store.save(first)
-        XCTAssertEqual(store.loadCached(), first)
-
-        store.invalidateCacheStamp()
-        try Data("{ temporarily corrupted".utf8).write(to: fileURL)
-        XCTAssertEqual(store.loadCached(), first)
-
-        var second = KontextConfig.default
-        second.actions = [
-            ActionEntry(id: .createFile, isEnabled: false),
-            ActionEntry(id: .copyPath, isEnabled: true),
-            ActionEntry(id: .openInVSCode, isEnabled: true)
-        ]
-        let writer = KontextConfigStore(fileURL: fileURL)
-        try writer.save(second)
-
-        XCTAssertEqual(store.loadCached(), second)
+        let missingURL = directory.appendingPathComponent("missing/config.json")
+        XCTAssertEqual(KontextConfigStore(fileURL: missingURL).loadCached(), .default)
     }
 
     func testSaveCreatesLeafSupportDirectoryWith0700And0600ConfigWithoutChangingParentPermissions() throws {
@@ -292,28 +235,6 @@ final class KontextConfigTests: XCTestCase {
                 "Cold store should fall back to defaults for payload: \(payload)"
             )
         }
-    }
-
-    func testDecodeAllowsEmptyActionsArrayAndUnknownEntries() throws {
-        let emptyActions = try JSONDecoder().decode(KontextConfig.self, from: Data(#"{"actions": []}"#.utf8))
-        XCTAssertEqual(emptyActions, .default)
-
-        let withUnknownsJSON = """
-        {
-          "actions": [
-            { "id": "futureAction", "isEnabled": true },
-            "unexpectedEntry",
-            { "id": "createFile", "isEnabled": true }
-          ]
-        }
-        """
-        let withUnknowns = try JSONDecoder().decode(KontextConfig.self, from: Data(withUnknownsJSON.utf8))
-        XCTAssertEqual(withUnknowns.schemaVersion, KontextConfig.currentSchemaVersion)
-        XCTAssertEqual(withUnknowns.actions, [
-            ActionEntry(id: .createFile, isEnabled: true),
-            ActionEntry(id: .copyPath, isEnabled: true),
-            ActionEntry(id: .openInVSCode, isEnabled: true)
-        ])
     }
 
     func testSaveNormalizesDuplicateAndIncompleteActionListsAcrossDiskAndCache() throws {

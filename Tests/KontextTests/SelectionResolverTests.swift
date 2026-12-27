@@ -256,70 +256,36 @@ final class SelectionResolverTests: XCTestCase {
 
     func testMixedSelectionWithNonFileURLIsRejectedAsWhole() throws {
         let remoteURL = try XCTUnwrap(URL(string: "https://example.com/file.txt"))
+        let orderedPairs = [[fileURL, remoteURL], [remoteURL, fileURL]]
 
-        XCTAssertEqual(
-            SelectionResolver.resolveTargets(
-                menuKind: .items,
-                selectedItemURLs: [fileURL, remoteURL],
-                targetedURL: folderURL
-            ),
-            []
-        )
-        XCTAssertEqual(
-            SelectionResolver.resolveTargets(
-                menuKind: .items,
-                selectedItemURLs: [remoteURL, fileURL],
-                targetedURL: folderURL
-            ),
-            []
-        )
-        XCTAssertEqual(
-            SelectionResolver.resolveTargets(
-                menuKind: .items,
-                selectedItemURLs: [],
-                targetedURL: remoteURL
-            ),
-            []
-        )
-        XCTAssertEqual(
-            SelectionResolver.resolveTargets(
-                menuKind: .container,
-                selectedItemURLs: [],
-                targetedURL: remoteURL
-            ),
-            []
-        )
-        XCTAssertEqual(
-            SelectionResolver.resolveTargets(
-                menuKind: .toolbar,
-                selectedItemURLs: [],
-                targetedURL: remoteURL
-            ),
-            []
-        )
+        for menuKind in [MenuKind.items, .container, .toolbar] {
+            for selected in menuKind == .items ? orderedPairs + [[]] : [[]] {
+                let targetedURL = selected.isEmpty ? remoteURL : folderURL
+                XCTAssertEqual(
+                    SelectionResolver.resolveTargets(
+                        menuKind: menuKind,
+                        selectedItemURLs: selected,
+                        targetedURL: targetedURL
+                    ),
+                    [],
+                    "\(menuKind) \(selected)"
+                )
+                let creationDirectory = menuKind == .items
+                    ? SelectionResolver.resolveCreationDirectory(
+                        menuKind: menuKind,
+                        selectedItemURLs: selected,
+                        targetedURL: targetedURL,
+                        targetKind: { _ in .file }
+                    )
+                    : SelectionResolver.resolveCreationDirectory(
+                        menuKind: menuKind,
+                        selectedItemURLs: selected,
+                        targetedURL: targetedURL
+                    )
+                XCTAssertNil(creationDirectory, "\(menuKind) \(selected)")
+            }
+        }
 
         XCTAssertEqual(SelectionResolver.defaultTargetKind(remoteURL), .unknown)
-        XCTAssertNil(
-            SelectionResolver.resolveCreationDirectory(
-                menuKind: .items,
-                selectedItemURLs: [fileURL, remoteURL],
-                targetedURL: folderURL,
-                targetKind: { _ in .file }
-            )
-        )
-        XCTAssertNil(
-            SelectionResolver.resolveCreationDirectory(
-                menuKind: .container,
-                selectedItemURLs: [],
-                targetedURL: remoteURL
-            )
-        )
-        XCTAssertNil(
-            SelectionResolver.resolveCreationDirectory(
-                menuKind: .toolbar,
-                selectedItemURLs: [],
-                targetedURL: remoteURL
-            )
-        )
     }
 }

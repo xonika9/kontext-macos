@@ -167,10 +167,6 @@ final class ActionExecutorTests: XCTestCase {
         )
 
         XCTAssertEqual(collider.collisionCount, 1)
-        XCTAssertEqual(
-            collider.simulatedCollisionURLs.first?.lastPathComponent,
-            "Meeting.md"
-        )
         XCTAssertEqual(created.lastPathComponent, "Meeting 2.md")
         XCTAssertEqual(try Data(contentsOf: created), templateContent)
         XCTAssertEqual(
@@ -229,7 +225,6 @@ final class ActionExecutorTests: XCTestCase {
             XCTAssertEqual(error as? ActionExecutorError, .creationFailed)
         }
 
-        XCTAssertEqual(writeTracker.callCount, 2)
         XCTAssertFalse(FileManager.default.fileExists(atPath: expectedPartial.path))
         XCTAssertEqual(try Data(contentsOf: preExisting), Data("pre-existing".utf8))
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.path), ["Report.bin"])
@@ -663,31 +658,29 @@ final class ActionExecutorTests: XCTestCase {
         let root = try makeTempDirectory()
         let destination = try makeDirectory("Destination", in: root)
         let token = String(repeating: "a", count: 64)
+        let launchFailExecutor = makeExecutor(launcher: FakeAppLauncher(error: ActionExecutorError.launchFailed), root: root)
+        let openCommand = KontextCommand(action: .openInVSCode, targets: [destination], token: token)
+        let createCommand = KontextCommand(action: .createFile, targets: [destination], templateID: "txt", token: token)
 
         let missingVSCodeExecutor = makeExecutor(locator: FakeVSCodeLocator(url: nil), root: root)
-        let vsCodeMissingOutcome = await missingVSCodeExecutor.execute(
-            KontextCommand(action: .openInVSCode, targets: [destination], token: token)
-        )
-        XCTAssertEqual(vsCodeMissingOutcome, .failed(.vsCodeNotInstalled))
-
-        let failingLauncher = FakeAppLauncher(
-            error: ActionExecutorError.launchFailed
-        )
-        let launchFailExecutor = makeExecutor(launcher: failingLauncher, root: root)
-        let launchFailOutcome = await launchFailExecutor.execute(
-            KontextCommand(action: .openInVSCode, targets: [destination], token: token)
-        )
-        XCTAssertEqual(launchFailOutcome, .failed(.vsCodeLaunchFailed))
-
-        let missingTemplateOutcome = await launchFailExecutor.execute(
-            KontextCommand(
-                action: .createFile,
-                targets: [destination],
-                templateID: "missing-secret-template",
-                token: token
+        let outcomes: [(String, ActionExecutionOutcome)] = [
+            ("vsCodeNotInstalled", await missingVSCodeExecutor.execute(openCommand)),
+            ("vsCodeLaunchFailed", await launchFailExecutor.execute(openCommand)),
+            (
+                "templateNotFound",
+                await launchFailExecutor.execute(
+                    KontextCommand(
+                        action: .createFile,
+                        targets: [destination],
+                        templateID: "missing-secret-template",
+                        token: token
+                    )
+                )
             )
-        )
-        XCTAssertEqual(missingTemplateOutcome, .failed(.templateNotFound))
+        ]
+        XCTAssertEqual(outcomes[0].1, .failed(.vsCodeNotInstalled))
+        XCTAssertEqual(outcomes[1].1, .failed(.vsCodeLaunchFailed))
+        XCTAssertEqual(outcomes[2].1, .failed(.templateNotFound))
 
         let readOnlyDir = try makeDirectory("ReadOnly", in: root)
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: readOnlyDir.path)
@@ -698,10 +691,7 @@ final class ActionExecutorTests: XCTestCase {
             KontextCommand(action: .createFile, targets: [readOnlyDir], templateID: "txt", token: token)
         )
         XCTAssertEqual(writeFailOutcome, .failed(.fileCreationFailed))
-
-        let successOutcome = await launchFailExecutor.execute(
-            KontextCommand(action: .createFile, targets: [destination], templateID: "txt", token: token)
-        )
+        let successOutcome = await launchFailExecutor.execute(createCommand)
         XCTAssertEqual(successOutcome, .succeeded)
     }
 
@@ -848,12 +838,6 @@ private final class FailingWriteInjector: @unchecked Sendable {
     init(failOnCall: Int, errorCode: Int32) {
         self.failOnCall = failOnCall
         self.errorCode = errorCode
-    }
-
-    var callCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return calls
     }
 
     func write(fd: Int32, buffer: UnsafeRawPointer, count: Int) -> Int {

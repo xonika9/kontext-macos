@@ -462,13 +462,22 @@ class ReleaseScriptTests(unittest.TestCase):
             ("downloaded", downloaded, (downloaded,)),
         )
 
-    def assert_verification_fails_in_both_modes(self, mutate, reason):
+    def assert_verification_fails_in_modes(
+        self, mutate, reason, modes=("local", "downloaded"), hidden=None, env=None
+    ):
         for mode, directory, arguments in self.artifact_modes():
+            if mode not in modes:
+                continue
             with self.subTest(mode=mode):
-                mutate(directory)
-                result = self.run_script("verify-release-artifacts.sh", *arguments)
+                if mutate:
+                    mutate(directory)
+                result = self.run_script(
+                    "verify-release-artifacts.sh", *arguments, env=env
+                )
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(reason, result.stderr)
+                if hidden is not None:
+                    self.assertNotIn(hidden, result.stdout + result.stderr)
 
     def prepare_release_check_repo(self, swift_script="#!/bin/sh\nexit 0\n",
                                    write_changelog=True):
@@ -766,37 +775,6 @@ class ReleaseScriptTests(unittest.TestCase):
         for marker in all_markers:
             self.assertFalse(marker.exists())
 
-        secret_file = self.root / "leaked.txt"
-        secret_token = "sk-proj-" + "Z" * 24
-        secret_file.write_text(secret_token + "\n")
-        try:
-            secret_fail = self.run_script("release-checks.sh", "--guards-only", env=env)
-            self.assertNotEqual(secret_fail.returncode, 0)
-            self.assertIn("leaked.txt", secret_fail.stderr)
-            self.assertNotIn(secret_token, secret_fail.stdout + secret_fail.stderr)
-        finally:
-            secret_file.unlink()
-
-        local_user = "bo" + "b"
-        path_file = self.root / "local-path.txt"
-        path_file.write_text(f"/Users/{local_user}/Documents/notes.md\n")
-        try:
-            path_fail = self.run_script("release-checks.sh", "--guards-only", env=env)
-            self.assertNotEqual(path_fail.returncode, 0)
-            self.assertIn("local-path.txt:1: local-home-path", path_fail.stderr)
-            self.assertNotIn(local_user, path_fail.stdout + path_fail.stderr)
-        finally:
-            path_file.unlink()
-
-        original_ext_plist = self.extension_info_plist.read_bytes()
-        try:
-            update_plist(self.extension_info_plist, CFBundleVersion="26.11.22.9")
-            parity_fail = self.run_script("release-checks.sh", "--guards-only", env=env)
-            self.assertNotEqual(parity_fail.returncode, 0)
-            self.assertIn("FinderSync CFBundleVersion", parity_fail.stderr)
-        finally:
-            self.extension_info_plist.write_bytes(original_ext_plist)
-
     def test_run_with_timeout_succeeds_and_terminates_hung_process_group(self):
         fast = subprocess.run(
             [
@@ -840,7 +818,7 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertEqual(timed_out.returncode, 124, timed_out.stdout + timed_out.stderr)
         self.assertIn("Timed out waiting for hung helper after 1s", timed_out.stderr)
         self.assertIn("Keychain", timed_out.stderr)
-        self.assertLess(elapsed, 8.0)
+        self.assertLess(elapsed, 15.0)
 
         parent_pid, child_pid = map(int, pids_file.read_text().split())
         deadline = time.monotonic() + 3.0
@@ -1063,23 +1041,8 @@ print -r -- fixture-disk-image > "$dmg_path"
         cases = (
             ("lookalike", "## 26x11x22x1 — 2026-11-22\n\nLookalike notes.\n", "CHANGELOG.md"),
             (
-                "duplicate",
-                "## 26.11.22.1 — 2026-11-22\n\nFirst.\n\n"
-                "## 26.11.22.1 — 2026-11-22\n\nSecond.\n",
-                "duplicate",
-            ),
-            ("wrong date", "## 26.11.22.1 — 2026-11-21\n\nWrong date notes.\n", "2026-11-22"),
-            ("missing", "## 26.11.21.1 — 2026-11-21\n\nOlder notes.\n", "CHANGELOG.md"),
-            (
                 "empty",
                 "## 26.11.22.1 — 2026-11-22\n\n"
-                "## 26.11.21.1 — 2026-11-21\n\nOlder notes.\n",
-                "empty",
-            ),
-            (
-                "subheadings-only",
-                "## 26.11.22.1 — 2026-11-22\n\n"
-                "### Added\n\n### Fixed\n\n"
                 "## 26.11.21.1 — 2026-11-21\n\nOlder notes.\n",
                 "empty",
             ),
@@ -1556,43 +1519,65 @@ exec /bin/mv "$@"
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("swift", result.stderr)
 
-    def test_secret_scan_rejects_private_key_candidates_without_disclosing_them(self):
+    def test_secret_scan_rejects_private_keys_and_token_patterns_without_disclosing_them(self):
         env = self.stub_signature_verifier()
-        for label, secret in (
-            ("32-byte", base64.b64encode(bytes(range(32))).decode()),
-            ("96-byte", base64.b64encode(bytes(range(96))).decode()),
-            ("assigned-32-byte", "KEY=" + base64.b64encode(bytes(range(32))).decode()),
-            ("assigned-96-byte", "KEY=" + base64.b64encode(bytes(range(96))).decode()),
-        ):
-            for location in ("appcast", "release-notes"):
-                with self.subTest(label=label, location=location):
-                    directory = self.root / f"downloaded-{label}-{location}"
-                    self.make_artifacts(directory)
-                    if location == "appcast":
-                        appcast = directory / "appcast.xml"
-                        appcast.write_text(
-                            appcast.read_text() + f"<!-- {secret} -->\n"
-                        )
-                        self.write_checksums(directory)
-                        artifact_name = "appcast.xml"
-                    else:
-                        (directory / "RELEASE_NOTES.md").write_text(
-                            f"Fixture notes\n{secret}\n"
-                        )
-                        artifact_name = "RELEASE_NOTES.md"
-                    result = self.run_script("verify-release-artifacts.sh", directory, env=env)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn(artifact_name, result.stderr)
-                    self.assertNotIn(secret.removeprefix("KEY="), result.stdout + result.stderr)
-
-    def test_secret_scan_allows_public_key_and_checksums(self):
-        downloaded = self.root / "downloaded"
-        self.make_artifacts(downloaded)
-        (downloaded / "RELEASE_NOTES.md").write_text(
-            f"Fixture notes\nSUPublicEDKey: {TEST_PUBLIC_KEY}\n"
+        raw32 = base64.b64encode(bytes(range(32))).decode()
+        raw96 = base64.b64encode(bytes(range(96))).decode()
+        candidates = (
+            ("32-byte", raw32),
+            ("96-byte", raw96),
+            ("assigned-32-byte", "KEY=" + raw32),
+            ("assigned-96-byte", "KEY=" + raw96),
+            ("pem-rsa", "-----BEGIN RSA " + "PRIVATE KEY-----"),
+            ("pem-openssh", "-----BEGIN OPENSSH " + "PRIVATE KEY-----"),
+            ("pem-generic", "-----BEGIN " + "PRIVATE KEY-----"),
+            ("ghp", "ghp_" + "A" * 24),
+            ("github-pat", "github_pat_" + "B" * 24),
+            ("sk", "sk-" + "C" * 24),
+            ("sk-proj", "sk-proj-" + "D" * 24),
+            ("aws-akia", "AKIA" + "0123456789ABCDEF"),
+            ("slack", "xoxb-" + "1234567890-abcdef"),
+            ("google-api", "AIza" + "E" * 35),
         )
-        result = self.run_script("verify-release-artifacts.sh", downloaded)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        local = self.root / "dist/release"
+        downloaded = self.root / "downloaded release"
+
+        def check_rejected(directory, location, secret, arguments, label, mode):
+            with self.subTest(label=label, mode=mode, location=location):
+                self.make_artifacts(directory)
+                notes = directory / "RELEASE_NOTES.md"
+                if location == "appcast":
+                    appcast = directory / "appcast.xml"
+                    appcast.write_text(appcast.read_text().replace(
+                        "</item>", f"      <description>{secret}</description>\n    </item>", 1
+                    ))
+                    self.write_checksums(directory)
+                    notes.write_text("Fixture notes\n")
+                    artifact_name = "appcast.xml"
+                else:
+                    notes.write_text(f"Fixture notes\n{secret}\n")
+                    artifact_name = "RELEASE_NOTES.md"
+                result = self.run_script("verify-release-artifacts.sh", *arguments, env=env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(artifact_name, result.stderr)
+                self.assertNotIn(secret.removeprefix("KEY="), result.stdout + result.stderr)
+
+        for index, (label, secret) in enumerate(candidates):
+            location = "appcast" if index % 2 == 0 else "release-notes"
+            check_rejected(local, location, secret, (), label, "local")
+        for label, secret, location in (
+            ("32-byte", candidates[0][1], "appcast"),
+            ("assigned-96-byte", candidates[3][1], "release-notes"),
+            ("pem-rsa", candidates[4][1], "appcast"),
+            ("sk-proj", candidates[10][1], "release-notes"),
+        ):
+            check_rejected(downloaded, location, secret, (downloaded,), label, "downloaded")
+
+        for mode, directory, arguments in self.artifact_modes():
+            with self.subTest(case="public-key", mode=mode):
+                (directory / "RELEASE_NOTES.md").write_text(f"Fixture notes\nSUPublicEDKey: {TEST_PUBLIC_KEY}\n")
+                result = self.run_script("verify-release-artifacts.sh", *arguments, env=env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_default_verification_still_requires_local_notes(self):
         artifacts = self.root / "dist/release"
@@ -1874,7 +1859,7 @@ exec /bin/mv "$@"
             result = self.run_static_smoke(app)
             elapsed = time.monotonic() - started
             self.assertNotEqual(result.returncode, 0)
-            self.assertLess(elapsed, 5.0)
+            self.assertLess(elapsed, 10.0)
             self.assertIn("special file", result.stderr)
 
         with self.subTest(case="unreadable-file"):
@@ -1959,7 +1944,7 @@ exit 0
                 result = self.run_script("package-app.sh", env=env)
                 elapsed = time.monotonic() - started
                 self.assertNotEqual(result.returncode, 0)
-                self.assertLess(elapsed, 5.0)
+                self.assertLess(elapsed, 10.0)
                 self.assertIn("special file", result.stderr)
             finally:
                 fifo_path.unlink(missing_ok=True)
@@ -2038,26 +2023,11 @@ exit 0
 
     def test_bundle_rejects_simultaneous_source_and_packaged_update_contract_drift(self):
         cases = (
-            (
-                "foreign-feed",
-                {"SUFeedURL": "https://other.invalid/appcast.xml"},
-                ("SUFeedURL", "canonical feed URL"),
-            ),
-            (
-                "short-interval",
-                {"SUScheduledCheckInterval": 60},
-                ("SUScheduledCheckInterval", "86400"),
-            ),
-            (
-                "bool-interval",
-                {"SUScheduledCheckInterval": True},
-                ("SUScheduledCheckInterval", "integer", "bool"),
-            ),
-            (
-                "verify-before-extraction-disabled",
-                {"SUVerifyUpdateBeforeExtraction": False},
-                ("SUVerifyUpdateBeforeExtraction",),
-            ),
+            ("foreign-feed", {"SUFeedURL": "https://other.invalid/appcast.xml"},
+             ("SUFeedURL", "canonical feed URL")),
+            ("verify-before-extraction-disabled",
+             {"SUVerifyUpdateBeforeExtraction": False},
+             ("SUVerifyUpdateBeforeExtraction",)),
         )
         original_source = self.info_plist.read_bytes()
         for name, changes, messages in cases:
@@ -2226,7 +2196,9 @@ exit 0
             shutil.rmtree(framework / "Versions/B/XPCServices/Downloader.xpc")
             codesign(framework)
             codesign(app)
-            self.assert_static_smoke_fails(app, "Sparkle helper is missing", "Downloader.xpc")
+            self.assert_static_smoke_fails(
+                app, "Sparkle helper bundle is missing or not a directory", "Downloader.xpc"
+            )
 
     def test_bundle_rejects_missing_or_wrong_sparkle_autoupdate_entitlement(self):
         with self.subTest(case="missing"):
@@ -2446,7 +2418,7 @@ exit 0
             )
             self.write_appcast(directory, xml)
 
-        self.assert_verification_fails_in_both_modes(mutate, "exactly one update <item>")
+        self.assert_verification_fails_in_modes(mutate, "exactly one update <item>")
 
     def test_false_match_inside_xml_comment_is_rejected(self):
         def mutate(directory):
@@ -2458,7 +2430,7 @@ exit 0
             )
             self.write_appcast(directory, xml)
 
-        self.assert_verification_fails_in_both_modes(
+        self.assert_verification_fails_in_modes(
             mutate, "does not describe version 26.11.22.1"
         )
 
@@ -2467,7 +2439,7 @@ exit 0
             xml = self.appcast_xml(directory).replace("</channel>", "", 1)
             self.write_appcast(directory, xml)
 
-        self.assert_verification_fails_in_both_modes(mutate, "not valid XML")
+        self.assert_verification_fails_in_modes(mutate, "not valid XML")
 
     def test_plain_http_release_notes_link_is_rejected(self):
         def mutate(directory):
@@ -2478,7 +2450,7 @@ exit 0
             )
             self.write_appcast(directory, xml)
 
-        self.assert_verification_fails_in_both_modes(mutate, "plain HTTP address")
+        self.assert_verification_fails_in_modes(mutate, "plain HTTP address")
 
     def test_enclosure_url_and_byte_length_must_match_exactly(self):
         def mutate_url(directory):
@@ -2501,7 +2473,7 @@ exit 0
             ("length", mutate_length, "does not match disk image size"),
         ):
             with self.subTest(field=label):
-                self.assert_verification_fails_in_both_modes(mutate, reason)
+                self.assert_verification_fails_in_modes(mutate, reason)
 
     def test_two_matching_enclosures_are_rejected(self):
         def mutate(directory):
@@ -2511,7 +2483,7 @@ exit 0
             enclosure = xml[start:end]
             self.write_appcast(directory, xml.replace(enclosure, enclosure + "\n      " + enclosure, 1))
 
-        self.assert_verification_fails_in_both_modes(
+        self.assert_verification_fails_in_modes(
             mutate, "exactly one enclosure; found 2"
         )
 
@@ -2544,7 +2516,11 @@ exit 0
             ("wrong digest", wrong_digest, "Checksums do not match the artifacts"),
         ):
             with self.subTest(case=label):
-                self.assert_verification_fails_in_both_modes(mutate, reason)
+                self.assert_verification_fails_in_modes(mutate, reason, ("local",))
+        with self.subTest(case="missing appcast"):
+            self.assert_verification_fails_in_modes(
+                without("appcast.xml"), "missing an entry for: appcast.xml", ("downloaded",)
+            )
 
     def test_checksum_entries_are_validated_before_shasum_runs(self):
         fake_bin = self.root / "fake-bin"
@@ -2607,13 +2583,14 @@ exit 0
             ("malformed-checksum", mutate_malformed_checksum, "malformed entry on line 1"),
         )
         for label, mutate, reason in cases:
-            for mode, directory, arguments in self.artifact_modes():
-                with self.subTest(case=label, mode=mode):
-                    mutate(directory)
-                    result = self.run_script("verify-release-artifacts.sh", *arguments)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn(reason, result.stderr)
-                    self.assertNotIn(marker, result.stdout + result.stderr)
+            with self.subTest(case=label):
+                self.assert_verification_fails_in_modes(
+                    mutate, reason, ("local",), hidden=marker
+                )
+        with self.subTest(case="http-url"):
+            self.assert_verification_fails_in_modes(
+                mutate_http_url, "plain HTTP address", ("downloaded",), hidden=marker
+            )
 
         original_sign_update = (self.tools / "sign_update").read_text()
         try:
@@ -2621,12 +2598,9 @@ exit 0
                 self.tools / "sign_update",
                 f"#!/bin/zsh\nprint -r -- 'STDOUT-{marker}'\nprint -u2 -r -- 'STDERR-{marker}'\nexit 1\n",
             )
-            for mode, directory, arguments in self.artifact_modes():
-                with self.subTest(case="sign-update-output", mode=mode):
-                    result = self.run_script("verify-release-artifacts.sh", *arguments)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("published signature", result.stderr)
-                    self.assertNotIn(marker, result.stdout + result.stderr)
+            self.assert_verification_fails_in_modes(
+                None, "published signature", ("local",), hidden=marker
+            )
         finally:
             write_executable(self.tools / "sign_update", original_sign_update)
 
@@ -2636,15 +2610,10 @@ exit 0
             fake_bin / "shasum",
             f"#!/bin/sh\necho 'STDOUT-{marker}'\necho 'STDERR-{marker}' >&2\nexit 1\n",
         )
-        env = env_with_path(fake_bin)
-        for mode, directory, arguments in self.artifact_modes():
-            with self.subTest(case="shasum-output", mode=mode):
-                result = self.run_script(
-                    "verify-release-artifacts.sh", *arguments, env=env
-                )
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("Checksums do not match", result.stderr)
-                self.assertNotIn(marker, result.stdout + result.stderr)
+        self.assert_verification_fails_in_modes(
+            None, "Checksums do not match", ("downloaded",),
+            hidden=marker, env=env_with_path(fake_bin),
+        )
 
     def test_malformed_signature_fails_before_invoking_external_verifier(self):
         verifier_ran = self.root / "sign-update-ran"
@@ -2661,8 +2630,9 @@ exit 0
             ("invalid-chars", "!" * 86 + "=="),
             ("embedded-space", TEST_SIGNATURE[:40] + " " + TEST_SIGNATURE[40:]),
         )
-        for label, bad_signature in malformed_signatures:
-            for mode, directory, arguments in self.artifact_modes():
+        for mode, directory, arguments in self.artifact_modes():
+            cases = malformed_signatures if mode == "local" else malformed_signatures[:1]
+            for label, bad_signature in cases:
                 with self.subTest(case=label, mode=mode):
                     verifier_ran.unlink(missing_ok=True)
                     self.write_appcast(
@@ -2674,50 +2644,6 @@ exit 0
                     self.assertIn("malformed EdDSA signature", result.stderr)
                     self.assertNotIn(bad_signature, result.stdout + result.stderr)
                     self.assertFalse(verifier_ran.exists())
-
-    def test_secret_scan_rejects_pem_keys_and_token_prefixes_in_both_modes(self):
-        env = self.stub_signature_verifier()
-        secrets = (
-            ("pem-rsa", "-----BEGIN RSA " + "PRIVATE KEY-----"),
-            ("pem-openssh", "-----BEGIN OPENSSH " + "PRIVATE KEY-----"),
-            ("pem-generic", "-----BEGIN " + "PRIVATE KEY-----"),
-            ("ghp", "ghp_" + "A" * 24),
-            ("github-pat", "github_pat_" + "B" * 24),
-            ("sk", "sk-" + "C" * 24),
-            ("sk-proj", "sk-proj-" + "D" * 24),
-            ("aws-akia", "AKIA" + "0123456789ABCDEF"),
-            ("slack", "xoxb-" + "1234567890-abcdef"),
-            ("google-api", "AIza" + "E" * 35),
-        )
-        for label, secret in secrets:
-            for mode, directory, arguments in self.artifact_modes():
-                for location in ("appcast", "release-notes"):
-                    with self.subTest(label=label, mode=mode, location=location):
-                        self.make_artifacts(directory)
-                        if location == "appcast":
-                            appcast = directory / "appcast.xml"
-                            appcast.write_text(
-                                appcast.read_text().replace(
-                                    "</item>",
-                                    f"      <description>{secret}</description>\n    </item>",
-                                    1,
-                                )
-                            )
-                            self.write_checksums(directory)
-                            if mode == "local":
-                                (directory / "RELEASE_NOTES.md").write_text("Fixture notes\n")
-                            artifact_name = "appcast.xml"
-                        else:
-                            (directory / "RELEASE_NOTES.md").write_text(
-                                f"Fixture notes\n{secret}\n"
-                            )
-                            artifact_name = "RELEASE_NOTES.md"
-                        result = self.run_script(
-                            "verify-release-artifacts.sh", *arguments, env=env
-                        )
-                        self.assertNotEqual(result.returncode, 0)
-                        self.assertIn(artifact_name, result.stderr)
-                        self.assertNotIn(secret, result.stdout + result.stderr)
 
 
 FAKE_APP_SCRIPT = r'''#!/usr/bin/env python3

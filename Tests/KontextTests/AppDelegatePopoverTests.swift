@@ -78,12 +78,10 @@ final class AppDelegatePopoverTests: XCTestCase {
             object: nil
         )
         XCTAssertTrue(delegate.popover.animates)
-    }
 
-    func testConfigurePopoverStartsNonAnimatedWhenReduceMotionIsEnabled() throws {
-        let delegate = try makeIsolatedAppDelegate(reduceMotionEnabled: { true })
-        delegate.configurePopover()
-        XCTAssertFalse(delegate.popover.animates)
+        let reducedMotionDelegate = try makeIsolatedAppDelegate(reduceMotionEnabled: { true })
+        reducedMotionDelegate.configurePopover()
+        XCTAssertFalse(reducedMotionDelegate.popover.animates)
     }
 
     func testShowPopoverRefreshesReduceMotionPreferenceBeforeShowing() throws {

@@ -104,33 +104,56 @@ final class TemplateCacheTests: XCTestCase {
     }
 
     func testTemplateCacheDoesNotOverwriteNewerSnapshotAfterMidFlightInvalidation() {
-        let directory = URL(fileURLWithPath: "/tmp/kontext-test-invalidation", isDirectory: true)
-        let staleStamp = TemplateDirectoryStamp.present(
-            modificationDate: Date(timeIntervalSince1970: 1_700_000_001),
-            inode: 100
+        assertNewerSnapshotIsNotOverwritten(
+            directoryName: "kontext-test-invalidation",
+            staleName: "Old.md",
+            freshName: "New.md",
+            staleTimestamp: 1_700_000_001,
+            freshTimestamp: 1_700_000_002,
+            inode: 100,
+            invalidateMidFlight: true
         )
-        let freshStamp = TemplateDirectoryStamp.present(
-            modificationDate: Date(timeIntervalSince1970: 1_700_000_002),
-            inode: 100
+    }
+
+    func testTemplateCacheDoesNotOverwriteNewerSnapshotWhenOverlappingReadFinishesFirst() {
+        assertNewerSnapshotIsNotOverwritten(
+            directoryName: "kontext-test-overlap",
+            staleName: "Stale.md",
+            freshName: "Fresh.md",
+            staleTimestamp: 1_700_000_010,
+            freshTimestamp: 1_700_000_020,
+            inode: 200,
+            invalidateMidFlight: false
         )
-        let staleTemplates = FileTemplateCatalog.builtInTemplates + [
-            FileTemplate(
-                id: "custom:Old.md",
-                fileName: "Old.md",
-                localizationKey: nil,
-                sourceURL: directory.appendingPathComponent("Old.md"),
-                isBuiltIn: false
-            )
-        ]
-        let freshTemplates = FileTemplateCatalog.builtInTemplates + [
-            FileTemplate(
-                id: "custom:New.md",
-                fileName: "New.md",
-                localizationKey: nil,
-                sourceURL: directory.appendingPathComponent("New.md"),
-                isBuiltIn: false
-            )
-        ]
+    }
+
+    private func assertNewerSnapshotIsNotOverwritten(
+        directoryName: String,
+        staleName: String,
+        freshName: String,
+        staleTimestamp: TimeInterval,
+        freshTimestamp: TimeInterval,
+        inode: UInt64,
+        invalidateMidFlight: Bool,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let directory = URL(fileURLWithPath: "/tmp/\(directoryName)", isDirectory: true)
+        let staleStamp = TemplateDirectoryStamp.present(modificationDate: Date(timeIntervalSince1970: staleTimestamp), inode: inode)
+        let freshStamp = TemplateDirectoryStamp.present(modificationDate: Date(timeIntervalSince1970: freshTimestamp), inode: inode)
+        func templates(_ name: String) -> [FileTemplate] {
+            FileTemplateCatalog.builtInTemplates + [
+                FileTemplate(
+                    id: "custom:\(name)",
+                    fileName: name,
+                    localizationKey: nil,
+                    sourceURL: directory.appendingPathComponent(name),
+                    isBuiltIn: false
+                )
+            ]
+        }
+        let staleTemplates = templates(staleName)
+        let freshTemplates = templates(freshName)
 
         let currentStamp = LockedTestState(staleStamp)
         let loadCount = LockedTestState(0)
@@ -164,97 +187,24 @@ final class TemplateCacheTests: XCTestCase {
 
         guard firstLoadEntered.wait(timeout: .now() + 5) == .success else {
             allowFirstLoadToFinish.signal()
-            return XCTFail("First load never reached the loader")
+            return XCTFail("First load never reached the loader", file: file, line: line)
         }
 
         currentStamp.withLock { $0 = freshStamp }
-        cache.invalidate()
+        if invalidateMidFlight {
+            cache.invalidate()
+        }
         let freshLoad = cache.loadTemplates()
-        XCTAssertEqual(freshLoad, freshTemplates)
-        XCTAssertEqual(loadCount.value, 2)
+        XCTAssertEqual(freshLoad, freshTemplates, file: file, line: line)
+        XCTAssertEqual(loadCount.value, 2, file: file, line: line)
 
         allowFirstLoadToFinish.signal()
-        XCTAssertEqual(firstLoadDone.wait(timeout: .now() + 5), .success)
-        XCTAssertEqual(staleResult.value, staleTemplates)
+        XCTAssertEqual(firstLoadDone.wait(timeout: .now() + 5), .success, file: file, line: line)
+        XCTAssertEqual(staleResult.value, staleTemplates, file: file, line: line)
 
         let cachedAfterRace = cache.loadTemplates()
-        XCTAssertEqual(cachedAfterRace, freshTemplates)
-        XCTAssertEqual(loadCount.value, 2)
-    }
-
-    func testTemplateCacheDoesNotOverwriteNewerSnapshotWhenOverlappingReadFinishesFirst() {
-        let directory = URL(fileURLWithPath: "/tmp/kontext-test-overlap", isDirectory: true)
-        let stamp1 = TemplateDirectoryStamp.present(
-            modificationDate: Date(timeIntervalSince1970: 1_700_000_010),
-            inode: 200
-        )
-        let stamp2 = TemplateDirectoryStamp.present(
-            modificationDate: Date(timeIntervalSince1970: 1_700_000_020),
-            inode: 200
-        )
-        let staleTemplates = FileTemplateCatalog.builtInTemplates + [
-            FileTemplate(
-                id: "custom:Stale.md",
-                fileName: "Stale.md",
-                localizationKey: nil,
-                sourceURL: directory.appendingPathComponent("Stale.md"),
-                isBuiltIn: false
-            )
-        ]
-        let freshTemplates = FileTemplateCatalog.builtInTemplates + [
-            FileTemplate(
-                id: "custom:Fresh.md",
-                fileName: "Fresh.md",
-                localizationKey: nil,
-                sourceURL: directory.appendingPathComponent("Fresh.md"),
-                isBuiltIn: false
-            )
-        ]
-
-        let currentStamp = LockedTestState(stamp1)
-        let loadCount = LockedTestState(0)
-        let firstLoadEntered = DispatchSemaphore(value: 0)
-        let allowFirstLoadToFinish = DispatchSemaphore(value: 0)
-        let firstLoadDone = DispatchSemaphore(value: 0)
-
-        let cache = TemplateCache(
-            templatesDirectoryURL: directory,
-            stampProvider: { _ in currentStamp.value },
-            loader: { _ in
-                let call = loadCount.withLock { count -> Int in
-                    count += 1
-                    return count
-                }
-                if call == 1 {
-                    firstLoadEntered.signal()
-                    allowFirstLoadToFinish.wait()
-                    return TemplateLoadResult(templates: staleTemplates, isComplete: true)
-                }
-                return TemplateLoadResult(templates: freshTemplates, isComplete: true)
-            }
-        )
-
-        DispatchQueue.global().async {
-            _ = cache.loadTemplates()
-            firstLoadDone.signal()
-        }
-
-        guard firstLoadEntered.wait(timeout: .now() + 5) == .success else {
-            allowFirstLoadToFinish.signal()
-            return XCTFail("First load never reached the loader")
-        }
-
-        currentStamp.withLock { $0 = stamp2 }
-        let secondLoad = cache.loadTemplates()
-        XCTAssertEqual(secondLoad, freshTemplates)
-        XCTAssertEqual(loadCount.value, 2)
-
-        allowFirstLoadToFinish.signal()
-        XCTAssertEqual(firstLoadDone.wait(timeout: .now() + 5), .success)
-
-        let thirdLoad = cache.loadTemplates()
-        XCTAssertEqual(thirdLoad, freshTemplates)
-        XCTAssertEqual(loadCount.value, 2)
+        XCTAssertEqual(cachedAfterRace, freshTemplates, file: file, line: line)
+        XCTAssertEqual(loadCount.value, 2, file: file, line: line)
     }
 
     func testDirectoryStampFollowsSymlinksAndRejectsNonDirectories() throws {

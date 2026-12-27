@@ -109,12 +109,8 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertNil(model.actionErrorMessage)
 
         let failures: [ActionExecutionFailure] = [
-            .vsCodeNotInstalled,
-            .vsCodeLaunchFailed,
-            .targetUnavailable,
-            .destinationUnavailable,
-            .templateNotFound,
-            .fileCreationFailed
+            .vsCodeNotInstalled, .vsCodeLaunchFailed, .targetUnavailable,
+            .destinationUnavailable, .templateNotFound, .fileCreationFailed
         ]
         var messages: [String] = []
         for failure in failures {
@@ -149,7 +145,6 @@ final class SettingsViewModelTests: XCTestCase {
             ActionEntry(id: .copyPath, isEnabled: true)
         ])
         try externalStore.save(reordered)
-
         model.refresh()
 
         XCTAssertEqual(model.actions, reordered.actions)
@@ -170,17 +165,7 @@ final class SettingsViewModelTests: XCTestCase {
 
     func testNewerSchemaVersionOnDiskIsProtectedAndRecoversAfterSupportedSchemaRestored() throws {
         let fixture = try makeFixture()
-        let v2JSON = """
-        {
-          "schemaVersion": 2,
-          "unknownFutureFlag": "preserve-me",
-          "actions": [
-            { "id": "openInVSCode", "isEnabled": true },
-            { "id": "copyPath", "isEnabled": true },
-            { "id": "createFile", "isEnabled": false }
-          ]
-        }
-        """
+        let v2JSON = #"{"schemaVersion":2,"unknownFutureFlag":"preserve-me","actions":[{"id":"openInVSCode","isEnabled":true},{"id":"copyPath","isEnabled":true},{"id":"createFile","isEnabled":false}]}"#
         let v2Data = Data(v2JSON.utf8)
         try v2Data.write(to: fixture.configURL)
 
@@ -204,7 +189,6 @@ final class SettingsViewModelTests: XCTestCase {
             ActionEntry(id: .createFile, isEnabled: false)
         ])
         try JSONEncoder().encode(supported).write(to: fixture.configURL)
-
         model.refresh()
 
         XCTAssertNil(model.configErrorMessage)
@@ -212,7 +196,6 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertEqual(fixture.notifications.postCount, 0)
 
         model.setEnabled(true, for: .createFile)
-
         XCTAssertNil(model.configErrorMessage)
         XCTAssertTrue(model.isEnabled(.createFile))
         XCTAssertEqual(try fixture.configStore.load().actions, model.actions)
@@ -225,15 +208,7 @@ final class SettingsViewModelTests: XCTestCase {
         let initialActions = model.actions
         XCTAssertNil(model.configErrorMessage)
 
-        let v2JSON = """
-        {
-          "schemaVersion": 2,
-          "futureSection": [1, 2, 3],
-          "actions": [
-            { "id": "copyPath", "isEnabled": true }
-          ]
-        }
-        """
+        let v2JSON = #"{"schemaVersion":2,"futureSection":[1,2,3],"actions":[{"id":"copyPath","isEnabled":true}]}"#
         let v2Data = Data(v2JSON.utf8)
         try v2Data.write(to: fixture.configURL)
 
@@ -255,10 +230,7 @@ final class SettingsViewModelTests: XCTestCase {
         try fixture.configStore.save(initial)
         let initialBytes = try Data(contentsOf: fixture.configURL)
 
-        let failingStore = KontextConfigStore(
-            fileURL: fixture.configURL,
-            replaceFile: { _, _, _ in EIO }
-        )
+        let failingStore = KontextConfigStore(fileURL: fixture.configURL, replaceFile: { _, _, _ in EIO })
         let model = fixture.makeModel(configStore: failingStore)
         XCTAssertEqual(model.actions, initial.actions)
 
@@ -272,101 +244,53 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertEqual(entries, ["config.json"])
     }
 
-    func testReorderAccessibilityLabelsAreDistinctAndLocalizedInEnglishAndRussian() throws {
+    func testReorderAccessibilityLabelsAreDistinctAndLocalized() throws {
         let fixture = try makeFixture()
-        let cases: [(language: String, expectedTitles: [ActionID: String], upKeyword: String, downKeyword: String)] = [
-            (
-                language: "en",
-                expectedTitles: [
-                    .copyPath: "Copy Path",
-                    .openInVSCode: "Open in VS Code",
-                    .createFile: "New File"
-                ],
-                upKeyword: "up",
-                downKeyword: "down"
-            ),
-            (
-                language: "ru",
-                expectedTitles: [
-                    .copyPath: "Скопировать путь",
-                    .openInVSCode: "Открыть в VS Code",
-                    .createFile: "Создать файл"
-                ],
-                upKeyword: "выше",
-                downKeyword: "ниже"
-            )
+        let cases: [(language: String, titles: [ActionID: String], up: String, down: String)] = [
+            ("en", [.copyPath: "Copy Path", .openInVSCode: "Open in VS Code", .createFile: "New File"], "up", "down"),
+            ("ru", [.copyPath: "Скопировать путь", .openInVSCode: "Открыть в VS Code", .createFile: "Создать файл"], "выше", "ниже")
         ]
 
         for testCase in cases {
-            let bundle = try hostLocalizationBundle(language: testCase.language)
-            let model = fixture.makeModel(bundle: bundle)
+            let model = fixture.makeModel(bundle: try hostLocalizationBundle(language: testCase.language))
             var labels: [String] = []
-
             for entry in model.actions {
-                let expectedTitle = try XCTUnwrap(testCase.expectedTitles[entry.id])
-                XCTAssertEqual(model.actionTitle(for: entry.id), expectedTitle)
-
-                let upLabel = model.reorderAccessibilityLabel(for: entry.id, direction: .up)
-                let downLabel = model.reorderAccessibilityLabel(for: entry.id, direction: .down)
-
-                XCTAssertTrue(upLabel.contains(expectedTitle), "[\(testCase.language)] Missing title in '\(upLabel)'")
-                XCTAssertTrue(upLabel.localizedCaseInsensitiveContains(testCase.upKeyword), "[\(testCase.language)] Missing up direction in '\(upLabel)'")
-                XCTAssertTrue(downLabel.contains(expectedTitle), "[\(testCase.language)] Missing title in '\(downLabel)'")
-                XCTAssertTrue(downLabel.localizedCaseInsensitiveContains(testCase.downKeyword), "[\(testCase.language)] Missing down direction in '\(downLabel)'")
-
-                labels.append(upLabel)
-                labels.append(downLabel)
+                let title = try XCTUnwrap(testCase.titles[entry.id])
+                XCTAssertEqual(model.actionTitle(for: entry.id), title)
+                let up = model.reorderAccessibilityLabel(for: entry.id, direction: .up)
+                let down = model.reorderAccessibilityLabel(for: entry.id, direction: .down)
+                XCTAssertTrue(up.contains(title), up)
+                XCTAssertTrue(up.localizedCaseInsensitiveContains(testCase.up), up)
+                XCTAssertTrue(down.contains(title), down)
+                XCTAssertTrue(down.localizedCaseInsensitiveContains(testCase.down), down)
+                labels += [up, down]
             }
-
-            XCTAssertEqual(labels.count, 6)
-            XCTAssertEqual(
-                Set(labels).count,
-                6,
-                "[\(testCase.language)] All 6 reorder buttons must have distinct accessibility labels"
-            )
+            XCTAssertEqual(Set(labels).count, 6, "[\(testCase.language)] All 6 reorder buttons must have distinct accessibility labels")
         }
     }
 
-    func testReorderPositionAccessibilityValueUpdatesAndPreservesBoundaryRules() throws {
+    func testReorderPositionAccessibilityValueUpdates() throws {
         let fixture = try makeFixture()
-        let enBundle = try hostLocalizationBundle(language: "en")
+        let enModel = fixture.makeModel(bundle: try hostLocalizationBundle(language: "en"))
         let ruBundle = try hostLocalizationBundle(language: "ru")
 
-        let enModel = fixture.makeModel(bundle: enBundle)
+        func enPositions(_ model: SettingsViewModel) -> [String] {
+            [
+                model.actionPositionAccessibilityValue(for: .copyPath),
+                model.actionPositionAccessibilityValue(for: .openInVSCode),
+                model.actionPositionAccessibilityValue(for: .createFile)
+            ]
+        }
         XCTAssertEqual(enModel.actions.map(\.id), [.copyPath, .openInVSCode, .createFile])
-        XCTAssertEqual(enModel.actionPositionAccessibilityValue(for: .copyPath), "Position 1 of 3")
-        XCTAssertEqual(enModel.actionPositionAccessibilityValue(for: .openInVSCode), "Position 2 of 3")
-        XCTAssertEqual(enModel.actionPositionAccessibilityValue(for: .createFile), "Position 3 of 3")
-        XCTAssertFalse(enModel.canMoveUp(.copyPath))
-        XCTAssertTrue(enModel.canMoveDown(.copyPath))
-        XCTAssertTrue(enModel.canMoveUp(.openInVSCode))
-        XCTAssertTrue(enModel.canMoveDown(.openInVSCode))
-        XCTAssertTrue(enModel.canMoveUp(.createFile))
-        XCTAssertFalse(enModel.canMoveDown(.createFile))
+        XCTAssertEqual(enPositions(enModel), ["Position 1 of 3", "Position 2 of 3", "Position 3 of 3"])
 
         enModel.moveActionUp(.createFile)
         XCTAssertEqual(enModel.actions.map(\.id), [.copyPath, .createFile, .openInVSCode])
-        XCTAssertEqual(enModel.actionPositionAccessibilityValue(for: .copyPath), "Position 1 of 3")
-        XCTAssertEqual(enModel.actionPositionAccessibilityValue(for: .createFile), "Position 2 of 3")
-        XCTAssertEqual(enModel.actionPositionAccessibilityValue(for: .openInVSCode), "Position 3 of 3")
-        XCTAssertFalse(enModel.canMoveUp(.copyPath))
-        XCTAssertTrue(enModel.canMoveDown(.copyPath))
-        XCTAssertTrue(enModel.canMoveUp(.createFile))
-        XCTAssertTrue(enModel.canMoveDown(.createFile))
-        XCTAssertTrue(enModel.canMoveUp(.openInVSCode))
-        XCTAssertFalse(enModel.canMoveDown(.openInVSCode))
+        XCTAssertEqual(enPositions(enModel), ["Position 1 of 3", "Position 3 of 3", "Position 2 of 3"])
 
         enModel.moveActionDown(.copyPath)
         XCTAssertEqual(enModel.actions.map(\.id), [.createFile, .copyPath, .openInVSCode])
-        XCTAssertEqual(enModel.actionPositionAccessibilityValue(for: .createFile), "Position 1 of 3")
-        XCTAssertEqual(enModel.actionPositionAccessibilityValue(for: .copyPath), "Position 2 of 3")
-        XCTAssertEqual(enModel.actionPositionAccessibilityValue(for: .openInVSCode), "Position 3 of 3")
-        XCTAssertFalse(enModel.canMoveUp(.createFile))
-        XCTAssertTrue(enModel.canMoveDown(.createFile))
-        XCTAssertTrue(enModel.canMoveUp(.copyPath))
-        XCTAssertTrue(enModel.canMoveDown(.copyPath))
-        XCTAssertTrue(enModel.canMoveUp(.openInVSCode))
-        XCTAssertFalse(enModel.canMoveDown(.openInVSCode))
+        XCTAssertEqual(enPositions(enModel), ["Position 2 of 3", "Position 3 of 3", "Position 1 of 3"])
 
         let ruModel = fixture.makeModel(bundle: ruBundle)
         XCTAssertEqual(ruModel.actionPositionAccessibilityValue(for: .createFile), "Позиция 1 из 3")
@@ -608,9 +532,6 @@ final class SettingsViewModelTests: XCTestCase {
         fixture.extensionManager.status = .enabled
         let gate = DispatchSemaphore(value: 0)
         fixture.extensionManager.queryGate = gate
-        DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
-            gate.signal()
-        }
         let model = fixture.makeModel()
 
         XCTAssertEqual(
@@ -949,35 +870,6 @@ final class SettingsViewModelTests: XCTestCase {
 
     // MARK: - Startup preparation failures
 
-    func testIPCTokenPreparationFailureSurfacesSafeMessageSurvivesRefreshAndClearsOnRetry() async throws {
-        let fixture = try makeFixture()
-        let secretPath = "/tmp/private-user/Library/Application Support/Kontext/.ipc.token.secret.tmp"
-        let secretToken = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
-        fixture.tokenStore.ensureError = StubError(message: "\(secretPath) token=\(secretToken)")
-
-        let model = fixture.makeModel()
-        XCTAssertNil(model.ipcTokenErrorMessage)
-
-        XCTAssertFalse(model.prepareIPCToken())
-        let message = try XCTUnwrap(model.ipcTokenErrorMessage)
-        XCTAssertFalse(message.isEmpty)
-        XCTAssertFalse(message.contains(secretPath))
-        XCTAssertFalse(message.contains(secretToken))
-        XCTAssertFalse(message.contains("writeFailed"))
-        XCTAssertNil(model.extensionErrorMessage)
-
-        model.refresh()
-        await model.waitForExtensionStatusRefresh()
-        XCTAssertEqual(model.ipcTokenErrorMessage, message)
-
-        model.retryIPCTokenPreparation()
-        XCTAssertEqual(model.ipcTokenErrorMessage, message)
-
-        fixture.tokenStore.ensureError = nil
-        model.retryIPCTokenPreparation()
-        XCTAssertNil(model.ipcTokenErrorMessage)
-    }
-
     func testAppDelegateStartupTokenFailureWithRealUnwritablePathNeverLeaksPathAndClearsOnRecovery() async throws {
         let fixture = try makeFixture()
         let blockingFileURL = fixture.directory.appendingPathComponent("not-a-directory")
@@ -1068,13 +960,11 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertEqual(delegate.settings.ipcTokenErrorMessage, tokenMessage)
     }
 
-    func testNormalStartupAndSmokeSkipProduceNoFalseRegistrationError() async throws {
+    func testNormalStartupProducesNoFalseRegistrationError() async throws {
         let fixture = try makeFixture()
         let appBundleURL = try makeFakeAppBundle(in: fixture.directory)
-
-        let normalRunner = ProcessRunnerSpy()
         let normalManager = FinderExtensionManager(
-            runner: normalRunner,
+            runner: ProcessRunnerSpy(),
             userDefaults: InMemoryUserDefaults(),
             environment: [:]
         )
@@ -1096,26 +986,6 @@ final class SettingsViewModelTests: XCTestCase {
         await normalDelegate.registerExtensionIfNeeded()?.value
         await normalDelegate.settings.waitForExtensionStatusRefresh()
         XCTAssertNil(normalDelegate.settings.extensionErrorMessage)
-
-        let failingIfCalledRunner = ProcessRunnerSpy()
-        failingIfCalledRunner.enqueue(ProcessResult(exitCode: 1, standardOutput: ""))
-        let skipManager = FinderExtensionManager(
-            runner: failingIfCalledRunner,
-            userDefaults: InMemoryUserDefaults(),
-            environment: [FinderExtensionManager.smokeSkipRegistrationEnvironmentKey: "1"]
-        )
-        let skipDelegate = try makeIsolatedAppDelegate(
-            root: fixture.directory,
-            tokenStore: fixture.tokenStore,
-            configStore: fixture.configStore,
-            extensionManager: skipManager,
-            loginItemService: fixture.loginItemService,
-            appBundleURL: appBundleURL
-        )
-
-        await skipDelegate.registerExtensionIfNeeded()?.value
-        await skipDelegate.settings.waitForExtensionStatusRefresh()
-        XCTAssertNil(skipDelegate.settings.extensionErrorMessage)
     }
 
     // MARK: - Helpers

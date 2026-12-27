@@ -64,26 +64,62 @@ final class InstanceLockTests: XCTestCase {
         XCTAssertFalse(lock.isHeld)
     }
 
-    func testSymlinkLockPathIsRejectedWithoutTouchingTarget() throws {
-        try FileManager.default.createDirectory(
-            at: directory,
-            withIntermediateDirectories: true
-        )
-        let target = directory.appendingPathComponent("target")
-        try FileManager.default.createSymbolicLink(
-            at: lockURL,
-            withDestinationURL: target
-        )
-        let lock = InstanceLock(url: lockURL)
+    func testSpecialFileAndSymlinkLockPathsAreRejectedWithoutTouchingTargets() throws {
+        typealias Case = (name: String, setup: (URL) throws -> (lock: InstanceLock, verify: () throws -> Void))
+        let cases: [Case] = [
+            ("dangling symlink", { directory in
+                let lockURL = directory.appendingPathComponent("instance.lock")
+                let target = directory.appendingPathComponent("target")
+                try FileManager.default.createSymbolicLink(at: lockURL, withDestinationURL: target)
+                return (InstanceLock(url: lockURL), { XCTAssertFalse(FileManager.default.fileExists(atPath: target.path)) })
+            }),
+            ("FIFO", { directory in
+                let lockURL = directory.appendingPathComponent("instance.lock")
+                XCTAssertEqual(mkfifo(lockURL.path, 0o644), 0)
+                XCTAssertEqual(chmod(lockURL.path, 0o644), 0)
+                let lock = InstanceLock(url: lockURL) { _, _ in XCTFail("flock must not be called on a FIFO"); return 0 }
+                return (lock, {
+                    let fifoStat = try lstatItem(at: lockURL)
+                    XCTAssertEqual(fifoStat.st_mode & S_IFMT, S_IFIFO)
+                    XCTAssertEqual(fifoStat.st_mode & 0o7777, 0o644)
+                })
+            }),
+            ("directory", { directory in
+                let lockURL = directory.appendingPathComponent("instance.lock")
+                try FileManager.default.createDirectory(at: lockURL, withIntermediateDirectories: true)
+                XCTAssertEqual(chmod(lockURL.path, 0o755), 0)
+                let lock = InstanceLock(url: lockURL) { _, _ in XCTFail("flock must not be called on a directory"); return 0 }
+                return (lock, {
+                    let dirStat = try lstatItem(at: lockURL)
+                    XCTAssertEqual(dirStat.st_mode & S_IFMT, S_IFDIR)
+                    XCTAssertEqual(dirStat.st_mode & 0o7777, 0o755)
+                })
+            }),
+            ("symlink to existing file", { directory in
+                let lockURL = directory.appendingPathComponent("instance.lock")
+                let target = directory.appendingPathComponent("target")
+                try Data("keep".utf8).write(to: target)
+                XCTAssertEqual(chmod(target.path, 0o644), 0)
+                try FileManager.default.createSymbolicLink(at: lockURL, withDestinationURL: target)
+                let lock = InstanceLock(url: lockURL) { _, _ in XCTFail("flock must not be called on a symlink"); return 0 }
+                return (lock, {
+                    let targetStat = try lstatItem(at: target)
+                    XCTAssertEqual(targetStat.st_mode & 0o7777, 0o644)
+                })
+            })
+        ]
 
-        XCTAssertThrowsError(try lock.acquire()) { error in
-            XCTAssertEqual(
-                error as? InstanceLock.Failure,
-                .unavailableLockFile
-            )
+        for (index, testCase) in cases.enumerated() {
+            let caseDirectory = directory.appendingPathComponent("case-\(index)", isDirectory: true)
+            try FileManager.default.createDirectory(at: caseDirectory, withIntermediateDirectories: true)
+            let (lock, verify) = try testCase.setup(caseDirectory)
+
+            XCTAssertThrowsError(try lock.acquire(), testCase.name) { error in
+                XCTAssertEqual(error as? InstanceLock.Failure, .unavailableLockFile, testCase.name)
+            }
+            XCTAssertFalse(lock.isHeld, testCase.name)
+            try verify()
         }
-        XCTAssertFalse(lock.isHeld)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
     }
 
     func testAbnormalTerminationLeavesNoStaleClaim() throws {
@@ -144,77 +180,7 @@ final class InstanceLockTests: XCTestCase {
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: victimDir.path).isEmpty)
     }
 
-    func testFIFOLockPathIsRejectedPromptlyWithoutChangingPermissions() throws {
-        try FileManager.default.createDirectory(
-            at: directory,
-            withIntermediateDirectories: true
-        )
-        XCTAssertEqual(mkfifo(lockURL.path, 0o644), 0)
-        XCTAssertEqual(chmod(lockURL.path, 0o644), 0)
 
-        let lock = InstanceLock(url: lockURL) { _, _ in
-            XCTFail("flock must not be called on a FIFO")
-            return 0
-        }
-
-        XCTAssertThrowsError(try lock.acquire()) { error in
-            XCTAssertEqual(error as? InstanceLock.Failure, .unavailableLockFile)
-        }
-        XCTAssertFalse(lock.isHeld)
-
-        let fifoStat = try lstatItem(at: lockURL)
-        XCTAssertEqual(fifoStat.st_mode & S_IFMT, S_IFIFO)
-        XCTAssertEqual(fifoStat.st_mode & 0o7777, 0o644)
-    }
-
-    func testDirectoryLockPathIsRejectedWithoutChangingPermissions() throws {
-        try FileManager.default.createDirectory(
-            at: lockURL,
-            withIntermediateDirectories: true
-        )
-        XCTAssertEqual(chmod(lockURL.path, 0o755), 0)
-
-        let lock = InstanceLock(url: lockURL) { _, _ in
-            XCTFail("flock must not be called on a directory")
-            return 0
-        }
-
-        XCTAssertThrowsError(try lock.acquire()) { error in
-            XCTAssertEqual(error as? InstanceLock.Failure, .unavailableLockFile)
-        }
-        XCTAssertFalse(lock.isHeld)
-
-        let dirStat = try lstatItem(at: lockURL)
-        XCTAssertEqual(dirStat.st_mode & S_IFMT, S_IFDIR)
-        XCTAssertEqual(dirStat.st_mode & 0o7777, 0o755)
-    }
-
-    func testSymlinkToExistingFileIsRejectedWithoutModifyingTargetPermissions() throws {
-        try FileManager.default.createDirectory(
-            at: directory,
-            withIntermediateDirectories: true
-        )
-        let target = directory.appendingPathComponent("target")
-        try Data("keep".utf8).write(to: target)
-        XCTAssertEqual(chmod(target.path, 0o644), 0)
-        try FileManager.default.createSymbolicLink(
-            at: lockURL,
-            withDestinationURL: target
-        )
-
-        let lock = InstanceLock(url: lockURL) { _, _ in
-            XCTFail("flock must not be called on a symlink")
-            return 0
-        }
-
-        XCTAssertThrowsError(try lock.acquire()) { error in
-            XCTAssertEqual(error as? InstanceLock.Failure, .unavailableLockFile)
-        }
-        XCTAssertFalse(lock.isHeld)
-
-        let targetStat = try lstatItem(at: target)
-        XCTAssertEqual(targetStat.st_mode & 0o7777, 0o644)
-    }
 
     func testForeignOwnedRegularLockFileIsRejectedWithoutChangingPermissions() throws {
         try FileManager.default.createDirectory(
@@ -320,75 +286,45 @@ final class InstanceIdentityTests: XCTestCase {
 
     func testDataDirectoryOverrideValidationAndFallback() {
         let defaultSupport = KontextConstants.supportDirectoryURL()
-
-        XCTAssertNil(KontextConstants.validatedOverrideDirectoryURL(from: nil))
-        XCTAssertNil(KontextConstants.validatedOverrideDirectoryURL(from: ""))
-        XCTAssertNil(KontextConstants.validatedOverrideDirectoryURL(from: "relative/path"))
-        XCTAssertNil(KontextConstants.validatedOverrideDirectoryURL(from: "./kontext-data"))
-        XCTAssertNil(KontextConstants.validatedOverrideDirectoryURL(from: "/"))
-        XCTAssertNil(KontextConstants.validatedOverrideDirectoryURL(from: "///"))
-        XCTAssertNil(KontextConstants.validatedOverrideDirectoryURL(from: "/.."))
-        XCTAssertNil(KontextConstants.validatedOverrideDirectoryURL(from: "/nonexistent/.."))
-        XCTAssertNil(KontextConstants.validatedOverrideDirectoryURL(from: "/tmp/kontext\0evil"))
+        let invalidOverrides: [String?] = [
+            nil, "", "relative/path", "./kontext-data", "/", "///", "/..", "/nonexistent/..",
+            "/tmp/kontext\0evil", "/tmp/bad\0path"
+        ]
+        for invalid in invalidOverrides {
+            XCTAssertNil(KontextConstants.validatedOverrideDirectoryURL(from: invalid), "\(String(describing: invalid))")
+            let environment = invalid.map { [KontextConstants.dataDirectoryEnvironmentKey: $0] } ?? [:]
+            XCTAssertEqual(
+                KontextConstants.hostSupportDirectoryURL(environment: environment),
+                defaultSupport,
+                "\(String(describing: invalid))"
+            )
+        }
+        XCTAssertEqual(KontextConstants.hostSupportDirectoryURL(environment: [:]), defaultSupport)
 
         let valid = KontextConstants.validatedOverrideDirectoryURL(from: "/tmp/kontext-isolated/nested/../data/")
         XCTAssertEqual(valid?.path, "/tmp/kontext-isolated/data")
         XCTAssertEqual(valid?.hasDirectoryPath, true)
 
-        XCTAssertEqual(
-            KontextConstants.hostSupportDirectoryURL(environment: [:]),
-            defaultSupport
-        )
-        XCTAssertEqual(
-            KontextConstants.hostSupportDirectoryURL(
-                environment: [KontextConstants.dataDirectoryEnvironmentKey: "relative/path"]
-            ),
-            defaultSupport
-        )
-        XCTAssertEqual(
-            KontextConstants.hostSupportDirectoryURL(
-                environment: [KontextConstants.dataDirectoryEnvironmentKey: "/"]
-            ),
-            defaultSupport
-        )
-        XCTAssertEqual(
-            KontextConstants.hostSupportDirectoryURL(
-                environment: [KontextConstants.dataDirectoryEnvironmentKey: "/tmp/bad\0path"]
-            ),
-            defaultSupport
-        )
-
         let overrideEnv = [KontextConstants.dataDirectoryEnvironmentKey: "/tmp/kontext-smoke-data"]
         let resolvedOverride = KontextConstants.hostSupportDirectoryURL(environment: overrideEnv)
         XCTAssertEqual(resolvedOverride.path, "/tmp/kontext-smoke-data")
-        XCTAssertEqual(
-            KontextConstants.configFileURL(in: resolvedOverride).path,
-            "/tmp/kontext-smoke-data/config.json"
-        )
-        XCTAssertEqual(
-            KontextConstants.ipcTokenFileURL(in: resolvedOverride).path,
-            "/tmp/kontext-smoke-data/ipc.token"
-        )
-        XCTAssertEqual(
-            KontextConstants.templatesDirectoryURL(in: resolvedOverride).path,
-            "/tmp/kontext-smoke-data/Templates"
-        )
-        XCTAssertEqual(
-            KontextConstants.pendingURLsDirectoryURL(in: resolvedOverride).path,
-            "/tmp/kontext-smoke-data/pending-urls"
-        )
+        let pathCases: [(String, String)] = [
+            (KontextConstants.configFileURL(in: resolvedOverride).path, "/tmp/kontext-smoke-data/config.json"),
+            (KontextConstants.ipcTokenFileURL(in: resolvedOverride).path, "/tmp/kontext-smoke-data/ipc.token"),
+            (KontextConstants.templatesDirectoryURL(in: resolvedOverride).path, "/tmp/kontext-smoke-data/Templates"),
+            (KontextConstants.pendingURLsDirectoryURL(in: resolvedOverride).path, "/tmp/kontext-smoke-data/pending-urls")
+        ]
+        for (actual, expected) in pathCases {
+            XCTAssertEqual(actual, expected)
+        }
         XCTAssertEqual(
             KontextConstants.configFileURL().deletingLastPathComponent(),
             defaultSupport,
             "Default KontextConstants paths must remain anchored to the real user home for KontextFinderSync"
         )
 
-        let overrideLock = InstanceIdentity.lockURL(
-            bundleIdentifier: "dev.gotacat.Kontext",
-            environment: overrideEnv
-        )
+        let overrideLock = InstanceIdentity.lockURL(bundleIdentifier: "dev.gotacat.Kontext", environment: overrideEnv)
         XCTAssertEqual(overrideLock.path, "/tmp/kontext-smoke-data/dev.gotacat.Kontext.instance.lock")
-
         let overrideActivation = InstanceIdentity.activationNotificationName(
             bundleIdentifier: "dev.gotacat.Kontext",
             environment: overrideEnv
@@ -402,7 +338,6 @@ final class InstanceIdentityTests: XCTestCase {
             overrideActivation.rawValue.contains("kontext-smoke-data"),
             "Scoped distributed notification names must not leak filesystem paths"
         )
-
         let overrideForwarded = InstanceIdentity.forwardedURLNotificationName(environment: overrideEnv)
         XCTAssertNotEqual(overrideForwarded, KontextConstants.forwardedURLNotification)
         XCTAssertFalse(overrideForwarded.rawValue.contains("kontext-smoke-data"))
@@ -895,6 +830,7 @@ final class DistributedActivationChannelTests: XCTestCase {
                 for url in drainer.drain() {
                     drainedRecorder.withLock { $0.append(url) }
                 }
+                usleep(1_000)
             }
             for url in drainer.drain() {
                 drainedRecorder.withLock { $0.append(url) }
