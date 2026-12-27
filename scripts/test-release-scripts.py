@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import atexit
 import base64
 import fcntl
 import hashlib
@@ -16,6 +17,17 @@ import unittest
 
 
 REPOSITORY = Path(__file__).resolve().parent.parent
+
+
+def _expose_running_interpreter_as_python3():
+    """Resolve child-script python3 calls to this interpreter, skipping PATH shims."""
+    bin_dir = tempfile.mkdtemp(prefix="kontext-python3-")
+    os.symlink(sys.executable, os.path.join(bin_dir, "python3"))
+    atexit.register(shutil.rmtree, bin_dir, ignore_errors=True)
+    os.environ["PATH"] = os.pathsep.join([bin_dir, os.environ.get("PATH", "")])
+
+
+_expose_running_interpreter_as_python3()
 
 TEST_MESSAGE = "fixture-disk-image"
 TEST_PUBLIC_KEY = "YLwQ19H61z4gE5jHGdvMaaA6cCLUqyGa060rOqyDJng="
@@ -3041,6 +3053,14 @@ exit 0
             time.sleep(0.05)
         return not self.process_running(pid)
 
+    def wait_for_path(self, path, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if path.exists():
+                return True
+            time.sleep(0.02)
+        return path.exists()
+
     def cleanup_fixture_processes(self):
         for marker in self.state.glob("*.pid"):
             try:
@@ -3308,6 +3328,7 @@ sys.exit(result.returncode)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Cannot verify ownership", result.stderr)
         self.assertIn("Refusing to signal process", result.stderr)
+        self.assertTrue(self.wait_for_path(self.state / "primary.pid"))
         primary_pid = self.read_pid("primary.pid")
         self.assertTrue(self.process_running(primary_pid))
         self.assertFalse((self.state / "signal.marker").exists())
