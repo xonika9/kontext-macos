@@ -360,11 +360,8 @@ final class ActionExecutor: @unchecked Sendable {
         guard tempFD >= 0 else {
             throw ActionExecutorError.creationFailed
         }
-        var shouldRemoveTemp = true
         defer {
-            if shouldRemoveTemp {
-                _ = Self.unlinkEntry(at: tempName, in: directoryFD)
-            }
+            _ = Self.unlinkEntry(at: tempName, in: directoryFD)
         }
 
         if let sourceFD, !copyBytes(from: sourceFD, to: tempFD) {
@@ -404,7 +401,6 @@ final class ActionExecutor: @unchecked Sendable {
 
             switch Self.publishExclusive(in: directoryFD, from: tempName, to: candidateName) {
             case .published:
-                shouldRemoveTemp = false
                 return candidate
             case .alreadyExists:
                 collisionRetries += 1
