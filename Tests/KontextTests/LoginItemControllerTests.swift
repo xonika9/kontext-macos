@@ -75,6 +75,7 @@ final class LoginItemControllerTests: XCTestCase {
         XCTAssertEqual(fileStat.st_uid, getuid())
         XCTAssertEqual(fileStat.st_mode & 0o777, 0o600)
 
+        XCTAssertEqual(try posixPermissions(at: launchAgentsDir), 0o700)
         let entries = try FileManager.default.contentsOfDirectory(atPath: launchAgentsDir.path)
         XCTAssertEqual(entries, [plistURL.lastPathComponent])
 
@@ -368,6 +369,9 @@ final class LoginItemControllerTests: XCTestCase {
             fallback: fallback
         )
         XCTAssertEqual(enabledService.status, .enabled)
+        XCTAssertEqual(fallback.status, .enabled, "Reading status must not mutate the fallback")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: plistURL.path))
+        try enabledService.unregister()
         XCTAssertEqual(fallback.status, .disabled)
         XCTAssertFalse(FileManager.default.fileExists(atPath: plistURL.path))
 
@@ -382,6 +386,52 @@ final class LoginItemControllerTests: XCTestCase {
         )
         XCTAssertEqual(enabledWithForeign.status, .enabled)
         XCTAssertEqual(try Data(contentsOf: foreignPlistURL), foreignData)
+    }
+    func testMainAppLoginItemServiceUnregisterStillDisablesSystemWhenFallbackRemovalFails() throws {
+        try XCTSkipIf(geteuid() == 0)
+        let tempDir = try makeTempDirectory(prefix: "KontextMainAppUnregisterFallbackError")
+        let launchAgentsDir = tempDir.appendingPathComponent("LaunchAgents", isDirectory: true)
+        let (fallback, plistURL, _) = makeService(in: launchAgentsDir)
+        try fallback.register()
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o500],
+            ofItemAtPath: launchAgentsDir.path
+        )
+        addTeardownBlock {
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o700],
+                ofItemAtPath: launchAgentsDir.path
+            )
+        }
+
+        let systemService = StubSystemLoginItemService(status: .enabled)
+        let mainService = MainAppLoginItemService(service: systemService, fallback: fallback)
+
+        XCTAssertThrowsError(try mainService.unregister())
+        XCTAssertEqual(systemService.unregisterCount, 1)
+        XCTAssertEqual(systemService.status, .notRegistered)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: plistURL.path))
+    }
+
+    func testExclusivePublishDoesNotOverwriteExistingPlist() throws {
+        let tempDir = try makeTempDirectory(prefix: "KontextLaunchAgentPublish")
+        let source = tempDir.appendingPathComponent("temp.plist")
+        let existing = tempDir.appendingPathComponent("existing.plist")
+        let target = tempDir.appendingPathComponent("target.plist")
+        try Data("new".utf8).write(to: source)
+        try Data("foreign".utf8).write(to: existing)
+
+        XCTAssertEqual(
+            LaunchAgentLoginItemService.publishExclusively(from: source, to: existing),
+            .alreadyExists
+        )
+        XCTAssertEqual(try Data(contentsOf: existing), Data("foreign".utf8))
+        XCTAssertEqual(
+            LaunchAgentLoginItemService.publishExclusively(from: source, to: target),
+            .published
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
+        XCTAssertEqual(try Data(contentsOf: target), Data("new".utf8))
     }
 }
 

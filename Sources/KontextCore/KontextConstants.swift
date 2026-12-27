@@ -17,10 +17,39 @@ public enum KontextConstants {
     /// where `FileManager.default.homeDirectoryForCurrentUser` points at the sandbox container.
     /// Fails closed to `/var/empty` when the user record is unavailable.
     public static func realHomeDirectoryURL() -> URL {
-        if let passwd = getpwuid(getuid()), let directory = passwd.pointee.pw_dir {
-            return URL(fileURLWithPath: String(cString: directory), isDirectory: true)
+        let uid = getuid()
+        var bufferSize = Int(sysconf(_SC_GETPW_R_SIZE_MAX))
+        if bufferSize <= 0 {
+            bufferSize = 16_384
         }
-        return URL(fileURLWithPath: "/var/empty", isDirectory: true)
+        let maximumBufferSize = 1 << 20
+        while true {
+            var buffer = [CChar](repeating: 0, count: bufferSize)
+            var status: Int32 = 0
+            let resolved = buffer.withUnsafeMutableBufferPointer { rawBuffer -> URL? in
+                var passwd = passwd()
+                var result: UnsafeMutablePointer<passwd>?
+                status = getpwuid_r(
+                    uid,
+                    &passwd,
+                    rawBuffer.baseAddress,
+                    rawBuffer.count,
+                    &result
+                )
+                guard status == 0, result != nil, let directory = passwd.pw_dir else {
+                    return nil
+                }
+                return URL(fileURLWithPath: String(cString: directory), isDirectory: true)
+            }
+            if let resolved {
+                return resolved
+            }
+            if status == ERANGE, bufferSize < maximumBufferSize {
+                bufferSize *= 2
+                continue
+            }
+            return URL(fileURLWithPath: "/var/empty", isDirectory: true)
+        }
     }
 
     public static func supportDirectoryURL() -> URL {

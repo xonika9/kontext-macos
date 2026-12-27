@@ -514,6 +514,46 @@ final class ActionExecutorTests: XCTestCase {
         XCTAssertEqual(revealer.revealedBatches, [[builtInTxt], [builtInMd], [legacyCustom]])
     }
 
+    func testCreateFileCopiesIntoHiddenTempThenPublishesAtomicallyWith0644Permissions() throws {
+        let root = try makeTempDirectory()
+        let destination = try makeDirectory("Destination", in: root)
+        let templatesDirectory = try makeDirectory("Templates", in: root)
+        let templateURL = templatesDirectory.appendingPathComponent("Atomic.bin")
+        let templateContent = Data(repeating: 0x5A, count: 128 * 1024)
+        try templateContent.write(to: templateURL)
+
+        let observedNames = LockedTestState<[String]>([])
+        let executor = makeExecutor(
+            root: root,
+            templatesDirectory: templatesDirectory,
+            writeChunk: { fd, buffer, count in
+                if observedNames.value.isEmpty {
+                    let names = (try? FileManager.default.contentsOfDirectory(atPath: destination.path)) ?? []
+                    observedNames.withLock { $0 = names }
+                }
+                return Darwin.write(fd, buffer, count)
+            }
+        )
+
+        let created = try executor.createFile(
+            destination: destination,
+            templateID: "custom:Atomic.bin"
+        )
+
+        let namesDuringCopy = observedNames.value
+        XCTAssertEqual(namesDuringCopy.count, 1)
+        XCTAssertTrue(namesDuringCopy[0].hasPrefix(".kontext-new-"))
+        XCTAssertTrue(namesDuringCopy[0].hasSuffix(".tmp"))
+        XCTAssertFalse(namesDuringCopy.contains("Atomic.bin"))
+        XCTAssertEqual(created.lastPathComponent, "Atomic.bin")
+        XCTAssertEqual(try Data(contentsOf: created), templateContent)
+        XCTAssertEqual(try posixPermissions(at: created), 0o644)
+        XCTAssertEqual(
+            try FileManager.default.contentsOfDirectory(atPath: destination.path),
+            ["Atomic.bin"]
+        )
+    }
+
     // MARK: - execute IPC boundaries
 
     func testExecuteIgnoresCopyPathCommand() async throws {

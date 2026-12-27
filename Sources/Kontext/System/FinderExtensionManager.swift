@@ -232,6 +232,7 @@ final class FinderExtensionManager: @unchecked Sendable {
     private let environment: [String: String]
     private let extensionBundleIdentifier: String
     private let appBundleURL: URL
+    private let operationLock = NSLock()
 
     init(
         runner: any ProcessRunning = SystemProcessRunner(),
@@ -402,6 +403,12 @@ final class FinderExtensionManager: @unchecked Sendable {
     }
 
     func registerAndEnable(appBundleURL: URL) throws {
+        try operationLock.withLock {
+            try performRegisterAndEnable(appBundleURL: appBundleURL)
+        }
+    }
+
+    private func performRegisterAndEnable(appBundleURL: URL) throws {
         let bundleURL = appBundleURL.standardizedFileURL
         let appexURL = Self.appExtensionURL(in: bundleURL)
 
@@ -439,18 +446,31 @@ final class FinderExtensionManager: @unchecked Sendable {
         if environment[Self.smokeSkipRegistrationEnvironmentKey] == "1" {
             return false
         }
-        let bundleURL = appBundleURL.standardizedFileURL
-        let marker = Self.registrationMarker(version: currentVersion, appBundleURL: bundleURL)
-        if userDefaults.string(forKey: Self.lastRegisteredVersionKey) == marker {
-            return false
-        }
+        return try operationLock.withLock {
+            let bundleURL = appBundleURL.standardizedFileURL
+            let marker = Self.registrationMarker(version: currentVersion, appBundleURL: bundleURL)
+            if userDefaults.string(forKey: Self.lastRegisteredVersionKey) == marker {
+                return false
+            }
 
-        userDefaults.removeObject(forKey: Self.lastRegisteredVersionKey)
-        try registerAndEnable(appBundleURL: bundleURL)
-        if Self.shouldPersistRegistrationMarker(for: bundleURL) {
+            userDefaults.removeObject(forKey: Self.lastRegisteredVersionKey)
+            try performRegisterAndEnable(appBundleURL: bundleURL)
+            if Self.shouldPersistRegistrationMarker(for: bundleURL) {
+                userDefaults.set(marker, forKey: Self.lastRegisteredVersionKey)
+            }
+            return true
+        }
+    }
+
+    func recordSuccessfulRegistration(currentVersion: String, appBundleURL: URL) {
+        let bundleURL = appBundleURL.standardizedFileURL
+        guard Self.shouldPersistRegistrationMarker(for: bundleURL) else {
+            return
+        }
+        let marker = Self.registrationMarker(version: currentVersion, appBundleURL: bundleURL)
+        operationLock.withLock {
             userDefaults.set(marker, forKey: Self.lastRegisteredVersionKey)
         }
-        return true
     }
 
     func openExtensionSettings() {

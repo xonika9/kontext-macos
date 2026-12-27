@@ -47,21 +47,11 @@ public struct VSCodeDiscovery: Sendable {
         NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier)
     }
 
-    public static func defaultValidateBundle(
-        at url: URL,
-        expectedBundleIdentifier: String
-    ) -> Bool {
-        defaultValidateBundle(
-            at: url,
-            expectedBundleIdentifier: expectedBundleIdentifier,
-            fileManager: .default
-        )
-    }
+    private static let maximumInfoPlistByteCount = 1024 * 1024
 
     public static func defaultValidateBundle(
         at url: URL,
-        expectedBundleIdentifier: String,
-        fileManager: FileManager
+        expectedBundleIdentifier: String
     ) -> Bool {
         guard url.isFileURL else {
             return false
@@ -77,13 +67,33 @@ public struct VSCodeDiscovery: Sendable {
             .appendingPathComponent("Contents", isDirectory: true)
             .appendingPathComponent("Info.plist", isDirectory: false)
 
-        let data: Data
-        do {
-            data = try Data(contentsOf: infoPlistURL)
-        } catch {
+        let descriptor = infoPlistURL.path.withCString { path in
+            while true {
+                let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+                if fd >= 0 || errno != EINTR {
+                    return fd
+                }
+            }
+        }
+        guard descriptor >= 0 else {
             // In a sandboxed extension, Info.plist inside an existing application bundle
             // may be unreadable due to sandbox permissions; accept only permission errors.
-            return isPermissionDeniedError(error)
+            return errno == EPERM || errno == EACCES
+        }
+        defer {
+            _ = Darwin.close(descriptor)
+        }
+
+        var fileStat = stat()
+        guard Darwin.fstat(descriptor, &fileStat) == 0,
+              (fileStat.st_mode & S_IFMT) == S_IFREG,
+              fileStat.st_size >= 0,
+              fileStat.st_size <= maximumInfoPlistByteCount,
+              let data = KontextConstants.readAll(
+                  from: descriptor,
+                  maxBytes: maximumInfoPlistByteCount
+              ) else {
+            return false
         }
 
         guard let plist = try? PropertyListSerialization.propertyList(
@@ -96,21 +106,5 @@ public struct VSCodeDiscovery: Sendable {
         }
 
         return bundleID == expectedBundleIdentifier
-    }
-
-    private static func isPermissionDeniedError(_ error: Error) -> Bool {
-        let nsError = error as NSError
-        if nsError.domain == NSCocoaErrorDomain,
-           nsError.code == NSFileReadNoPermissionError {
-            return true
-        }
-        if nsError.domain == NSPOSIXErrorDomain,
-           nsError.code == Int(EACCES) || nsError.code == Int(EPERM) {
-            return true
-        }
-        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
-            return isPermissionDeniedError(underlying)
-        }
-        return false
     }
 }

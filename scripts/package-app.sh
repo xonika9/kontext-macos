@@ -173,13 +173,13 @@ done
 # Sign inner-to-outer and never pass --deep: a deep sign of the outer bundle
 # would re-sign the extension and overwrite its sandbox entitlements.
 while IFS= read -r -d '' nested_bundle; do
-  sign_bundle --options runtime "$nested_bundle"
+  sign_bundle --options runtime --preserve-metadata=entitlements "$nested_bundle"
 done < <(find "$staged_sparkle/Versions/B/XPCServices" -mindepth 1 -maxdepth 1 -type d -name '*.xpc' -print0 2>/dev/null)
 if [[ -d "$staged_sparkle/Versions/B/Updater.app" ]]; then
-  sign_bundle --options runtime "$staged_sparkle/Versions/B/Updater.app"
+  sign_bundle --options runtime --preserve-metadata=entitlements "$staged_sparkle/Versions/B/Updater.app"
 fi
 if [[ -f "$staged_sparkle/Versions/B/Autoupdate" ]]; then
-  sign_bundle --options runtime "$staged_sparkle/Versions/B/Autoupdate"
+  sign_bundle --options runtime --preserve-metadata=entitlements "$staged_sparkle/Versions/B/Autoupdate"
 fi
 sign_bundle "$staged_sparkle"
 

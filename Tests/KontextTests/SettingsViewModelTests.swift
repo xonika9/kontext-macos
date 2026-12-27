@@ -493,6 +493,7 @@ final class SettingsViewModelTests: XCTestCase {
         await model.waitForExtensionStatusRefresh()
 
         XCTAssertEqual(fixture.extensionManager.registerCallCount, 1)
+        XCTAssertEqual(fixture.extensionManager.recordSuccessfulRegistrationCallCount, 1)
         XCTAssertEqual(fixture.extensionManager.lastAppBundleURL, Bundle.main.bundleURL)
         XCTAssertEqual(model.extensionStatus, .enabled)
         XCTAssertNil(model.extensionErrorMessage)
@@ -553,6 +554,53 @@ final class SettingsViewModelTests: XCTestCase {
 
         XCTAssertEqual(model.extensionErrorMessage, "Couldn't register the Finder extension.")
         XCTAssertEqual(model.extensionStatus, .disabled)
+    }
+
+    func testEnabledStatusRefreshClearsStaleExtensionErrorMessage() async throws {
+        let fixture = try makeFixture()
+        fixture.extensionManager.status = .disabled
+        let model = fixture.makeModel(refreshStatusOnInit: false)
+        fixture.extensionManager.registerError = Self.pathBearingError
+        model.reloadExtension()
+        await model.waitForExtensionStatusRefresh()
+        XCTAssertEqual(model.extensionStatus, .disabled)
+        XCTAssertEqual(model.extensionErrorMessage, "Couldn't register the Finder extension.")
+
+        fixture.extensionManager.registerError = nil
+        fixture.extensionManager.status = .enabled
+        model.refreshExtensionStatus()
+        await model.waitForExtensionStatusRefresh()
+
+        XCTAssertEqual(model.extensionStatus, .enabled)
+        XCTAssertNil(model.extensionErrorMessage)
+    }
+
+    func testStaleAutomaticRegistrationResultDoesNotOverwriteNewerReloadState() async throws {
+        let fixture = try makeFixture()
+        let model = fixture.makeModel(refreshStatusOnInit: false)
+        let staleToken = model.beginAutomaticExtensionRegistration()
+        fixture.extensionManager.statusAfterRegister = .enabled
+        model.reloadExtension()
+        await model.waitForExtensionStatusRefresh()
+        XCTAssertEqual(model.extensionStatus, .enabled)
+
+        XCTAssertFalse(
+            model.reportAutomaticExtensionRegistrationResult(succeeded: false, token: staleToken)
+        )
+        XCTAssertNil(model.extensionErrorMessage)
+
+        fixture.extensionManager.status = .disabled
+        fixture.extensionManager.statusAfterRegister = .disabled
+        fixture.extensionManager.registerError = Self.pathBearingError
+        model.reloadExtension()
+        await model.waitForExtensionStatusRefresh()
+        XCTAssertEqual(model.extensionErrorMessage, "Couldn't register the Finder extension.")
+
+        XCTAssertFalse(
+            model.reportAutomaticExtensionRegistrationResult(succeeded: true, token: staleToken)
+        )
+        XCTAssertEqual(model.extensionErrorMessage, "Couldn't register the Finder extension.")
+        XCTAssertEqual(fixture.extensionManager.recordSuccessfulRegistrationCallCount, 1)
     }
 
     func testExtensionStatusRefreshIsOffMainActorAndDoesNotBlock() async throws {
@@ -1186,6 +1234,7 @@ private final class FinderExtensionManagerSpy: FinderExtensionManaging {
         var registerGate: DispatchSemaphore?
         var queryCallCount = 0
         var registerCallCount = 0
+        var recordSuccessfulRegistrationCallCount = 0
         var openSettingsCallCount = 0
         var lastAppBundleURL: URL?
         var statusAtRegister: FinderExtensionManager.Status?
@@ -1227,6 +1276,10 @@ private final class FinderExtensionManagerSpy: FinderExtensionManaging {
             }
             state.status = state.statusAfterRegister
         }
+    }
+
+    func recordSuccessfulRegistration(currentVersion: String, appBundleURL: URL) {
+        state.withLock { $0.recordSuccessfulRegistrationCallCount += 1 }
     }
 
     func openExtensionSettings() {

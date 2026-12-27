@@ -14,7 +14,12 @@ extension IPCTokenStore: IPCTokenManaging {}
 protocol FinderExtensionManaging: AnyObject, Sendable {
     func currentStatus() -> FinderExtensionManager.Status
     func registerAndEnable(appBundleURL: URL) throws
+    func recordSuccessfulRegistration(currentVersion: String, appBundleURL: URL)
     func openExtensionSettings()
+}
+
+extension FinderExtensionManaging {
+    func recordSuccessfulRegistration(currentVersion: String, appBundleURL: URL) {}
 }
 
 extension FinderExtensionManager: FinderExtensionManaging {}
@@ -70,11 +75,13 @@ final class SettingsViewModel {
     @ObservationIgnored private let notifications: any NotificationPosting
     @ObservationIgnored private let workspaceOpener: any WorkspaceOpening
     @ObservationIgnored private let appBundleURL: URL
+    @ObservationIgnored private let currentVersion: String
     @ObservationIgnored private let bundle: Bundle
     @ObservationIgnored private let fileManager: FileManager
     @ObservationIgnored private var extensionStatusRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var extensionReloadTask: Task<Void, Never>?
     @ObservationIgnored private var extensionStatusGeneration: UInt64 = 0
+    @ObservationIgnored private var extensionRegistrationGeneration: UInt64 = 0
     @ObservationIgnored private var hasAutomaticExtensionRegistrationFailure = false
 
     init(
@@ -91,6 +98,7 @@ final class SettingsViewModel {
         notifications: any NotificationPosting = DistributedNotificationPoster(),
         workspaceOpener: any WorkspaceOpening = SystemWorkspaceOpener(),
         appBundleURL: URL = Bundle.main.bundleURL,
+        currentVersion: String = AppMetadata.canonicalVersion,
         templatesDirectoryURL: URL = KontextConstants.templatesDirectoryURL(
             in: KontextConstants.hostSupportDirectoryURL()
         ),
@@ -107,6 +115,7 @@ final class SettingsViewModel {
         self.notifications = notifications
         self.workspaceOpener = workspaceOpener
         self.appBundleURL = appBundleURL
+        self.currentVersion = currentVersion
         self.templatesDirectoryURL = templatesDirectoryURL
         self.bundle = bundle
         self.fileManager = fileManager
@@ -372,8 +381,14 @@ final class SettingsViewModel {
             }
             if self.extensionStatusGeneration == generation {
                 self.extensionStatusRefreshTask = nil
-                if !Task.isCancelled, self.extensionStatus != status {
-                    self.extensionStatus = status
+                if !Task.isCancelled {
+                    if self.extensionStatus != status {
+                        self.extensionStatus = status
+                    }
+                    if status == .enabled {
+                        self.hasAutomaticExtensionRegistrationFailure = false
+                        self.extensionErrorMessage = nil
+                    }
                 }
             }
         }
@@ -414,6 +429,23 @@ final class SettingsViewModel {
         _ = prepareIPCToken()
     }
 
+    func beginAutomaticExtensionRegistration() -> UInt64 {
+        extensionRegistrationGeneration
+    }
+
+    @discardableResult
+    func reportAutomaticExtensionRegistrationResult(succeeded: Bool, token: UInt64) -> Bool {
+        guard token == extensionRegistrationGeneration else {
+            return false
+        }
+        if succeeded {
+            clearAutomaticExtensionRegistrationFailure()
+        } else {
+            reportAutomaticExtensionRegistrationFailure()
+        }
+        return true
+    }
+
     func reportAutomaticExtensionRegistrationFailure() {
         hasAutomaticExtensionRegistrationFailure = true
         extensionErrorMessage = localized(
@@ -438,6 +470,7 @@ final class SettingsViewModel {
         }
         hasAutomaticExtensionRegistrationFailure = false
         extensionErrorMessage = nil
+        extensionRegistrationGeneration &+= 1
         extensionStatusRefreshTask?.cancel()
         extensionStatusRefreshTask = nil
         extensionStatusGeneration &+= 1
@@ -445,11 +478,13 @@ final class SettingsViewModel {
         isReloadingExtension = true
         let manager = extensionManager
         let bundleURL = appBundleURL
+        let version = currentVersion
         let task = Task { [weak self] in
             let result = await Task.detached(priority: .utility) { () -> (Bool, FinderExtensionManager.Status) in
                 let didFail: Bool
                 do {
                     try manager.registerAndEnable(appBundleURL: bundleURL)
+                    manager.recordSuccessfulRegistration(currentVersion: version, appBundleURL: bundleURL)
                     didFail = false
                 } catch {
                     didFail = true
@@ -464,9 +499,14 @@ final class SettingsViewModel {
             guard self.extensionStatusGeneration == generation else {
                 return
             }
-            self.extensionErrorMessage = result.0 ? self.extensionRegistrationErrorMessage() : nil
             if self.extensionStatus != result.1 {
                 self.extensionStatus = result.1
+            }
+            if result.1 == .enabled || !result.0 {
+                self.hasAutomaticExtensionRegistrationFailure = false
+                self.extensionErrorMessage = nil
+            } else {
+                self.extensionErrorMessage = self.extensionRegistrationErrorMessage()
             }
         }
         extensionReloadTask = task

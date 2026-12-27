@@ -32,6 +32,10 @@ ENTITLEMENTS = {
     ],
 }
 
+SPARKLE_AUTOUPDATE_ENTITLEMENTS = {
+    "com.apple.application-identifier": "org.sparkle-project.Sparkle.Autoupdate",
+}
+
 HOST_VERSION = "26.11.22.1"
 EXTENSION_VERSION = "26.11.22.1"
 CANONICAL_FEED_URL = (
@@ -181,6 +185,8 @@ class ReleaseScriptTests(unittest.TestCase):
         cls.compile_stubs()
         cls.entitlements_path = cls.fixtures / "KontextFinderSync.entitlements"
         write_plist(cls.entitlements_path, ENTITLEMENTS)
+        cls.autoupdate_entitlements_path = cls.fixtures / "Autoupdate.entitlements"
+        write_plist(cls.autoupdate_entitlements_path, SPARKLE_AUTOUPDATE_ENTITLEMENTS)
         cls.baseline_app = cls.fixtures / "Kontext.app"
         cls.build_baseline_app()
 
@@ -293,9 +299,13 @@ class ReleaseScriptTests(unittest.TestCase):
         cls.make_sparkle_framework(framework)
         for helper in (
             "XPCServices/Downloader.xpc", "XPCServices/Installer.xpc",
-            "Updater.app", "Autoupdate",
+            "Updater.app",
         ):
             codesign(framework / "Versions/B" / helper, "--options", "runtime")
+        codesign(
+            framework / "Versions/B/Autoupdate", "--options", "runtime",
+            "--entitlements", cls.autoupdate_entitlements_path,
+        )
         codesign(framework)
         cls.sign_extension(app)
         codesign(app)
@@ -1891,6 +1901,10 @@ exec /bin/mv "$@"
         copy_executable(self.stub_binaries["appex"], bin_dir / "KontextFinderSync")
         framework = bin_dir / "Sparkle.framework"
         self.make_sparkle_framework(framework, universal=universal_sparkle)
+        codesign(
+            framework / "Versions/B/Autoupdate", "--options", "runtime",
+            "--entitlements", self.autoupdate_entitlements_path,
+        )
 
         fake_bin = self.root / "fake-package-bin"
         fake_bin.mkdir()
@@ -1922,6 +1936,20 @@ exit 0
                     )
                     self.assertEqual(details.returncode, 0, details.stderr)
                     self.assertRegex(details.stderr, r"flags=0x[0-9a-f]+\([^)]*\bruntime\b")
+            autoupdate_entitlements = subprocess.run(
+                [
+                    "codesign", "-d", "--entitlements", ":-",
+                    str(packaged_sparkle / "Autoupdate"),
+                ],
+                text=True, capture_output=True, timeout=30,
+            )
+            self.assertEqual(
+                autoupdate_entitlements.returncode, 0, autoupdate_entitlements.stderr
+            )
+            self.assertIn(
+                "org.sparkle-project.Sparkle.Autoupdate",
+                autoupdate_entitlements.stdout,
+            )
 
         with self.subTest(case="fifo-in-sparkle"):
             fifo_path = framework / "Versions/B/Resources/pipe.fifo"
@@ -2179,16 +2207,18 @@ exit 0
                 env = env_with_path(fake_bin)
                 self.assert_static_smoke_fails(app, "Could not inspect", env=env)
 
-    def test_bundle_rejects_sparkle_xpc_helper_without_runtime_flag(self):
-        for xpc_name in ("Downloader.xpc", "Installer.xpc"):
-            with self.subTest(helper=xpc_name):
-                app = self.new_bundle(f"xpc-no-runtime-{xpc_name}")
+    def test_bundle_rejects_sparkle_helper_without_runtime_flag(self):
+        for helper in (
+            "XPCServices/Downloader.xpc", "XPCServices/Installer.xpc",
+            "Updater.app", "Autoupdate",
+        ):
+            with self.subTest(helper=helper):
+                app = self.new_bundle(f"helper-no-runtime-{helper.replace('/', '-')}")
                 framework = app / SPARKLE_FRAMEWORK
-                xpc = framework / "Versions/B/XPCServices" / xpc_name
-                codesign(xpc)
+                codesign(framework / "Versions/B" / helper)
                 codesign(framework)
                 codesign(app)
-                self.assert_static_smoke_fails(app, "hardened runtime", xpc_name)
+                self.assert_static_smoke_fails(app, "hardened runtime", helper)
 
         with self.subTest(case="missing-xpc-helper"):
             app = self.new_bundle("xpc-missing")
@@ -2196,7 +2226,34 @@ exit 0
             shutil.rmtree(framework / "Versions/B/XPCServices/Downloader.xpc")
             codesign(framework)
             codesign(app)
-            self.assert_static_smoke_fails(app, "Sparkle XPC helper is missing", "Downloader.xpc")
+            self.assert_static_smoke_fails(app, "Sparkle helper is missing", "Downloader.xpc")
+
+    def test_bundle_rejects_missing_or_wrong_sparkle_autoupdate_entitlement(self):
+        with self.subTest(case="missing"):
+            app = self.new_bundle("autoupdate-no-entitlements")
+            framework = app / SPARKLE_FRAMEWORK
+            codesign(framework / "Versions/B/Autoupdate", "--options", "runtime")
+            codesign(framework)
+            codesign(app)
+            self.assert_static_smoke_fails(app, "Autoupdate", "entitlements")
+
+        with self.subTest(case="wrong-value"):
+            app = self.new_bundle("autoupdate-wrong-entitlements")
+            framework = app / SPARKLE_FRAMEWORK
+            wrong_entitlements = self.root / "wrong-autoupdate.entitlements"
+            write_plist(
+                wrong_entitlements,
+                {"com.apple.application-identifier": "org.example.Wrong"},
+            )
+            codesign(
+                framework / "Versions/B/Autoupdate", "--options", "runtime",
+                "--entitlements", wrong_entitlements,
+            )
+            codesign(framework)
+            codesign(app)
+            self.assert_static_smoke_fails(
+                app, "Autoupdate", "com.apple.application-identifier"
+            )
 
     def test_bundle_rejects_missing_or_incomplete_entitlements(self):
         with self.subTest(case="missing-entitlements"):
@@ -2925,12 +2982,21 @@ class SmokeTestScriptTests(unittest.TestCase):
         write_source_resources(self.root)
         self.entitlements_file = self.root / "entitlements.plist"
         write_plist(self.entitlements_file, ENTITLEMENTS)
+        self.autoupdate_entitlements_file = self.root / "autoupdate-entitlements.plist"
+        write_plist(self.autoupdate_entitlements_file, SPARKLE_AUTOUPDATE_ENTITLEMENTS)
 
         self.bin = self.root / "bin"
         self.bin.mkdir()
         write_executable(self.bin / "codesign", '''#!/bin/sh
+target=
+for arg in "$@"; do target="$arg"; done
 case " $* " in
-  *" --entitlements "*) cat "$FAKE_ENTITLEMENTS_FILE" ;;
+  *" --entitlements "*)
+    case "$target" in
+      *Autoupdate) cat "$FAKE_AUTOUPDATE_ENTITLEMENTS_FILE" ;;
+      *) cat "$FAKE_ENTITLEMENTS_FILE" ;;
+    esac
+    ;;
   *" -dv "*) echo "CodeDirectory v=20500 size=518 flags=0x10002(adhoc,runtime) hashes=5+7 location=embedded" >&2 ;;
 esac
 exit 0
@@ -2987,6 +3053,12 @@ exit 0
         (contents / "MacOS").mkdir(parents=True)
         for helper in ("Downloader.xpc", "Installer.xpc"):
             (self.app / SPARKLE_FRAMEWORK / "Versions/B/XPCServices" / helper).mkdir(parents=True)
+        updater_contents = self.app / SPARKLE_FRAMEWORK / "Versions/B/Updater.app/Contents/MacOS"
+        updater_contents.mkdir(parents=True)
+        write_executable(updater_contents / "Updater", "#!/bin/sh\nexit 0\n")
+        write_executable(
+            self.app / SPARKLE_FRAMEWORK / "Versions/B/Autoupdate", "#!/bin/sh\nexit 0\n"
+        )
         write_localizations(contents / "Resources", "host")
         (contents / "Resources/Kontext.icns").write_bytes(b"fixture icon")
         write_plist(contents / "Info.plist", host_plist())
@@ -3013,6 +3085,7 @@ exit 0
             FAKE_APP_SCENARIO=scenario,
             FAKE_APP_STATE=self.state,
             FAKE_ENTITLEMENTS_FILE=self.entitlements_file,
+            FAKE_AUTOUPDATE_ENTITLEMENTS_FILE=self.autoupdate_entitlements_file,
         )
         if extra_env:
             env.update(extra_env)

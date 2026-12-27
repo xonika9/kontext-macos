@@ -113,6 +113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             notifications: notifications,
             workspaceOpener: workspaceOpener,
             appBundleURL: appBundleURL,
+            currentVersion: currentVersion,
             templatesDirectoryURL: templatesDirectoryURL,
             fileManager: fileManager,
             refreshStatusOnInit: false
@@ -170,6 +171,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // block, the nested termination loop does not drain the main queue, so tasks cannot resume.
         let timer = Timer(timeInterval: terminationGracePeriod, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
+                self?.cancelIncomingCommandTasks()
                 self?.finishDeferredTermination()
             }
         }
@@ -182,6 +184,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             self?.finishDeferredTermination()
         }
         return .terminateLater
+    }
+
+    private func cancelIncomingCommandTasks() {
+        for task in incomingCommandTasks.values {
+            task.cancel()
+        }
     }
 
     private func finishDeferredTermination() {
@@ -347,6 +355,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let manager = extensionManager
         let version = currentVersion
         extensionRegistrationTask?.cancel()
+        let registrationToken = settings.beginAutomaticExtensionRegistration()
         let task = Task { @MainActor [weak self] in
             let registrationSucceeded = await Task.detached(priority: .utility) { () -> Bool in
                 do {
@@ -363,12 +372,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 return
             }
             self.extensionRegistrationTask = nil
-            if registrationSucceeded {
-                self.settings.clearAutomaticExtensionRegistrationFailure()
-            } else {
-                self.settings.reportAutomaticExtensionRegistrationFailure()
+            if self.settings.reportAutomaticExtensionRegistrationResult(
+                succeeded: registrationSucceeded,
+                token: registrationToken
+            ) {
+                self.settings.refreshExtensionStatus(forceNewProbe: true)
             }
-            self.settings.refreshExtensionStatus(forceNewProbe: true)
         }
         extensionRegistrationTask = task
         return task

@@ -317,6 +317,12 @@ final class ActionExecutor: @unchecked Sendable {
     private static let maximumCollisionRetries = 100
     private static let copyBufferSize = 64 * 1024
 
+    private enum PublishResult {
+        case published
+        case alreadyExists
+        case failed
+    }
+
     private func createUniqueFile(for template: FileTemplate, in directory: URL) throws -> URL {
         let sourceFD: Int32?
         if template.isBuiltIn {
@@ -341,8 +347,36 @@ final class ActionExecutor: @unchecked Sendable {
             caseSensitive: caseSensitive
         )
 
+        let tempURL = directory.appendingPathComponent(
+            ".kontext-new-\(UUID().uuidString).tmp",
+            isDirectory: false
+        )
+        let tempFD = Self.openExclusiveFile(at: tempURL)
+        guard tempFD >= 0 else {
+            throw ActionExecutorError.creationFailed
+        }
+        defer {
+            Self.unlinkFile(at: tempURL)
+        }
+
+        if let sourceFD, !copyBytes(from: sourceFD, to: tempFD) {
+            _ = Darwin.close(tempFD)
+            throw ActionExecutorError.creationFailed
+        }
+        if Self.isTaskCancelled {
+            _ = Darwin.close(tempFD)
+            throw ActionExecutorError.creationFailed
+        }
+
+        if Darwin.close(tempFD) != 0 && errno != EINTR {
+            throw ActionExecutorError.creationFailed
+        }
+
         var collisionRetries = 0
         while true {
+            if Self.isTaskCancelled {
+                throw ActionExecutorError.creationFailed
+            }
             let candidate = FileTemplateCatalog.candidateURL(
                 in: directory,
                 baseName: template.baseName,
@@ -351,11 +385,10 @@ final class ActionExecutor: @unchecked Sendable {
             )
             beforeCreateCandidate(candidate)
 
-            let (destinationFD, errorCode) = Self.openExclusiveDestination(at: candidate)
-            if destinationFD < 0 {
-                guard errorCode == EEXIST else {
-                    throw ActionExecutorError.creationFailed
-                }
+            switch Self.publishExclusive(from: tempURL, to: candidate) {
+            case .published:
+                return candidate
+            case .alreadyExists:
                 collisionRetries += 1
                 if collisionRetries > Self.maximumCollisionRetries {
                     throw ActionExecutorError.creationFailed
@@ -367,20 +400,9 @@ final class ActionExecutor: @unchecked Sendable {
                     existingNames: existingNames,
                     caseSensitive: caseSensitive
                 )
-                continue
-            }
-
-            if let sourceFD, !copyBytes(from: sourceFD, to: destinationFD) {
-                _ = Darwin.close(destinationFD)
-                Self.unlinkFile(at: candidate)
+            case .failed:
                 throw ActionExecutorError.creationFailed
             }
-
-            if Darwin.close(destinationFD) != 0 && errno != EINTR {
-                Self.unlinkFile(at: candidate)
-                throw ActionExecutorError.creationFailed
-            }
-            return candidate
         }
     }
 
@@ -418,7 +440,7 @@ final class ActionExecutor: @unchecked Sendable {
         return fd
     }
 
-    private static func openExclusiveDestination(at url: URL) -> (fd: Int32, errorCode: Int32) {
+    private static func openExclusiveFile(at url: URL) -> Int32 {
         url.path.withCString { path in
             while true {
                 let descriptor = Darwin.open(
@@ -427,13 +449,55 @@ final class ActionExecutor: @unchecked Sendable {
                     mode_t(0o644)
                 )
                 if descriptor >= 0 {
-                    return (descriptor, 0)
+                    return descriptor
                 }
-                let code = errno
-                if code != EINTR {
-                    return (-1, code)
+                if errno != EINTR {
+                    return -1
                 }
             }
+        }
+    }
+
+    private static var isTaskCancelled: Bool {
+        withUnsafeCurrentTask { $0?.isCancelled ?? false }
+    }
+
+    private static func publishExclusive(from tempURL: URL, to destinationURL: URL) -> PublishResult {
+        tempURL.path.withCString { fromPath in
+            destinationURL.path.withCString { toPath in
+                while true {
+                    if Darwin.renamex_np(fromPath, toPath, UInt32(RENAME_EXCL)) == 0 {
+                        return .published
+                    }
+                    let code = errno
+                    if code == EINTR {
+                        continue
+                    }
+                    if code == EEXIST {
+                        return .alreadyExists
+                    }
+                    if code == ENOTSUP {
+                        return linkExclusive(fromPath: fromPath, toPath: toPath)
+                    }
+                    return .failed
+                }
+            }
+        }
+    }
+
+    private static func linkExclusive(fromPath: UnsafePointer<CChar>, toPath: UnsafePointer<CChar>) -> PublishResult {
+        while true {
+            if Darwin.link(fromPath, toPath) == 0 {
+                return .published
+            }
+            let code = errno
+            if code == EINTR {
+                continue
+            }
+            if code == EEXIST {
+                return .alreadyExists
+            }
+            return .failed
         }
     }
 
@@ -444,6 +508,9 @@ final class ActionExecutor: @unchecked Sendable {
                 return false
             }
             while true {
+                if Self.isTaskCancelled {
+                    return false
+                }
                 let bytesRead = Darwin.read(sourceFD, baseAddress, rawBuffer.count)
                 if bytesRead == 0 {
                     return true
@@ -457,6 +524,9 @@ final class ActionExecutor: @unchecked Sendable {
 
                 var offset = 0
                 while offset < bytesRead {
+                    if Self.isTaskCancelled {
+                        return false
+                    }
                     let written = writeChunk(
                         destinationFD,
                         baseAddress.advanced(by: offset),

@@ -27,7 +27,10 @@ final class AppDelegateTerminationTests: XCTestCase {
 
         XCTAssertEqual(delegate.applicationShouldTerminate(.shared), .terminateLater)
         XCTAssertEqual(delegate.applicationShouldTerminate(.shared), .terminateLater)
-        XCTAssertLessThan(try Data(contentsOf: copy.createdFileURL).count, copy.contents.count)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: copy.createdFileURL.path),
+            "An in-flight copy must not expose a partial visible file"
+        )
         XCTAssertEqual(replies, [])
 
         copy.resume()
@@ -53,16 +56,22 @@ final class AppDelegateTerminationTests: XCTestCase {
         XCTAssertEqual(delegate.applicationShouldTerminate(.shared), .terminateLater)
         await fulfillment(of: [replied], timeout: 5)
         XCTAssertEqual(replies, [true])
-        XCTAssertLessThan(
-            try Data(contentsOf: copy.createdFileURL).count,
-            copy.contents.count,
-            "The reply must come from the grace period, not from the finished copy"
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: copy.createdFileURL.path),
+            "The reply must come from the grace period without publishing a partial file"
         )
 
         copy.resume()
         await delegate.waitForIncomingURLCommands()
         await Task.yield()
         XCTAssertEqual(replies, [true], "A late completion must not reply twice")
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: copy.createdFileURL.path),
+            "A cancelled copy must clean up its temporary file instead of publishing"
+        )
+        XCTAssertTrue(
+            try FileManager.default.contentsOfDirectory(atPath: copy.destinationURL.path).isEmpty
+        )
     }
 
     private func makeDelegate(
@@ -91,7 +100,7 @@ private final class PausedTemplateCopy {
 
     private let gate = DispatchSemaphore(value: 0)
     private let templatesURL: URL
-    private let destinationURL: URL
+    let destinationURL: URL
 
     var createdFileURL: URL {
         destinationURL.appendingPathComponent("Large.txt")

@@ -66,8 +66,12 @@ public final class TemplateCache: @unchecked Sendable {
 
     public static func directoryStamp(for directory: URL) -> TemplateDirectoryStamp? {
         var info = stat()
-        guard lstat(directory.path, &info) == 0 else {
-            return errno == ENOENT ? .missing : nil
+        guard stat(directory.path, &info) == 0 else {
+            let code = errno
+            return code == ENOENT || code == ENOTDIR ? .missing : nil
+        }
+        guard (info.st_mode & S_IFMT) == S_IFDIR else {
+            return .missing
         }
         let modificationTime = TimeInterval(info.st_mtimespec.tv_sec)
             + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000

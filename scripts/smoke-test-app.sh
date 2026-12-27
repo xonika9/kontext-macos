@@ -1105,15 +1105,46 @@ if (
     sys.exit(1)
 PY
 
-for xpc_helper in Downloader.xpc Installer.xpc; do
-  xpc_path="$sparkle_framework/Versions/B/XPCServices/$xpc_helper"
-  [[ -d "$xpc_path" ]] \
-    || fail "Sparkle XPC helper is missing from the bundle: $xpc_path"
-  xpc_codesign_info=$(codesign -dv "$xpc_path" 2>&1) \
-    || fail "Could not inspect code signature of Sparkle XPC helper: $xpc_path"
-  print -r -- "$xpc_codesign_info" | grep -Eq 'flags=0x[0-9a-fA-F]+\(([^,)]+,)*runtime(,[^,)]+)*\)' \
-    || fail "Sparkle XPC helper must retain the hardened runtime flag: $xpc_path"
+for sparkle_helper in "XPCServices/Downloader.xpc" "XPCServices/Installer.xpc" "Updater.app" "Autoupdate"; do
+  helper_path="$sparkle_framework/Versions/B/$sparkle_helper"
+  [[ -e "$helper_path" ]] \
+    || fail "Sparkle helper is missing from the bundle: $helper_path"
+  helper_codesign_info=$(codesign -dv "$helper_path" 2>&1) \
+    || fail "Could not inspect code signature of Sparkle helper: $helper_path"
+  print -r -- "$helper_codesign_info" | grep -Eq 'flags=0x[0-9a-fA-F]+\(([^,)]+,)*runtime(,[^,)]+)*\)' \
+    || fail "Sparkle helper must retain the hardened runtime flag: $helper_path"
 done
+
+autoupdate_path="$sparkle_framework/Versions/B/Autoupdate"
+autoupdate_entitlements_file="$smoke_temp_root/autoupdate-entitlements.plist"
+codesign -d --entitlements :- "$autoupdate_path" > "$autoupdate_entitlements_file" 2>/dev/null \
+  || fail "Could not read entitlements from Sparkle Autoupdate helper: $autoupdate_path"
+[[ -s "$autoupdate_entitlements_file" ]] \
+  || fail "Sparkle Autoupdate helper carries no entitlements: $autoupdate_path"
+python3 - "$autoupdate_entitlements_file" <<'PY'
+import plistlib
+import sys
+
+key = "com.apple.application-identifier"
+expected = "org.sparkle-project.Sparkle.Autoupdate"
+
+try:
+    with open(sys.argv[1], "rb") as handle:
+        entitlements = plistlib.load(handle)
+except Exception as error:
+    print(
+        f"Sparkle Autoupdate helper entitlements are not a valid plist: {error}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+if not isinstance(entitlements, dict) or entitlements.get(key) != expected:
+    print(
+        f"Sparkle Autoupdate helper must set {key} to {expected}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
 
 codesign --verify --deep --strict --verbose=2 "$target_app_path" \
   || fail "Code signature verification failed: $target_app_path"

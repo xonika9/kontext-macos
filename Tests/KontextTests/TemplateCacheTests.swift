@@ -257,6 +257,33 @@ final class TemplateCacheTests: XCTestCase {
         XCTAssertEqual(loadCount.value, 2)
     }
 
+    func testDirectoryStampFollowsSymlinksAndRejectsNonDirectories() throws {
+        let root = try makeTempDirectory()
+        let realTemplates = root.appendingPathComponent("RealTemplates", isDirectory: true)
+        try FileManager.default.createDirectory(at: realTemplates, withIntermediateDirectories: true)
+        let linkedTemplates = root.appendingPathComponent("Templates", isDirectory: true)
+        try FileManager.default.createSymbolicLink(
+            at: linkedTemplates,
+            withDestinationURL: realTemplates
+        )
+
+        XCTAssertEqual(
+            TemplateCache.directoryStamp(for: linkedTemplates),
+            TemplateCache.directoryStamp(for: realTemplates)
+        )
+
+        let danglingLink = root.appendingPathComponent("Dangling", isDirectory: true)
+        try FileManager.default.createSymbolicLink(
+            at: danglingLink,
+            withDestinationURL: root.appendingPathComponent("Missing", isDirectory: true)
+        )
+        XCTAssertEqual(TemplateCache.directoryStamp(for: danglingLink), .missing)
+
+        let regularFile = root.appendingPathComponent("NotADirectory.txt")
+        try Data("x".utf8).write(to: regularFile)
+        XCTAssertEqual(TemplateCache.directoryStamp(for: regularFile), .missing)
+    }
+
     func testTemplateCacheCachesEmptyAndMissingDirectories() throws {
         let root = try makeTempDirectory()
         let missing = root.appendingPathComponent("Missing", isDirectory: true)

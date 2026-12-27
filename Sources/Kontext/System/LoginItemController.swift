@@ -110,7 +110,6 @@ final class MainAppLoginItemService: LoginItemServicing {
         case .notRegistered:
             return fallback?.status == .enabled ? .enabled : .disabled
         case .enabled:
-            try? fallback?.unregister()
             return .enabled
         case .requiresApproval:
             return .requiresApproval
@@ -134,15 +133,27 @@ final class MainAppLoginItemService: LoginItemServicing {
     }
 
     func unregister() throws {
+        let shouldUnregisterSystem: Bool
         switch service.status {
         case .notFound, .notRegistered:
-            try fallback?.unregister()
+            shouldUnregisterSystem = false
         case .enabled, .requiresApproval:
-            try fallback?.unregister()
-            try service.unregister()
+            shouldUnregisterSystem = true
         @unknown default:
+            shouldUnregisterSystem = true
+        }
+
+        var fallbackError: Error?
+        do {
             try fallback?.unregister()
+        } catch {
+            fallbackError = error
+        }
+        if shouldUnregisterSystem {
             try service.unregister()
+        }
+        if let fallbackError {
+            throw fallbackError
         }
     }
 
@@ -165,6 +176,12 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
         case missing
         case owned
         case foreign
+    }
+
+    enum ExclusivePublishResult: Equatable {
+        case published
+        case alreadyExists
+        case failed(Int32)
     }
 
     private let plistURL: URL
@@ -237,11 +254,51 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
         return CFGetTypeID(cfValue) == CFBooleanGetTypeID() && (value as? Bool) == true
     }
 
+    static func publishExclusively(from tempURL: URL, to destinationURL: URL) -> ExclusivePublishResult {
+        tempURL.path.withCString { fromPath in
+            destinationURL.path.withCString { toPath in
+                while true {
+                    if renamex_np(fromPath, toPath, UInt32(RENAME_EXCL)) == 0 {
+                        return .published
+                    }
+                    let code = errno
+                    if code == EINTR {
+                        continue
+                    }
+                    if code == EEXIST {
+                        return .alreadyExists
+                    }
+                    if code == ENOTSUP {
+                        return linkExclusively(fromPath: fromPath, toPath: toPath)
+                    }
+                    return .failed(code)
+                }
+            }
+        }
+    }
+
+    private static func linkExclusively(
+        fromPath: UnsafePointer<CChar>,
+        toPath: UnsafePointer<CChar>
+    ) -> ExclusivePublishResult {
+        while true {
+            if link(fromPath, toPath) == 0 {
+                return .published
+            }
+            let code = errno
+            if code == EINTR {
+                continue
+            }
+            if code == EEXIST {
+                return .alreadyExists
+            }
+            return .failed(code)
+        }
+    }
+
     func register() throws {
-        switch inspectExistingPlist() {
-        case .missing, .owned:
-            break
-        case .foreign:
+        let initialState = inspectExistingPlist()
+        if case .foreign = initialState {
             throw LoginItemError.foreignLaunchAgent
         }
 
@@ -276,11 +333,8 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
 
-        var shouldRemoveTemp = true
         defer {
-            if shouldRemoveTemp {
-                unlink(tempURL.path)
-            }
+            unlink(tempURL.path)
         }
 
         let writeSucceeded = fchmod(descriptor, 0o600) == 0 && KontextConstants.writeAll(data, to: descriptor)
@@ -294,10 +348,34 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
             throw POSIXError(POSIXErrorCode(rawValue: closeErrno) ?? .EIO)
         }
 
-        guard rename(tempURL.path, plistURL.path) == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        switch initialState {
+        case .missing:
+            try publishExclusivelyOrThrow(from: tempURL)
+        case .owned:
+            switch inspectExistingPlist() {
+            case .owned:
+                guard rename(tempURL.path, plistURL.path) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            case .missing:
+                try publishExclusivelyOrThrow(from: tempURL)
+            case .foreign:
+                throw LoginItemError.foreignLaunchAgent
+            }
+        case .foreign:
+            throw LoginItemError.foreignLaunchAgent
         }
-        shouldRemoveTemp = false
+    }
+
+    private func publishExclusivelyOrThrow(from tempURL: URL) throws {
+        switch Self.publishExclusively(from: tempURL, to: plistURL) {
+        case .published:
+            return
+        case .alreadyExists:
+            throw LoginItemError.foreignLaunchAgent
+        case let .failed(code):
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
     }
 
     func unregister() throws {

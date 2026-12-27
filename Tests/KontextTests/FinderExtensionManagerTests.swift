@@ -540,6 +540,73 @@ final class FinderExtensionManagerTests: XCTestCase {
         )
     }
 
+    func testRecordSuccessfulRegistrationPersistsMarkerAndSkipsTranslocatedPaths() {
+        let runner = ProcessRunnerSpy()
+        let defaults = InMemoryUserDefaults()
+        let manager = FinderExtensionManager(
+            runner: runner,
+            userDefaults: defaults,
+            environment: [:],
+            extensionBundleIdentifier: extensionIdentifier,
+            appBundleURL: URL(fileURLWithPath: "/Applications/Kontext.app", isDirectory: true)
+        )
+
+        manager.recordSuccessfulRegistration(
+            currentVersion: "26.12.18.1",
+            appBundleURL: URL(fileURLWithPath: "/Applications/Kontext.app", isDirectory: true)
+        )
+        XCTAssertEqual(
+            defaults.string(forKey: FinderExtensionManager.lastRegisteredVersionKey),
+            "26.12.18.1|/Applications/Kontext.app"
+        )
+
+        manager.recordSuccessfulRegistration(
+            currentVersion: "26.12.19.1",
+            appBundleURL: URL(fileURLWithPath: "/Volumes/Kontext/Kontext.app", isDirectory: true)
+        )
+        XCTAssertEqual(
+            defaults.string(forKey: FinderExtensionManager.lastRegisteredVersionKey),
+            "26.12.18.1|/Applications/Kontext.app"
+        )
+        XCTAssertTrue(runner.invocations.isEmpty)
+    }
+
+    func testAutoAndManualRegistrationOperationsAreSerialized() throws {
+        let runner = BlockingProcessRunner()
+        let manager = FinderExtensionManager(
+            runner: runner,
+            userDefaults: InMemoryUserDefaults(),
+            environment: [:],
+            extensionBundleIdentifier: extensionIdentifier,
+            appBundleURL: URL(fileURLWithPath: "/Applications/Kontext.app", isDirectory: true)
+        )
+        let bundleURL = URL(fileURLWithPath: "/Applications/Kontext.app", isDirectory: true)
+        let autoDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            _ = try? manager.ensureRegisteredIfNeeded(
+                currentVersion: "26.12.18.1",
+                appBundleURL: bundleURL
+            )
+            autoDone.signal()
+        }
+        XCTAssertEqual(runner.firstCallStarted.wait(timeout: .now() + 2), .success)
+        let manualDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            try? manager.registerAndEnable(appBundleURL: bundleURL)
+            manualDone.signal()
+        }
+        XCTAssertEqual(
+            runner.secondCallStarted.wait(timeout: .now() + 0.2),
+            .timedOut,
+            "Manual registration must wait for the in-flight automatic registration"
+        )
+        runner.open()
+        XCTAssertEqual(autoDone.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(manualDone.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(runner.maxActiveCount, 1)
+        XCTAssertEqual(runner.totalInvocations, 6)
+    }
+
     // MARK: - SystemProcessRunner
 
     func testSystemProcessRunnerTimesOutHangingSubprocessAndRecoversOnNextCall() throws {
@@ -642,5 +709,58 @@ final class FinderExtensionManagerTests: XCTestCase {
             extensionBundleIdentifier: extensionIdentifier,
             appBundleURL: appBundleURL
         )
+    }
+}
+
+private final class BlockingProcessRunner: ProcessRunning, @unchecked Sendable {
+    let firstCallStarted = DispatchSemaphore(value: 0)
+    let secondCallStarted = DispatchSemaphore(value: 0)
+
+    private let condition = NSCondition()
+    private var isOpen = false
+    private var activeCount = 0
+    private var maxActive = 0
+    private var invocations = 0
+
+    var maxActiveCount: Int {
+        condition.lock()
+        defer { condition.unlock() }
+        return maxActive
+    }
+
+    var totalInvocations: Int {
+        condition.lock()
+        defer { condition.unlock() }
+        return invocations
+    }
+
+    func run(executablePath: String, arguments: [String]) throws -> ProcessResult {
+        condition.lock()
+        invocations += 1
+        let call = invocations
+        activeCount += 1
+        maxActive = max(maxActive, activeCount)
+        condition.unlock()
+
+        if call == 1 {
+            firstCallStarted.signal()
+        } else if call == 2 {
+            secondCallStarted.signal()
+        }
+
+        condition.lock()
+        while !isOpen {
+            condition.wait()
+        }
+        activeCount -= 1
+        condition.unlock()
+        return ProcessResult(exitCode: 0)
+    }
+
+    func open() {
+        condition.lock()
+        isOpen = true
+        condition.broadcast()
+        condition.unlock()
     }
 }

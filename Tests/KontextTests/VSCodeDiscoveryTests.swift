@@ -143,6 +143,37 @@ final class VSCodeDiscoveryTests: XCTestCase {
         XCTAssertEqual(discovery.locateApplication(), appURL)
     }
 
+    func testRejectsSymlinkedAndOversizedInfoPlist() throws {
+        let root = try makeTempDirectory(prefix: "VSCodeDiscoveryTests")
+        let realPlist = root.appendingPathComponent("RealInfo.plist")
+        try encodePlist([
+            "CFBundleIdentifier": KontextConstants.vsCodeBundleIdentifier
+        ]).write(to: realPlist)
+
+        let symlinkApp = root.appendingPathComponent("Symlink.app", isDirectory: true)
+        let symlinkContents = symlinkApp.appendingPathComponent("Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: symlinkContents, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: symlinkContents.appendingPathComponent("Info.plist"),
+            withDestinationURL: realPlist
+        )
+        XCTAssertFalse(VSCodeDiscovery.defaultValidateBundle(
+            at: symlinkApp,
+            expectedBundleIdentifier: KontextConstants.vsCodeBundleIdentifier
+        ))
+
+        let largeApp = root.appendingPathComponent("Large.app", isDirectory: true)
+        let largeContents = largeApp.appendingPathComponent("Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: largeContents, withIntermediateDirectories: true)
+        try Data(repeating: 0x41, count: 1024 * 1024 + 1).write(
+            to: largeContents.appendingPathComponent("Info.plist")
+        )
+        XCTAssertFalse(VSCodeDiscovery.defaultValidateBundle(
+            at: largeApp,
+            expectedBundleIdentifier: KontextConstants.vsCodeBundleIdentifier
+        ))
+    }
+
     func testHostLocatorAndExtensionDiscoverySelectIdentically() throws {
         let root = try makeTempDirectory(prefix: "VSCodeDiscoveryTests")
         let validApp = try makeMockAppBundle(
