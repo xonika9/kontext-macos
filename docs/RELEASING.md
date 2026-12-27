@@ -61,8 +61,9 @@ finally builds and verifies the release artifacts.
 with `Contents/PlugIns/KontextFinderSync.appex`, thins `Sparkle.framework` to
 `arm64`, removes Sparkle headers and modules, strips local symbols, copies the
 plists and localization bundles explicitly, and signs the bundle inner-to-outer
-without `--deep`: Sparkle helpers (preserving `--options runtime` on
-`XPCServices/*.xpc`, `Updater.app` and `Autoupdate`) and framework first, then
+without `--deep`: Sparkle helpers (preserving `--options runtime` and
+`--preserve-metadata=entitlements` on `XPCServices/*.xpc`, `Updater.app` and
+`Autoupdate`) and framework first, then
 the extension with its sandbox entitlements, then the host app. Deep-signing
 the host would re-sign the extension and overwrite its entitlements. The script
 finishes with `codesign --verify --deep --strict` and the static bundle checks.
@@ -90,7 +91,7 @@ KONTEXT_SMOKE_STATIC_ONLY=1 scripts/smoke-test-app.sh dist/Kontext.app
 values fall back to default) redirects host-only data, the session lock,
 `ipc.token`, `pending-urls/`, `config.json` and `Templates/`, and scopes
 distributed instance notifications without affecting `KontextFinderSync`, which
-stays anchored to the real user home via `getpwuid`.
+stays anchored to the real user home via `getpwuid_r`.
 `KONTEXT_SMOKE_SKIP_REGISTRATION=1` skips automatic extension registration and
 can also be used when launching a development copy by hand.
 
