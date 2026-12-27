@@ -45,6 +45,9 @@ final class AppMetadataTests: XCTestCase {
 final class UpdateErrorMappingTests: XCTestCase {
     private let genericFailure = UpdateReport.failed(message: "Couldn't check for updates. Try again later.")
     private let connectivityFailure = UpdateReport.failed(message: "Couldn't download the update. Check your connection.")
+    private let temporaryDirectoryFailure = UpdateReport.failed(
+        message: "Couldn't prepare a temporary folder for the update. Check available disk space and try again."
+    )
     private let readDataFailure = UpdateReport.failed(message: "Couldn't read the update information.")
     private let authenticityFailure = UpdateReport.failed(message: "Couldn't verify the update's authenticity.")
 
@@ -55,6 +58,7 @@ final class UpdateErrorMappingTests: XCTestCase {
             (Int(SUError.installationAuthorizeLaterError.rawValue), .cancelledByUser),
             (Int(SUError.signatureError.rawValue), authenticityFailure),
             (Int(SUError.downloadError.rawValue), connectivityFailure),
+            (Int(SUError.temporaryDirectoryError.rawValue), temporaryDirectoryFailure),
             (Int(SUError.insecureFeedURLError.rawValue), .failed(message: "The update feed URL must use HTTPS.")),
             (99_999, genericFailure)
         ]
@@ -202,6 +206,23 @@ final class UpdateErrorMappingTests: XCTestCase {
         for (name, error, expected) in cases {
             XCTAssertEqual(UpdateErrorMapping.report(forError: error), expected, name)
         }
+    }
+
+    func testTemporaryDirectoryErrorMapsToLocalStorageFailureRatherThanConnectivity() {
+        let code = Int(SUError.temporaryDirectoryError.rawValue)
+        XCTAssertEqual(sparkleReport(code), temporaryDirectoryFailure)
+        XCTAssertEqual(
+            UpdateErrorMapping.report(forError: NSError(domain: SUSparkleErrorDomain, code: code)),
+            temporaryDirectoryFailure
+        )
+
+        let offlineUnderlying = NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet)
+        let wrapped = NSError(
+            domain: SUSparkleErrorDomain,
+            code: code,
+            userInfo: [NSUnderlyingErrorKey: offlineUnderlying]
+        )
+        XCTAssertEqual(UpdateErrorMapping.report(forError: wrapped), temporaryDirectoryFailure)
     }
 
     private func sparkleReport(_ code: Int) -> UpdateReport {

@@ -82,7 +82,10 @@ enum UpdateErrorMapping {
                 fallback: "Couldn't read the update information."
             ))
 
-        case temporaryDirectoryCode, downloadCode:
+        case temporaryDirectoryCode:
+            return temporaryDirectoryFailureReport()
+
+        case downloadCode:
             return downloadFailureReport()
 
         case authenticityErrorCodes:
@@ -113,6 +116,13 @@ enum UpdateErrorMapping {
         .failed(message: appLocalized(
             "update.error.download",
             fallback: "Couldn't download the update. Check your connection."
+        ))
+    }
+
+    private static func temporaryDirectoryFailureReport() -> UpdateReport {
+        .failed(message: appLocalized(
+            "update.error.temporaryDirectory",
+            fallback: "Couldn't prepare a temporary folder for the update. Check available disk space and try again."
         ))
     }
 

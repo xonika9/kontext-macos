@@ -83,6 +83,7 @@
 "update.error.readData" = "Couldn't read the update information.";
 "update.error.download" = "Couldn't download the update. Check your connection.";
 "update.error.authenticity" = "Couldn't verify the update's authenticity.";
+"update.error.temporaryDirectory" = "Couldn't prepare a temporary folder for the update. Check available disk space and try again.";
 "update.error.install" = "Couldn't install the update.";
 "update.error.preparation" = "Couldn't prepare updates. Restart the app.";
 "update.error.unavailable" = "Updates aren't available in this build.";
