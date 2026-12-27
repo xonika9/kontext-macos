@@ -320,33 +320,29 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
             attributes: [.posixPermissions: 0o700]
         )
 
-        let tempURL = directory.appendingPathComponent(
-            ".\(plistURL.lastPathComponent).\(UUID().uuidString).tmp",
-            isDirectory: false
-        )
-        let descriptor = open(
-            tempURL.path,
-            O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
-            0o600
-        )
-        guard descriptor >= 0 else {
+        let tempName = ".\(plistURL.lastPathComponent).\(UUID().uuidString).tmp"
+        let directoryDescriptor = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard directoryDescriptor >= 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer {
+            close(directoryDescriptor)
+        }
+
+        do {
+            _ = try KontextConstants.writePrivateFile(
+                in: directoryDescriptor,
+                tempName: tempName,
+                data: data
+            )
+        } catch let error {
+            throw POSIXError(POSIXErrorCode(rawValue: error.errorNumber) ?? .EIO)
         }
 
         defer {
-            unlink(tempURL.path)
+            unlinkat(directoryDescriptor, tempName, 0)
         }
-
-        let writeSucceeded = fchmod(descriptor, 0o600) == 0 && KontextConstants.writeAll(data, to: descriptor)
-        let writeErrno = errno
-        let closeResult = close(descriptor)
-        let closeErrno = errno
-        guard writeSucceeded else {
-            throw POSIXError(POSIXErrorCode(rawValue: writeErrno) ?? .EIO)
-        }
-        guard closeResult == 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: closeErrno) ?? .EIO)
-        }
+        let tempURL = directory.appendingPathComponent(tempName, isDirectory: false)
 
         switch initialState {
         case .missing:

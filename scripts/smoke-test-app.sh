@@ -39,10 +39,6 @@ process_start_token() {
   process_field "$1" lstart
 }
 
-process_state() {
-  process_field "$1" stat
-}
-
 process_is_present() {
   local pid=$1
   [[ "$pid" == <-> ]] || return 1
@@ -274,11 +270,12 @@ cleanup() {
   fi
 }
 
-compare_resources() {
+assert_directory_entries() {
   local directory=$1 label=$2
   shift 2
   local -a expected=("$@") actual=()
-  [[ -d "$directory" ]] || fail "${label} resources directory is missing: $directory"
+  local entry
+  [[ -d "$directory" ]] || fail "${label} directory is missing: $directory"
   while IFS= read -r -d '' entry; do
     actual+=("${entry:t}")
   done < <(find "$directory" -mindepth 1 -maxdepth 1 -print0)
@@ -287,7 +284,7 @@ compare_resources() {
   local expected_list=${(j:, :)expected}
   local actual_list=${(j:, :)actual}
   [[ "${(j:,:)actual}" == "${(j:,:)expected}" ]] \
-    || fail "${label} Contents/Resources must contain exactly [${expected_list}]; found [${actual_list}]"
+    || fail "${label} must contain exactly [${expected_list}]; found [${actual_list}]"
 }
 
 verify_localization_bundle() {
@@ -500,22 +497,6 @@ wait_for_file() {
     sleep 0.1
   done
   [[ -f "$file_path" ]]
-}
-
-assert_directory_entries() {
-  local directory=$1 label=$2
-  shift 2
-  local -a expected=("$@") actual=()
-  local entry
-  while IFS= read -r -d '' entry; do
-    actual+=("${entry:t}")
-  done < <(find "$directory" -mindepth 1 -maxdepth 1 -print0)
-  expected=(${(o)expected})
-  actual=(${(o)actual})
-  local expected_list=${(j:, :)expected}
-  local actual_list=${(j:, :)actual}
-  [[ "${(j:,:)actual}" == "${(j:,:)expected}" ]] \
-    || fail "${label} must contain exactly [${expected_list}]; found [${actual_list}]"
 }
 
 trap cleanup EXIT
@@ -768,8 +749,8 @@ require_str(
 )
 PY
 
-compare_resources "$resources_dir" "Host" Kontext.icns ru.lproj en.lproj
-compare_resources "$appex_resources_dir" "FinderSync" ru.lproj en.lproj
+assert_directory_entries "$resources_dir" "Host Contents/Resources" Kontext.icns ru.lproj en.lproj
+assert_directory_entries "$appex_resources_dir" "FinderSync Contents/Resources" ru.lproj en.lproj
 for language in ru en; do
   verify_localization_bundle \
     "$resources_dir/$language.lproj" \

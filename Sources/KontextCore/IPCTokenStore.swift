@@ -69,7 +69,7 @@ public struct IPCTokenStore {
         guard fstat(descriptor, &fileStat) == 0,
               (fileStat.st_mode & S_IFMT) == S_IFREG,
               fileStat.st_uid == getuid(),
-              (fileStat.st_mode & 0o777) == 0o600,
+              (fileStat.st_mode & 0o7777) == 0o600,
               fileStat.st_size > 0,
               fileStat.st_size <= 256 else {
             return nil
@@ -100,36 +100,20 @@ public struct IPCTokenStore {
         let fileName = fileURL.lastPathComponent
         let tempName = ".\(fileName).\(UUID().uuidString).tmp"
 
-        let descriptor = openat(
-            dirDescriptor,
-            tempName,
-            O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
-            0o600
-        )
-        guard descriptor >= 0 else {
-            throw IPCTokenStoreError.writeFailed(errno)
-        }
-        var shouldRemoveTemp = true
-        defer {
-            if shouldRemoveTemp {
-                unlinkat(dirDescriptor, tempName, 0)
+        do {
+            _ = try KontextConstants.writePrivateFile(
+                in: dirDescriptor,
+                tempName: tempName,
+                finalName: fileName,
+                data: Data(token.utf8)
+            )
+        } catch let error {
+            let code = error.errorNumber
+            if case .replaceFailed = error {
+                throw IPCTokenStoreError.atomicReplaceFailed(code)
             }
+            throw IPCTokenStoreError.writeFailed(code)
         }
-
-        let tokenData = Data(token.utf8)
-        guard fchmod(descriptor, 0o600) == 0, KontextConstants.writeAll(tokenData, to: descriptor) else {
-            let errorCode = errno
-            close(descriptor)
-            throw IPCTokenStoreError.writeFailed(errorCode)
-        }
-        guard close(descriptor) == 0 else {
-            throw IPCTokenStoreError.writeFailed(errno)
-        }
-
-        if renameat(dirDescriptor, tempName, dirDescriptor, fileName) != 0 {
-            throw IPCTokenStoreError.atomicReplaceFailed(errno)
-        }
-        shouldRemoveTemp = false
 
         return token
     }

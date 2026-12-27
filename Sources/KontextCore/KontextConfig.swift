@@ -135,7 +135,6 @@ public final class KontextConfigStore: @unchecked Sendable {
     private let fileURL: URL
     private let fileManager: FileManager
     private let tempNameGenerator: @Sendable () -> String
-    private let maxConfigBytes: Int
     private let onAfterRenameForTesting: (@Sendable () -> Void)?
     private let replaceFile: @Sendable (Int32, String, String) -> Int32
     private let lock = NSLock()
@@ -146,7 +145,6 @@ public final class KontextConfigStore: @unchecked Sendable {
         self.init(
             fileURL: fileURL,
             fileManager: fileManager,
-            maxConfigBytes: Self.maxConfigBytes,
             onAfterRenameForTesting: nil
         )
     }
@@ -158,14 +156,12 @@ public final class KontextConfigStore: @unchecked Sendable {
             renameat(directory, source, directory, destination) == 0 ? 0 : errno
         },
         tempNameGenerator: @escaping @Sendable () -> String = { UUID().uuidString },
-        maxConfigBytes: Int = KontextConfigStore.maxConfigBytes,
         onAfterRenameForTesting: (@Sendable () -> Void)? = nil
     ) {
         self.fileURL = fileURL
         self.fileManager = fileManager
         self.replaceFile = replaceFile
         self.tempNameGenerator = tempNameGenerator
-        self.maxConfigBytes = maxConfigBytes
         self.onAfterRenameForTesting = onAfterRenameForTesting
     }
 
@@ -176,7 +172,7 @@ public final class KontextConfigStore: @unchecked Sendable {
         defer {
             close(descriptor)
         }
-        let data = try Self.readBounded(from: descriptor, maxBytes: maxConfigBytes)
+        let data = try Self.readBounded(from: descriptor, maxBytes: Self.maxConfigBytes)
         return try JSONDecoder().decode(KontextConfig.self, from: data)
     }
 
@@ -194,7 +190,7 @@ public final class KontextConfigStore: @unchecked Sendable {
                     return cachedConfig
                 }
 
-                let data = try Self.readBounded(from: descriptor, maxBytes: maxConfigBytes)
+                let data = try Self.readBounded(from: descriptor, maxBytes: Self.maxConfigBytes)
                 let decoded = try JSONDecoder().decode(KontextConfig.self, from: data)
                 cachedConfig = decoded
                 cachedStamp = currentStamp
@@ -234,7 +230,7 @@ public final class KontextConfigStore: @unchecked Sendable {
             do {
                 let (fd, _) = try openAndValidateForReading(in: dirDescriptor)
                 defer { close(fd) }
-                let bytes = try Self.readBounded(from: fd, maxBytes: maxConfigBytes)
+                let bytes = try Self.readBounded(from: fd, maxBytes: Self.maxConfigBytes)
                 if let version = try? JSONDecoder().decode(SchemaVersionProbe.self, from: bytes).schemaVersion,
                    version > supported {
                     throw KontextConfigStoreError.unsupportedNewerSchemaVersion(found: version, supported: supported)
@@ -244,48 +240,26 @@ public final class KontextConfigStore: @unchecked Sendable {
                 throw KontextConfigStoreError.unsupportedNewerSchemaVersion(found: config.schemaVersion, supported: supported)
             }
             let tempName = ".\(fileName).\(tempNameGenerator()).tmp"
-            let fileDescriptor = openat(
-                dirDescriptor,
-                tempName,
-                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-                0o600
-            )
-            guard fileDescriptor >= 0 else {
-                throw KontextConfigStoreError.writeFailed(errno)
-            }
-
-            var shouldRemoveTemp = true
-            defer {
-                if shouldRemoveTemp {
-                    unlinkat(dirDescriptor, tempName, 0)
+            let writtenStat: stat
+            do {
+                writtenStat = try KontextConstants.writePrivateFile(
+                    in: dirDescriptor,
+                    tempName: tempName,
+                    finalName: fileName,
+                    data: data,
+                    replace: replaceFile
+                )
+            } catch let error as KontextPrivateFileError {
+                switch error {
+                case .statFailed(let code):
+                    throw KontextConfigStoreError.statFailed(code)
+                case .replaceFailed(let code):
+                    throw KontextConfigStoreError.atomicReplaceFailed(code)
+                case .writeFailed(let code):
+                    throw KontextConfigStoreError.writeFailed(code)
                 }
             }
-
-            var writeError: Int32?
-            if fchmod(fileDescriptor, 0o600) != 0 {
-                writeError = errno
-            } else if !KontextConstants.writeAll(data, to: fileDescriptor) {
-                writeError = errno
-            }
-            var fileStat = stat()
-            if writeError == nil, fstat(fileDescriptor, &fileStat) != 0 {
-                let code = errno
-                close(fileDescriptor)
-                throw KontextConfigStoreError.statFailed(code)
-            }
-            let writtenStamp = FileStamp(stat: fileStat)
-            if close(fileDescriptor) != 0, writeError == nil {
-                writeError = errno
-            }
-            if let writeError {
-                throw KontextConfigStoreError.writeFailed(writeError)
-            }
-
-            let replaceError = replaceFile(dirDescriptor, tempName, fileName)
-            if replaceError != 0 {
-                throw KontextConfigStoreError.atomicReplaceFailed(replaceError)
-            }
-            shouldRemoveTemp = false
+            let writtenStamp = FileStamp(stat: writtenStat)
 
             onAfterRenameForTesting?()
             cachedConfig = normalizedConfig
@@ -312,7 +286,7 @@ public final class KontextConfigStore: @unchecked Sendable {
             throw KontextConfigStoreError.nonRegularFile
         }
 
-        guard fileStat.st_size >= 0, fileStat.st_size <= Int64(maxConfigBytes) else {
+        guard fileStat.st_size >= 0, fileStat.st_size <= Int64(Self.maxConfigBytes) else {
             close(descriptor)
             throw KontextConfigStoreError.fileTooLarge
         }

@@ -4,7 +4,6 @@ import Foundation
 
 public struct VSCodeDiscovery: Sendable {
     public typealias LaunchServicesLookup = @Sendable (String) -> URL?
-    public typealias BundleValidator = @Sendable (URL, String) -> Bool
 
     public static let defaultFallbackApplicationURL = URL(
         fileURLWithPath: KontextConstants.vsCodeFallbackApplicationPath,
@@ -14,30 +13,27 @@ public struct VSCodeDiscovery: Sendable {
     private let bundleIdentifier: String
     private let fallbackApplicationURL: URL
     private let launchServicesLookup: LaunchServicesLookup
-    private let validateBundle: BundleValidator
 
     public init(
         bundleIdentifier: String = KontextConstants.vsCodeBundleIdentifier,
         fallbackApplicationURL: URL = defaultFallbackApplicationURL,
-        launchServicesLookup: @escaping LaunchServicesLookup = Self.defaultLaunchServicesLookup,
-        validateBundle: @escaping BundleValidator = Self.defaultValidateBundle
+        launchServicesLookup: @escaping LaunchServicesLookup = Self.defaultLaunchServicesLookup
     ) {
         self.bundleIdentifier = bundleIdentifier
         self.fallbackApplicationURL = fallbackApplicationURL
         self.launchServicesLookup = launchServicesLookup
-        self.validateBundle = validateBundle
     }
 
     public func locateApplication() -> URL? {
         if let candidate = launchServicesLookup(bundleIdentifier) {
-            if validateBundle(candidate, bundleIdentifier) {
+            if Self.defaultValidateBundle(at: candidate, expectedBundleIdentifier: bundleIdentifier) {
                 return candidate
             }
             if candidate.standardizedFileURL == fallbackApplicationURL.standardizedFileURL {
                 return nil
             }
         }
-        if validateBundle(fallbackApplicationURL, bundleIdentifier) {
+        if Self.defaultValidateBundle(at: fallbackApplicationURL, expectedBundleIdentifier: bundleIdentifier) {
             return fallbackApplicationURL
         }
         return nil

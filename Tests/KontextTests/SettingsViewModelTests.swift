@@ -1021,7 +1021,7 @@ final class SettingsViewModelTests: XCTestCase {
         let appBundleURL = try makeFakeAppBundle(in: fixture.directory)
 
         let runner = ProcessRunnerSpy()
-        let failedLsregister = ProcessResult(exitCode: 2, standardError: "/secret/lsregister/failure")
+        let failedLsregister = ProcessResult(exitCode: 2, standardOutput: "/secret/lsregister/failure")
         let successfulStatusQuery = ProcessResult(exitCode: 0)
         runner.enqueue(failedLsregister)
         runner.enqueue(successfulStatusQuery)

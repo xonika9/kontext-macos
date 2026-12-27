@@ -6,6 +6,18 @@ public enum KontextPrivateDirectoryError: Error, Equatable, Sendable {
     case invalidDirectory
 }
 
+public enum KontextPrivateFileError: Error, Equatable, Sendable {
+    case writeFailed(Int32)
+    case statFailed(Int32)
+    case replaceFailed(Int32)
+
+    public var errorNumber: Int32 {
+        switch self {
+        case let .writeFailed(code), let .statFailed(code), let .replaceFailed(code): code
+        }
+    }
+}
+
 extension KontextConstants {
     /// Creates (if missing) and opens only the leaf directory with `0o700` permissions,
     /// validating via `O_NOFOLLOW` + `fstat` that it is a real directory owned by `getuid()`.
@@ -54,7 +66,7 @@ extension KontextConstants {
             throw KontextPrivateDirectoryError.invalidDirectory
         }
 
-        if (directoryStat.st_mode & 0o777) != 0o700 {
+        if (directoryStat.st_mode & 0o7777) != 0o700 {
             guard fchmod(descriptor, 0o700) == 0 else {
                 let chmodError = errno
                 close(descriptor)
@@ -111,5 +123,60 @@ extension KontextConstants {
                 return nil
             }
         }
+    }
+
+    /// Creates an exclusive `0o600` temp file in a pinned directory descriptor, writes
+    /// `data`, captures `fstat` before closing, and removes the temp file on failure.
+    /// Publishes the temp file to `finalName` when provided.
+    public static func writePrivateFile(
+        in directoryDescriptor: Int32,
+        tempName: String,
+        finalName: String? = nil,
+        data: Data,
+        replace: (Int32, String, String) -> Int32 = { directory, source, destination in
+            renameat(directory, source, directory, destination) == 0 ? 0 : errno
+        }
+    ) throws(KontextPrivateFileError) -> stat {
+        let descriptor = openat(
+            directoryDescriptor,
+            tempName,
+            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+            0o600
+        )
+        guard descriptor >= 0 else {
+            throw .writeFailed(errno)
+        }
+
+        var shouldRemoveTemp = true
+        defer {
+            if shouldRemoveTemp {
+                unlinkat(directoryDescriptor, tempName, 0)
+            }
+        }
+
+        guard fchmod(descriptor, 0o600) == 0, writeAll(data, to: descriptor) else {
+            let errorCode = errno
+            close(descriptor)
+            throw .writeFailed(errorCode)
+        }
+
+        var fileStat = stat()
+        guard fstat(descriptor, &fileStat) == 0 else {
+            let errorCode = errno
+            close(descriptor)
+            throw .statFailed(errorCode)
+        }
+
+        guard close(descriptor) == 0 else {
+            throw .writeFailed(errno)
+        }
+        if let finalName {
+            let replaceError = replace(directoryDescriptor, tempName, finalName)
+            guard replaceError == 0 else {
+                throw .replaceFailed(replaceError)
+            }
+        }
+        shouldRemoveTemp = false
+        return fileStat
     }
 }

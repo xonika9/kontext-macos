@@ -189,8 +189,6 @@ final class ForwardedURLQueue: @unchecked Sendable {
 
     private let directoryURL: URL
     private let fileManager: FileManager
-    private let maxAge: TimeInterval
-    private let tempFileGracePeriod: TimeInterval
     private let now: @Sendable () -> Date
     private let onDirectoryOpened: @Sendable () -> Void
     private let lock = NSLock()
@@ -200,15 +198,11 @@ final class ForwardedURLQueue: @unchecked Sendable {
             in: KontextConstants.hostSupportDirectoryURL()
         ),
         fileManager: FileManager = .default,
-        maxAge: TimeInterval = ForwardedURLQueue.defaultMaxAge,
-        tempFileGracePeriod: TimeInterval = ForwardedURLQueue.defaultTempFileGracePeriod,
         now: @escaping @Sendable () -> Date = Date.init,
         onDirectoryOpened: @escaping @Sendable () -> Void = {}
     ) {
         self.directoryURL = directoryURL
         self.fileManager = fileManager
-        self.maxAge = maxAge
-        self.tempFileGracePeriod = tempFileGracePeriod
         self.now = now
         self.onDirectoryOpened = onDirectoryOpened
     }
@@ -228,34 +222,16 @@ final class ForwardedURLQueue: @unchecked Sendable {
             let finalName = "\(identifier).url"
             let data = Data(url.absoluteString.utf8)
 
-            let descriptor = openat(
-                dirDescriptor,
-                tempName,
-                O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
-                0o600
-            )
-            guard descriptor >= 0 else {
+            do {
+                _ = try KontextConstants.writePrivateFile(
+                    in: dirDescriptor,
+                    tempName: tempName,
+                    finalName: finalName,
+                    data: data
+                )
+            } catch {
                 throw QueueError.writeFailed
             }
-            var shouldRemoveTemp = true
-            defer {
-                if shouldRemoveTemp {
-                    unlinkat(dirDescriptor, tempName, 0)
-                }
-            }
-
-            guard fchmod(descriptor, 0o600) == 0, KontextConstants.writeAll(data, to: descriptor) else {
-                close(descriptor)
-                throw QueueError.writeFailed
-            }
-            guard close(descriptor) == 0 else {
-                throw QueueError.writeFailed
-            }
-
-            guard renameat(dirDescriptor, tempName, dirDescriptor, finalName) == 0 else {
-                throw QueueError.writeFailed
-            }
-            shouldRemoveTemp = false
         }
     }
 
@@ -315,7 +291,7 @@ final class ForwardedURLQueue: @unchecked Sendable {
 
                 if isTempFile {
                     let modificationDate = Date(timeIntervalSince1970: Self.timestamp(entryStat.st_mtimespec))
-                    if currentDate.timeIntervalSince(modificationDate) > tempFileGracePeriod {
+                    if currentDate.timeIntervalSince(modificationDate) > Self.defaultTempFileGracePeriod {
                         staleTempNames.append(name)
                     }
                     continue
@@ -332,7 +308,7 @@ final class ForwardedURLQueue: @unchecked Sendable {
                     continue
                 }
                 let modificationDate = Date(timeIntervalSince1970: Self.timestamp(verifyStat.st_mtimespec))
-                guard currentDate.timeIntervalSince(modificationDate) > tempFileGracePeriod else {
+                guard currentDate.timeIntervalSince(modificationDate) > Self.defaultTempFileGracePeriod else {
                     continue
                 }
                 _ = unlinkat(streamFD, tempName, 0)
@@ -367,7 +343,7 @@ final class ForwardedURLQueue: @unchecked Sendable {
 
                 let hasPrivatePermissions = (fileStat.st_mode & 0o7777) == 0o600
                 let modificationDate = Date(timeIntervalSince1970: Self.timestamp(fileStat.st_mtimespec))
-                let isFresh = abs(currentDate.timeIntervalSince(modificationDate)) <= maxAge
+                let isFresh = abs(currentDate.timeIntervalSince(modificationDate)) <= Self.defaultMaxAge
                 var decodedURL: URL?
                 if hasPrivatePermissions,
                    isFresh,

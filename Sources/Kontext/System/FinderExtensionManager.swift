@@ -6,12 +6,10 @@ import KontextCore
 struct ProcessResult: Equatable, Sendable {
     let exitCode: Int32
     let standardOutput: String
-    let standardError: String
 
-    init(exitCode: Int32, standardOutput: String = "", standardError: String = "") {
+    init(exitCode: Int32, standardOutput: String = "") {
         self.exitCode = exitCode
         self.standardOutput = standardOutput
-        self.standardError = standardError
     }
 }
 

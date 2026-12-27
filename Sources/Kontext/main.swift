@@ -39,7 +39,7 @@ case .secondary:
 
 case .failed:
     fputs("Kontext could not access its application support directory.\n", stderr)
-    if ProcessInfo.processInfo.environment["KONTEXT_SMOKE_SKIP_REGISTRATION"] != "1" {
+    if ProcessInfo.processInfo.environment[FinderExtensionManager.smokeSkipRegistrationEnvironmentKey] != "1" {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         app.activate()
