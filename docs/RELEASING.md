@@ -194,11 +194,16 @@ tooling and never ships inside the application.
 ## The update signing key
 
 The private EdDSA key lives in the current user's login Keychain, in an entry
-named `ed25519` created by Sparkle's `generate_keys`. The host application and
-the Finder extension keep using the same key pair. It must never appear in the
-repository, the artifacts, the logs or the shipped application. Only the public
-half ships, as `SUPublicEDKey` in
-`Sources/Kontext/Resources/Kontext-Info.plist`.
+named `ed25519` created by Sparkle's `generate_keys`. It signs the release disk
+image and records `sparkle:edSignature` in `appcast.xml`; only the host
+application (`Kontext`) links Sparkle and verifies updates against the public
+half, which ships as `SUPublicEDKey` in
+`Sources/Kontext/Resources/Kontext-Info.plist`. The Finder extension
+(`KontextFinderSync`) carries no Sparkle linkage, no `SUPublicEDKey` and no
+update-signing key pair. This EdDSA key pair is separate from macOS code signing
+(ad-hoc today, or Developer ID later), which signs both the host app and the
+embedded extension. The private key must never appear in the repository, the
+artifacts, the logs or the shipped application.
 
 Back it up by copying the `ed25519` Keychain item to a backup Keychain kept
 outside the repository; never export it to a file. The public half can be
