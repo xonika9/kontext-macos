@@ -123,6 +123,100 @@ final class ActionURLCodecTests: XCTestCase {
         }
     }
 
+    func testRejectsUnexpectedURLComponentsWithoutLeakingMarkers() throws {
+        let target = "/tmp/secret-target-marker"
+        let cases: [(label: String, urlString: String, markers: [String])] = [
+            (
+                "user",
+                "kontext://secret-user-marker@run?action=copyPath&token=\(token)&target=\(target)",
+                ["secret-user-marker", target, token]
+            ),
+            (
+                "percent-encoded user",
+                "kontext://secret-user%20marker@run?action=copyPath&token=\(token)&target=\(target)",
+                ["secret-user", target, token]
+            ),
+            (
+                "empty user",
+                "kontext://@run?action=copyPath&token=\(token)&target=\(target)",
+                [target, token]
+            ),
+            (
+                "password without user",
+                "kontext://:secret-password-marker@run?action=copyPath&token=\(token)&target=\(target)",
+                ["secret-password-marker", target, token]
+            ),
+            (
+                "user and password",
+                "kontext://secret-user-marker:secret-password-marker@run?action=copyPath&token=\(token)&target=\(target)",
+                ["secret-user-marker", "secret-password-marker", target, token]
+            ),
+            (
+                "percent-encoded password",
+                "kontext://:secret-password%20marker@run?action=copyPath&token=\(token)&target=\(target)",
+                ["secret-password", target, token]
+            ),
+            (
+                "empty user and password",
+                "kontext://:@run?action=copyPath&token=\(token)&target=\(target)",
+                [target, token]
+            ),
+            (
+                "port",
+                "kontext://run:1234?action=copyPath&token=\(token)&target=\(target)",
+                ["1234", target, token]
+            ),
+            (
+                "root slash path",
+                "kontext://run/?action=copyPath&token=\(token)&target=\(target)",
+                [target, token]
+            ),
+            (
+                "extra path",
+                "kontext://run/extra?action=copyPath&token=\(token)&target=\(target)",
+                ["extra", target, token]
+            ),
+            (
+                "percent-encoded path",
+                "kontext://run/%20secret-path-marker?action=copyPath&token=\(token)&target=\(target)",
+                ["secret-path-marker", target, token]
+            ),
+            (
+                "empty fragment",
+                "kontext://run?action=copyPath&token=\(token)&target=\(target)#",
+                [target, token]
+            ),
+            (
+                "fragment",
+                "kontext://run?action=copyPath&token=\(token)&target=\(target)#frag",
+                ["frag", target, token]
+            ),
+            (
+                "percent-encoded fragment",
+                "kontext://run?action=copyPath&token=\(token)&target=\(target)#secret-fragment%20marker",
+                ["secret-fragment", target, token]
+            ),
+            (
+                "all unexpected components combined",
+                "kontext://secret-user-marker:secret-password-marker@run:1234/extra/secret-path-marker?action=copyPath&token=\(token)&target=\(target)#secret-fragment-marker",
+                ["secret-user-marker", "secret-password-marker", "1234", "extra", "secret-path-marker", "secret-fragment-marker", target, token]
+            )
+        ]
+
+        for testCase in cases {
+            let url = try XCTUnwrap(URL(string: testCase.urlString), "Failed to construct URL for \(testCase.label)")
+            XCTAssertThrowsError(
+                try ActionURLCodec.decode(url, expectedToken: token),
+                "Expected .malformedURL for \(testCase.label)"
+            ) { error in
+                XCTAssertEqual(error as? ActionURLCodecError, .malformedURL, "Unexpected error for \(testCase.label)")
+                for marker in testCase.markers {
+                    assertErrorExcludesMarker(error, marker: marker)
+                }
+            }
+        }
+    }
+
     func testRejectsUnknownAndMissingActionID() {
         let unknownURL = makeURL(action: "runShell", token: token, targets: ["/tmp"])
         XCTAssertThrowsError(try ActionURLCodec.decode(unknownURL, expectedToken: token)) { error in

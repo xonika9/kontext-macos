@@ -89,6 +89,17 @@ public enum ActionURLCodec {
         guard components.host == KontextConstants.urlHost else {
             throw ActionURLCodecError.invalidHost
         }
+        guard components.user == nil,
+              components.percentEncodedUser == nil,
+              components.password == nil,
+              components.percentEncodedPassword == nil,
+              components.port == nil,
+              components.path.isEmpty,
+              components.percentEncodedPath.isEmpty,
+              components.fragment == nil,
+              components.percentEncodedFragment == nil else {
+            throw ActionURLCodecError.malformedURL
+        }
 
         let queryItems = components.queryItems ?? []
         var hasAction = false
