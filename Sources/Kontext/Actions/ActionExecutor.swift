@@ -443,6 +443,30 @@ final class ActionExecutor: @unchecked Sendable {
         let renameExclusive: @Sendable (Int32, UnsafePointer<CChar>, UnsafePointer<CChar>) -> Int32
         /// Returns `0` on success or a POSIX `errno` code on failure.
         let link: @Sendable (Int32, UnsafePointer<CChar>, UnsafePointer<CChar>) -> Int32
+        /// Flushes a fallback destination descriptor before close; returns `0` or a POSIX `errno` code.
+        let syncFile: @Sendable (Int32) -> Int32
+        /// Closes a fallback destination descriptor; returns `0` or a POSIX `errno` code.
+        let closeFile: @Sendable (Int32) -> Int32
+
+        init(
+            renameExclusive: @escaping @Sendable (Int32, UnsafePointer<CChar>, UnsafePointer<CChar>) -> Int32,
+            link: @escaping @Sendable (Int32, UnsafePointer<CChar>, UnsafePointer<CChar>) -> Int32,
+            syncFile: @escaping @Sendable (Int32) -> Int32 = Self.systemSyncFile,
+            closeFile: @escaping @Sendable (Int32) -> Int32 = Self.systemCloseFile
+        ) {
+            self.renameExclusive = renameExclusive
+            self.link = link
+            self.syncFile = syncFile
+            self.closeFile = closeFile
+        }
+
+        static let systemSyncFile: @Sendable (Int32) -> Int32 = { fd in
+            Darwin.fsync(fd) == 0 ? 0 : errno
+        }
+
+        static let systemCloseFile: @Sendable (Int32) -> Int32 = { fd in
+            Darwin.close(fd) == 0 ? 0 : errno
+        }
 
         static let system = ExclusiveFilePublisher(
             renameExclusive: { directoryFD, fromPath, toPath in
@@ -880,13 +904,33 @@ final class ActionExecutor: @unchecked Sendable {
             return .failed
         }
 
-        isClosed = true
-        if Darwin.close(destinationFD) != 0 && errno != EINTR {
+        guard syncDestinationFile(destinationFD) else {
             return .failed
         }
 
+        // Disable cleanup before closing so unlinkIfMatching never runs after destinationFD
+        // stops pinning the inode.
         shouldCleanup = false
+        isClosed = true
+        let closeCode = exclusivePublisher.closeFile(destinationFD)
+        if closeCode != 0 && closeCode != EINTR {
+            return .failed
+        }
+
         return .published
+    }
+
+    private func syncDestinationFile(_ fd: Int32) -> Bool {
+        while true {
+            let code = exclusivePublisher.syncFile(fd)
+            if code == 0 {
+                return true
+            }
+            if code == EINTR {
+                continue
+            }
+            return code == ENOTSUP || code == EINVAL
+        }
     }
 
     private static func unlinkIfMatching(

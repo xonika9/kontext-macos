@@ -832,6 +832,123 @@ final class ActionExecutorTests: XCTestCase {
         )
     }
 
+    func testCreateFileFallbackFlushFailureCleansUpPartialFileWhileDescriptorIsOpen() throws {
+        let root = try makeTempDirectory()
+        let destination = try makeDirectory("Destination", in: root)
+        let preExisting = destination.appendingPathComponent("Flush.bin")
+        try Data("pre-existing".utf8).write(to: preExisting)
+
+        let templatesDirectory = try makeDirectory("Templates", in: root)
+        let templateURL = templatesDirectory.appendingPathComponent("Flush.bin")
+        try Data(repeating: 0xEF, count: 64 * 1024).write(to: templateURL)
+
+        let expectedPartial = destination.appendingPathComponent("Flush 2.bin")
+        let syncObservedOpenMatchingFD = LockedTestState(false)
+        let commitCloseCalled = LockedTestState(false)
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(
+            revealer: revealer,
+            root: root,
+            templatesDirectory: templatesDirectory,
+            exclusivePublisher: ActionExecutor.ExclusiveFilePublisher(
+                renameExclusive: { _, _, _ in ENOTSUP },
+                link: { _, _, _ in ENOTSUP },
+                syncFile: { fd in
+                    var fdStat = stat()
+                    var pathStat = stat()
+                    let fdOpen = Darwin.fcntl(fd, F_GETFD) != -1
+                    let fdStatOK = Darwin.fstat(fd, &fdStat) == 0
+                    let pathStatOK = expectedPartial.path.withCString { Darwin.lstat($0, &pathStat) == 0 }
+                    if fdOpen,
+                       fdStatOK,
+                       pathStatOK,
+                       fdStat.st_dev == pathStat.st_dev,
+                       fdStat.st_ino == pathStat.st_ino {
+                        syncObservedOpenMatchingFD.withLock { $0 = true }
+                    }
+                    return EIO
+                },
+                closeFile: { fd in
+                    commitCloseCalled.withLock { $0 = true }
+                    return ActionExecutor.ExclusiveFilePublisher.systemCloseFile(fd)
+                }
+            )
+        )
+
+        XCTAssertThrowsError(
+            try executor.createFile(destination: destination, templateID: "custom:Flush.bin"),
+            "Expected creationFailed when fsync fails during fallback"
+        ) { error in
+            XCTAssertEqual(error as? ActionExecutorError, .creationFailed)
+        }
+
+        XCTAssertTrue(
+            syncObservedOpenMatchingFD.value,
+            "fsync must run while destinationFD is still open and pinning the created file"
+        )
+        XCTAssertFalse(commitCloseCalled.value)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: expectedPartial.path))
+        XCTAssertEqual(try Data(contentsOf: preExisting), Data("pre-existing".utf8))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.path), ["Flush.bin"])
+        XCTAssertTrue(revealer.revealedBatches.isEmpty)
+    }
+
+    func testCreateFileFallbackCloseFailureDoesNotUnlinkAfterDescriptorIsClosedAndIgnoresUnsupportedSync() throws {
+        let root = try makeTempDirectory()
+
+        let closeFailDir = try makeDirectory("CloseFail", in: root)
+        let revealer = FakeFileRevealer()
+        let closeClosedFD = LockedTestState(false)
+        let closeFailExecutor = makeExecutor(
+            revealer: revealer,
+            root: root,
+            exclusivePublisher: ActionExecutor.ExclusiveFilePublisher(
+                renameExclusive: { _, _, _ in ENOTSUP },
+                link: { _, _, _ in ENOTSUP },
+                syncFile: { _ in 0 },
+                closeFile: { fd in
+                    _ = Darwin.close(fd)
+                    if Darwin.fcntl(fd, F_GETFD) == -1 && errno == EBADF {
+                        closeClosedFD.withLock { $0 = true }
+                    }
+                    return EIO
+                }
+            )
+        )
+
+        XCTAssertThrowsError(
+            try closeFailExecutor.createFile(destination: closeFailDir, templateID: "txt"),
+            "Expected creationFailed when close fails during fallback"
+        ) { error in
+            XCTAssertEqual(error as? ActionExecutorError, .creationFailed)
+        }
+        XCTAssertTrue(closeClosedFD.value)
+        XCTAssertEqual(
+            try FileManager.default.contentsOfDirectory(atPath: closeFailDir.path),
+            ["Untitled.txt"],
+            "Cleanup must not unlink the path after destinationFD is already closed"
+        )
+        XCTAssertTrue(revealer.revealedBatches.isEmpty)
+
+        for unsupportedSyncError in [ENOTSUP, EINVAL] {
+            let syncUnsupportedDir = try makeDirectory("SyncUnsupported-\(unsupportedSyncError)", in: root)
+            let syncUnsupportedExecutor = makeExecutor(
+                root: root,
+                exclusivePublisher: ActionExecutor.ExclusiveFilePublisher(
+                    renameExclusive: { _, _, _ in ENOTSUP },
+                    link: { _, _, _ in ENOTSUP },
+                    syncFile: { _ in unsupportedSyncError }
+                )
+            )
+            let created = try syncUnsupportedExecutor.createFile(
+                destination: syncUnsupportedDir,
+                templateID: "txt"
+            )
+            XCTAssertEqual(created.lastPathComponent, "Untitled.txt")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: created.path))
+        }
+    }
+
     // MARK: - execute IPC boundaries
 
     func testExecuteIgnoresCopyPathCommand() async throws {
