@@ -244,6 +244,7 @@ public final class VSCodeDiscoveryCache: @unchecked Sendable {
             lock.withLock {
                 if generation == snapshot.generation {
                     cachedApplication = nil
+                    generation &+= 1
                 }
             }
             return nil
@@ -255,6 +256,7 @@ public final class VSCodeDiscoveryCache: @unchecked Sendable {
                     return
                 }
                 cachedApplication = CachedApplication(url: resolved.url, stamp: stamp)
+                generation &+= 1
             }
         }
 

@@ -381,6 +381,179 @@ final class VSCodeDiscoveryTests: XCTestCase {
         XCTAssertEqual(counter.value, 3)
     }
 
+    func testDiscoveryCacheDoesNotOverwriteCachedBundleWhenEarlierReadFinishesLate() throws {
+        let root = try makeTempDirectory(prefix: "VSCodeDiscoveryTests")
+        let appA = try makeMockAppBundle(
+            in: root,
+            name: "VSCodeA.app",
+            bundleIdentifier: KontextConstants.vsCodeBundleIdentifier
+        )
+        let appB = try makeMockAppBundle(
+            in: root,
+            name: "VSCodeB.app",
+            bundleIdentifier: KontextConstants.vsCodeBundleIdentifier
+        )
+
+        assertOverlappingReadDoesNotClobberNewerCacheEntry(
+            root: root,
+            firstLookupResult: appA,
+            secondLookupResult: appB
+        )
+    }
+
+    func testDiscoveryCacheDoesNotClearCachedBundleWhenEarlierNilReadFinishesLate() throws {
+        let root = try makeTempDirectory(prefix: "VSCodeDiscoveryTests")
+        let appB = try makeMockAppBundle(
+            in: root,
+            name: "VSCodeB.app",
+            bundleIdentifier: KontextConstants.vsCodeBundleIdentifier
+        )
+
+        assertOverlappingReadDoesNotClobberNewerCacheEntry(
+            root: root,
+            firstLookupResult: nil,
+            secondLookupResult: appB
+        )
+    }
+
+    func testDiscoveryCacheCachesBundleWhenInfoPlistIsUnreadable() throws {
+        try XCTSkipIf(geteuid() == 0, "Root bypasses POSIX file read permission checks")
+
+        let root = try makeTempDirectory(prefix: "VSCodeDiscoveryTests")
+        let appURL = try makeMockAppBundle(
+            in: root,
+            name: "Visual Studio Code.app",
+            bundleIdentifier: KontextConstants.vsCodeBundleIdentifier
+        )
+        let infoPlistURL = appURL
+            .appendingPathComponent("Contents", isDirectory: true)
+            .appendingPathComponent("Info.plist", isDirectory: false)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: infoPlistURL.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: infoPlistURL.path)
+        }
+
+        if case .regularFile = VSCodeDiscovery.bundleStamp(for: appURL)?.infoPlist {
+            // Expected: lstat succeeds on the regular file even when open fails with EACCES/EPERM.
+        } else {
+            XCTFail("Expected .regularFile Info.plist stamp for unreadable Info.plist")
+        }
+
+        let counter = LookupCounter()
+        let discovery = VSCodeDiscovery(
+            fallbackApplicationURL: root.appendingPathComponent("MissingFallback.app", isDirectory: true),
+            launchServicesLookup: { _ in
+                counter.increment()
+                return appURL
+            }
+        )
+        let cache = VSCodeDiscoveryCache(discovery: discovery)
+
+        XCTAssertEqual(cache.locateApplication(), appURL)
+        XCTAssertEqual(counter.value, 1)
+
+        XCTAssertEqual(cache.locateApplication(), appURL)
+        XCTAssertEqual(counter.value, 1)
+    }
+
+    func testDiscoveryCacheDoesNotCacheBundleWhenStatIsDenied() throws {
+        try XCTSkipIf(geteuid() == 0, "Root bypasses POSIX file read permission checks")
+
+        let root = try makeTempDirectory(prefix: "VSCodeDiscoveryTests")
+        let appURL = root.appendingPathComponent("Editor.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: appURL, withIntermediateDirectories: false)
+
+        XCTAssertEqual(chmod(root.path, 0), 0)
+        defer { _ = chmod(root.path, 0o700) }
+
+        var st = stat()
+        XCTAssertEqual(stat(appURL.path, &st), -1)
+        XCTAssertTrue(errno == EACCES || errno == EPERM)
+
+        let counter = LookupCounter()
+        let discovery = VSCodeDiscovery(
+            fallbackApplicationURL: root.appendingPathComponent("MissingFallback.app", isDirectory: true),
+            launchServicesLookup: { _ in
+                counter.increment()
+                return appURL
+            }
+        )
+        let cache = VSCodeDiscoveryCache(discovery: discovery)
+
+        XCTAssertEqual(cache.locateApplication(), appURL)
+        XCTAssertEqual(counter.value, 1)
+
+        XCTAssertEqual(cache.locateApplication(), appURL)
+        XCTAssertEqual(counter.value, 2)
+    }
+
+    private func assertOverlappingReadDoesNotClobberNewerCacheEntry(
+        root: URL,
+        firstLookupResult: URL?,
+        secondLookupResult: URL,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let lookupCount = LockedTestState(0)
+        let firstLookupEntered = DispatchSemaphore(value: 0)
+        let allowFirstLookupToFinish = DispatchSemaphore(value: 0)
+        let firstLookupDone = DispatchSemaphore(value: 0)
+
+        let discovery = VSCodeDiscovery(
+            fallbackApplicationURL: root.appendingPathComponent("MissingFallback.app", isDirectory: true),
+            launchServicesLookup: { _ in
+                let call = lookupCount.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if call == 1 {
+                    firstLookupEntered.signal()
+                    _ = allowFirstLookupToFinish.wait(timeout: .now() + 5)
+                    return firstLookupResult
+                }
+                return secondLookupResult
+            }
+        )
+        let cache = VSCodeDiscoveryCache(discovery: discovery)
+
+        let firstResult = LockedTestState<URL?>(nil)
+        DispatchQueue.global().async {
+            let located = cache.locateApplication()
+            firstResult.withLock { $0 = located }
+            firstLookupDone.signal()
+        }
+
+        var releasedFirstLookup = false
+        var joinedFirstLookup = false
+        defer {
+            if !releasedFirstLookup {
+                allowFirstLookupToFinish.signal()
+            }
+            if !joinedFirstLookup {
+                _ = firstLookupDone.wait(timeout: .now() + 5)
+            }
+        }
+
+        guard firstLookupEntered.wait(timeout: .now() + 5) == .success else {
+            XCTFail("First lookup never entered LaunchServices lookup", file: file, line: line)
+            return
+        }
+
+        XCTAssertEqual(cache.locateApplication(), secondLookupResult, file: file, line: line)
+        XCTAssertEqual(lookupCount.value, 2, file: file, line: line)
+
+        releasedFirstLookup = true
+        allowFirstLookupToFinish.signal()
+
+        joinedFirstLookup = true
+        XCTAssertEqual(firstLookupDone.wait(timeout: .now() + 5), .success, file: file, line: line)
+        XCTAssertEqual(firstResult.value, firstLookupResult, file: file, line: line)
+
+        XCTAssertEqual(cache.locateApplication(), secondLookupResult, file: file, line: line)
+        XCTAssertEqual(lookupCount.value, 2, file: file, line: line)
+    }
+
     private final class LookupCounter: @unchecked Sendable {
         private let lock = NSLock()
         private var count = 0
