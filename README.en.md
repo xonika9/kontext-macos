@@ -63,7 +63,7 @@ In Finder, right-click a file, a folder, several selected items or empty space i
 
 - **Copy Path** puts the full path of every selected item on the clipboard. For empty space it copies the open folder's path.
 - **Open in VS Code** opens the selection in Visual Studio Code and brings its window to the front. It works when VS Code is installed in `/Applications` or registered with the system.
-- **New File** → template creates a file in the target folder: right-clicking a file creates the new file next to it in its folder, right-clicking a folder creates it inside that folder, and right-clicking empty space creates it in the open folder. With several items selected, the target folder comes from the first one. Existing files are never overwritten: a number `2`, `3` and so on is appended until the first free name is found. The created file is selected in Finder immediately.
+- **New File** → template creates a file in the target folder: right-clicking a file or a macOS package (such as `.app` or `.xcodeproj`) creates the new file next to it in its folder, right-clicking a folder creates it inside that folder, and right-clicking empty space creates it in the open folder. With several items selected, the target folder comes from the first one. Existing files are never overwritten: a number `2`, `3` and so on is appended until the first free name is found. The created file is selected in Finder immediately.
 
 By default Copy Path and Open in VS Code are enabled, while New File is off.
 
