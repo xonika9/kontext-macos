@@ -12,29 +12,27 @@ case .secondary:
     // and hand whatever arrived to the running owner.
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
-    let deadline = Date().addingTimeInterval(0.35)
-    while !earlyURLInterceptor.hasBufferedURLs {
-        let remaining = deadline.timeIntervalSinceNow
-        if remaining <= 0 {
-            break
-        }
-        if let event = app.nextEvent(
-            matching: .any,
-            until: Date().addingTimeInterval(min(0.02, remaining)),
-            inMode: .default,
-            dequeue: true
-        ) {
+    SecondaryLaunchHandler.handleSecondaryLaunch(
+        interceptor: earlyURLInterceptor,
+        pumpNextEvent: { until in
+            guard let event = app.nextEvent(
+                matching: .any,
+                until: until,
+                inMode: .default,
+                dequeue: true
+            ) else {
+                return false
+            }
             app.sendEvent(event)
-        }
-    }
-    let bufferedURLs = earlyURLInterceptor.drainBufferedURLs()
-    if bufferedURLs.isEmpty {
-        SingleInstanceGate.shared.requestActivationOfRunningInstance()
-    } else {
-        for url in bufferedURLs {
+            return true
+        },
+        forwardURL: { url in
             SingleInstanceGate.shared.forwardURLToPrimary(url)
+        },
+        activateRunningInstance: {
+            SingleInstanceGate.shared.requestActivationOfRunningInstance()
         }
-    }
+    )
     exit(EXIT_SUCCESS)
 
 case .failed:

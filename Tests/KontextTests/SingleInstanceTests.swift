@@ -1,3 +1,5 @@
+import AppKit
+import Carbon
 import Darwin
 import Foundation
 import XCTest
@@ -479,12 +481,339 @@ final class SingleInstanceGateTests: XCTestCase {
             contentsOf: repositoryRoot.appendingPathComponent("Sources/Kontext/main.swift"),
             encoding: .utf8
         )
-        let drain = try XCTUnwrap(source.range(of: "earlyURLInterceptor.drainBufferedURLs()"))
+        let handler = try XCTUnwrap(source.range(of: "SecondaryLaunchHandler.handleSecondaryLaunch("))
         let activate = try XCTUnwrap(source.range(of: "SingleInstanceGate.shared.requestActivationOfRunningInstance()"))
         let forward = try XCTUnwrap(source.range(of: "SingleInstanceGate.shared.forwardURLToPrimary(url)"))
-        XCTAssertLessThan(drain.lowerBound, activate.lowerBound)
-        XCTAssertLessThan(drain.lowerBound, forward.lowerBound)
-        XCTAssertTrue(source.contains("if bufferedURLs.isEmpty"))
+        XCTAssertLessThan(handler.lowerBound, forward.lowerBound)
+        XCTAssertLessThan(handler.lowerBound, activate.lowerBound)
+        XCTAssertTrue(source.contains("interceptor: earlyURLInterceptor"))
+    }
+
+    func testSecondaryLaunchWithRejectedOversizedGetURLExitsImmediatelyWithoutActivating() throws {
+        let lockURL = try makeTempDirectory(prefix: "kontext-gate").appendingPathComponent("instance.lock")
+        let primary = try makeGate(channel: ActivationChannelSpy(), lockURL: lockURL)
+        XCTAssertEqual(primary.claimSession(), .primary)
+
+        let secondaryChannel = ActivationChannelSpy()
+        let sleeps = LockedTestState<[Duration]>([])
+        let secondary = try makeGate(channel: secondaryChannel, lockURL: lockURL) { duration in
+            sleeps.withLock { $0.append(duration) }
+        }
+        XCTAssertEqual(secondary.claimSession(), .secondary)
+
+        let interceptor = EarlyURLInterceptor()
+        let oversizedURL = makeSizedKontextURL(byteCount: ActionURLCodec.maxEncodedURLBytes + 1)
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        var currentTime = start
+        var waitPolls = 0
+        var drainPolls = 0
+
+        SecondaryLaunchHandler.handleSecondaryLaunch(
+            interceptor: interceptor,
+            now: { currentTime },
+            pumpNextEvent: { until in
+                if until == .distantPast {
+                    drainPolls += 1
+                    return false
+                }
+                waitPolls += 1
+                currentTime = until
+                interceptor.handleGetURL(
+                    self.makeGetURLEvent(urlString: oversizedURL.absoluteString),
+                    withReplyEvent: NSAppleEventDescriptor.null()
+                )
+                return true
+            },
+            forwardURL: { secondary.forwardURLToPrimary($0) },
+            activateRunningInstance: { secondary.requestActivationOfRunningInstance() }
+        )
+
+        XCTAssertEqual(waitPolls, 1, "Secondary launch must stop waiting as soon as any kAEGetURL arrives")
+        XCTAssertLessThan(
+            currentTime.timeIntervalSince(start),
+            SecondaryLaunchHandler.defaultWaitDuration,
+            "Rejected kAEGetURL must not spin for the full 350ms wait window"
+        )
+        XCTAssertEqual(drainPolls, 1)
+        XCTAssertTrue(interceptor.hasReceivedGetURLEvent)
+        XCTAssertFalse(interceptor.hasBufferedURLs)
+        XCTAssertTrue(secondaryChannel.postedURLs.isEmpty)
+        XCTAssertEqual(
+            secondaryChannel.postedRequests,
+            0,
+            "Rejected oversized kAEGetURL must not open the primary's Settings popover"
+        )
+        XCTAssertTrue(sleeps.value.isEmpty)
+    }
+
+    func testSecondaryLaunchWithRejectedNonKontextSchemeOrMissingDescriptorSuppressesActivation() throws {
+        let rejectedEvents: [(String, NSAppleEventDescriptor)] = [
+            ("non-kontext scheme", makeGetURLEvent(urlString: "https://example.com/open")),
+            ("missing direct object", makeGetURLEvent(urlString: nil))
+        ]
+
+        for (label, event) in rejectedEvents {
+            let lockURL = try makeTempDirectory(prefix: "kontext-gate").appendingPathComponent("instance.lock")
+            let primary = try makeGate(channel: ActivationChannelSpy(), lockURL: lockURL)
+            XCTAssertEqual(primary.claimSession(), .primary, label)
+
+            let secondaryChannel = ActivationChannelSpy()
+            let sleeps = LockedTestState<[Duration]>([])
+            let secondary = try makeGate(channel: secondaryChannel, lockURL: lockURL) { duration in
+                sleeps.withLock { $0.append(duration) }
+            }
+            XCTAssertEqual(secondary.claimSession(), .secondary, label)
+
+            let interceptor = EarlyURLInterceptor()
+            let start = Date(timeIntervalSince1970: 1_700_000_000)
+            var currentTime = start
+            var waitPolls = 0
+
+            SecondaryLaunchHandler.handleSecondaryLaunch(
+                interceptor: interceptor,
+                now: { currentTime },
+                pumpNextEvent: { until in
+                    guard until != .distantPast else {
+                        return false
+                    }
+                    waitPolls += 1
+                    currentTime = until
+                    interceptor.handleGetURL(event, withReplyEvent: NSAppleEventDescriptor.null())
+                    return true
+                },
+                forwardURL: { secondary.forwardURLToPrimary($0) },
+                activateRunningInstance: { secondary.requestActivationOfRunningInstance() }
+            )
+
+            XCTAssertEqual(waitPolls, 1, label)
+            XCTAssertLessThan(
+                currentTime.timeIntervalSince(start),
+                SecondaryLaunchHandler.defaultWaitDuration,
+                label
+            )
+            XCTAssertTrue(interceptor.hasReceivedGetURLEvent, label)
+            XCTAssertFalse(interceptor.hasBufferedURLs, label)
+            XCTAssertTrue(secondaryChannel.postedURLs.isEmpty, label)
+            XCTAssertEqual(secondaryChannel.postedRequests, 0, label)
+            XCTAssertTrue(sleeps.value.isEmpty, label)
+        }
+    }
+
+    func testSecondaryLaunchPlainReopenWithoutGetURLStillActivatesRunningInstance() throws {
+        let lockURL = try makeTempDirectory(prefix: "kontext-gate").appendingPathComponent("instance.lock")
+        let primary = try makeGate(channel: ActivationChannelSpy(), lockURL: lockURL)
+        XCTAssertEqual(primary.claimSession(), .primary)
+
+        let secondaryChannel = ActivationChannelSpy()
+        let sleeps = LockedTestState<[Duration]>([])
+        let secondary = try makeGate(channel: secondaryChannel, lockURL: lockURL) { duration in
+            sleeps.withLock { $0.append(duration) }
+        }
+        XCTAssertEqual(secondary.claimSession(), .secondary)
+
+        let interceptor = EarlyURLInterceptor()
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        var currentTime = start
+        var waitPolls = 0
+        var drainPolls = 0
+
+        SecondaryLaunchHandler.handleSecondaryLaunch(
+            interceptor: interceptor,
+            now: { currentTime },
+            pumpNextEvent: { until in
+                if until == .distantPast {
+                    drainPolls += 1
+                    return false
+                }
+                waitPolls += 1
+                currentTime = until
+                return false
+            },
+            forwardURL: { secondary.forwardURLToPrimary($0) },
+            activateRunningInstance: { secondary.requestActivationOfRunningInstance() }
+        )
+
+        XCTAssertGreaterThan(waitPolls, 1)
+        XCTAssertEqual(
+            currentTime.timeIntervalSince(start),
+            SecondaryLaunchHandler.defaultWaitDuration,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(drainPolls, 0)
+        XCTAssertFalse(interceptor.hasReceivedGetURLEvent)
+        XCTAssertTrue(secondaryChannel.postedURLs.isEmpty)
+        XCTAssertEqual(secondaryChannel.postedRequests, SingleInstanceGate.activationAttempts)
+        XCTAssertEqual(
+            sleeps.value,
+            Array(
+                repeating: SingleInstanceGate.activationRetryDelay,
+                count: SingleInstanceGate.activationAttempts - 1
+            )
+        )
+    }
+
+    func testSecondaryLaunchDrainsMultiURLBatchAndForwardsAllValidURLsWithoutActivating() throws {
+        let lockURL = try makeTempDirectory(prefix: "kontext-gate").appendingPathComponent("instance.lock")
+        let primary = try makeGate(channel: ActivationChannelSpy(), lockURL: lockURL)
+        XCTAssertEqual(primary.claimSession(), .primary)
+
+        let secondaryChannel = ActivationChannelSpy()
+        let sleeps = LockedTestState<[Duration]>([])
+        let secondary = try makeGate(channel: secondaryChannel, lockURL: lockURL) { duration in
+            sleeps.withLock { $0.append(duration) }
+        }
+        XCTAssertEqual(secondary.claimSession(), .secondary)
+
+        let url1 = URL(string: "kontext://run?action=copyPath&token=abc&target=%2Ftmp%2F1")!
+        let url2 = URL(string: "kontext://run?action=createFile&token=abc&target=%2Ftmp%2F2")!
+        let url3 = URL(string: "KONTEXT://run?action=openInVSCode&token=abc&target=%2Ftmp%2F3")!
+        let url4 = URL(string: "kontext://run?action=copyPath&token=abc&target=%2Ftmp%2F4")!
+        let oversizedURL = makeSizedKontextURL(byteCount: ActionURLCodec.maxEncodedURLBytes + 1)
+
+        enum QueuedStep {
+            case unrelatedEvent
+            case getURL(String, returnsEvent: Bool)
+        }
+
+        var pendingDrainQueue: [QueuedStep] = [
+            .unrelatedEvent,
+            .getURL(url2.absoluteString, returnsEvent: true),
+            .getURL("https://example.com/ignored", returnsEvent: true),
+            .getURL(oversizedURL.absoluteString, returnsEvent: true),
+            .getURL(url3.absoluteString, returnsEvent: true),
+            .getURL(url4.absoluteString, returnsEvent: false)
+        ]
+
+        let interceptor = EarlyURLInterceptor()
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        var currentTime = start
+        var waitPolls = 0
+        var drainPolls = 0
+
+        SecondaryLaunchHandler.handleSecondaryLaunch(
+            interceptor: interceptor,
+            now: { currentTime },
+            pumpNextEvent: { until in
+                if until == .distantPast {
+                    drainPolls += 1
+                    guard !pendingDrainQueue.isEmpty else {
+                        return false
+                    }
+                    switch pendingDrainQueue.removeFirst() {
+                    case .unrelatedEvent:
+                        return true
+                    case let .getURL(urlString, returnsEvent):
+                        interceptor.handleGetURL(
+                            self.makeGetURLEvent(urlString: urlString),
+                            withReplyEvent: NSAppleEventDescriptor.null()
+                        )
+                        return returnsEvent
+                    }
+                }
+
+                waitPolls += 1
+                currentTime = until
+                interceptor.handleGetURL(
+                    self.makeGetURLEvent(urlString: url1.absoluteString),
+                    withReplyEvent: NSAppleEventDescriptor.null()
+                )
+                return true
+            },
+            forwardURL: { secondary.forwardURLToPrimary($0) },
+            activateRunningInstance: { secondary.requestActivationOfRunningInstance() }
+        )
+
+        XCTAssertEqual(waitPolls, 1)
+        XCTAssertLessThan(
+            currentTime.timeIntervalSince(start),
+            SecondaryLaunchHandler.defaultWaitDuration
+        )
+        XCTAssertEqual(drainPolls, 7)
+        XCTAssertEqual(secondaryChannel.postedURLs, [url1, url2, url3, url4])
+        XCTAssertEqual(secondaryChannel.postedRequests, 0)
+        XCTAssertTrue(sleeps.value.isEmpty)
+    }
+
+    func testSecondaryLaunchRejectedFirstEventStillDrainsFollowingValidBatchURL() throws {
+        let lockURL = try makeTempDirectory(prefix: "kontext-gate").appendingPathComponent("instance.lock")
+        let primary = try makeGate(channel: ActivationChannelSpy(), lockURL: lockURL)
+        XCTAssertEqual(primary.claimSession(), .primary)
+
+        let secondaryChannel = ActivationChannelSpy()
+        let secondary = try makeGate(channel: secondaryChannel, lockURL: lockURL)
+        XCTAssertEqual(secondary.claimSession(), .secondary)
+
+        let validURL = URL(string: "kontext://run?action=copyPath&token=abc&target=%2Ftmp%2Fvalid")!
+        let interceptor = EarlyURLInterceptor()
+        var currentTime = Date(timeIntervalSince1970: 1_700_000_000)
+        var deliveredFollowUp = false
+
+        SecondaryLaunchHandler.handleSecondaryLaunch(
+            interceptor: interceptor,
+            now: { currentTime },
+            pumpNextEvent: { until in
+                if until == .distantPast {
+                    guard !deliveredFollowUp else {
+                        return false
+                    }
+                    deliveredFollowUp = true
+                    interceptor.handleGetURL(
+                        self.makeGetURLEvent(urlString: validURL.absoluteString),
+                        withReplyEvent: NSAppleEventDescriptor.null()
+                    )
+                    return true
+                }
+                currentTime = until
+                interceptor.handleGetURL(
+                    self.makeGetURLEvent(urlString: "https://example.com/rejected"),
+                    withReplyEvent: NSAppleEventDescriptor.null()
+                )
+                return true
+            },
+            forwardURL: { secondary.forwardURLToPrimary($0) },
+            activateRunningInstance: { secondary.requestActivationOfRunningInstance() }
+        )
+
+        XCTAssertEqual(secondaryChannel.postedURLs, [validURL])
+        XCTAssertEqual(secondaryChannel.postedRequests, 0)
+    }
+
+    func testSecondaryLaunchDrainCapsContinuousEventFlood() throws {
+        let lockURL = try makeTempDirectory(prefix: "kontext-gate").appendingPathComponent("instance.lock")
+        let primary = try makeGate(channel: ActivationChannelSpy(), lockURL: lockURL)
+        XCTAssertEqual(primary.claimSession(), .primary)
+
+        let secondaryChannel = ActivationChannelSpy()
+        let secondary = try makeGate(channel: secondaryChannel, lockURL: lockURL)
+        XCTAssertEqual(secondary.claimSession(), .secondary)
+
+        let initialURL = URL(string: "kontext://run?action=copyPath&token=abc&target=%2Ftmp%2Fflood")!
+        let interceptor = EarlyURLInterceptor()
+        var currentTime = Date(timeIntervalSince1970: 1_700_000_000)
+        var drainPolls = 0
+
+        SecondaryLaunchHandler.handleSecondaryLaunch(
+            interceptor: interceptor,
+            now: { currentTime },
+            pumpNextEvent: { until in
+                if until == .distantPast {
+                    drainPolls += 1
+                    return true
+                }
+                currentTime = until
+                interceptor.handleGetURL(
+                    self.makeGetURLEvent(urlString: initialURL.absoluteString),
+                    withReplyEvent: NSAppleEventDescriptor.null()
+                )
+                return true
+            },
+            forwardURL: { secondary.forwardURLToPrimary($0) },
+            activateRunningInstance: { secondary.requestActivationOfRunningInstance() }
+        )
+
+        XCTAssertEqual(drainPolls, SecondaryLaunchHandler.defaultMaxPendingEventsToDrain)
+        XCTAssertEqual(secondaryChannel.postedURLs, [initialURL])
+        XCTAssertEqual(secondaryChannel.postedRequests, 0)
     }
 
     func testOversizedURLIsNotForwardedOrBufferedBySingleInstanceGate() throws {
@@ -606,6 +935,23 @@ final class SingleInstanceGateTests: XCTestCase {
         spy.deliver(KontextConstants.forwardedURLNotification)
         primary.onForwardedURL = { received.append($0) }
         XCTAssertEqual(received, [missedURL])
+    }
+
+    private func makeGetURLEvent(urlString: String?) -> NSAppleEventDescriptor {
+        let event = NSAppleEventDescriptor.appleEvent(
+            withEventClass: AEEventClass(kInternetEventClass),
+            eventID: AEEventID(kAEGetURL),
+            targetDescriptor: NSAppleEventDescriptor.null(),
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        if let urlString {
+            event.setParam(
+                NSAppleEventDescriptor(string: urlString),
+                forKeyword: AEKeyword(keyDirectObject)
+            )
+        }
+        return event
     }
 
     private func makeGate(

@@ -10,10 +10,12 @@ final class IncomingURLSizeLimitTests: XCTestCase {
         let exactURL = makeSizedKontextURL(byteCount: ActionURLCodec.maxEncodedURLBytes)
 
         let bufferingInterceptor = EarlyURLInterceptor()
+        XCTAssertFalse(bufferingInterceptor.hasReceivedGetURLEvent)
         bufferingInterceptor.handleGetURL(
             makeGetURLEvent(urlString: exactURL.absoluteString),
             withReplyEvent: NSAppleEventDescriptor.null()
         )
+        XCTAssertTrue(bufferingInterceptor.hasReceivedGetURLEvent)
         XCTAssertTrue(bufferingInterceptor.hasBufferedURLs)
         XCTAssertEqual(bufferingInterceptor.drainBufferedURLs(), [exactURL])
 
@@ -45,6 +47,7 @@ final class IncomingURLSizeLimitTests: XCTestCase {
             "kontext://run?action=copyPath&target=/" + String(repeating: "ж", count: ActionURLCodec.maxEncodedURLBytes / 2)
         )
 
+        XCTAssertTrue(interceptor.hasReceivedGetURLEvent)
         XCTAssertFalse(interceptor.hasBufferedURLs)
         XCTAssertTrue(interceptor.drainBufferedURLs().isEmpty)
 
@@ -59,6 +62,56 @@ final class IncomingURLSizeLimitTests: XCTestCase {
         )
         interceptor.receive(oversizedURL)
         XCTAssertTrue(recorder.value.isEmpty)
+    }
+
+    func testEarlyURLInterceptorRecordsRejectedGetURLEventsForSizeSchemeAndMissingDescriptor() {
+        let oversizedURL = makeSizedKontextURL(byteCount: ActionURLCodec.maxEncodedURLBytes + 1)
+        let oversizedInterceptor = EarlyURLInterceptor()
+        XCTAssertFalse(oversizedInterceptor.hasReceivedGetURLEvent)
+        oversizedInterceptor.handleGetURL(
+            makeGetURLEvent(urlString: oversizedURL.absoluteString),
+            withReplyEvent: NSAppleEventDescriptor.null()
+        )
+        XCTAssertTrue(oversizedInterceptor.hasReceivedGetURLEvent)
+        XCTAssertEqual(oversizedInterceptor.receivedGetURLEventCount, 1)
+        XCTAssertFalse(oversizedInterceptor.hasBufferedURLs)
+        XCTAssertTrue(oversizedInterceptor.drainBufferedURLs().isEmpty)
+
+        let foreignSchemeInterceptor = EarlyURLInterceptor()
+        foreignSchemeInterceptor.handleGetURL(
+            makeGetURLEvent(urlString: "https://example.com/kontext"),
+            withReplyEvent: NSAppleEventDescriptor.null()
+        )
+        XCTAssertTrue(foreignSchemeInterceptor.hasReceivedGetURLEvent)
+        XCTAssertEqual(foreignSchemeInterceptor.receivedGetURLEventCount, 1)
+        XCTAssertFalse(foreignSchemeInterceptor.hasBufferedURLs)
+        XCTAssertTrue(foreignSchemeInterceptor.drainBufferedURLs().isEmpty)
+
+        let missingDescriptorInterceptor = EarlyURLInterceptor()
+        let emptyEvent = NSAppleEventDescriptor.appleEvent(
+            withEventClass: AEEventClass(kInternetEventClass),
+            eventID: AEEventID(kAEGetURL),
+            targetDescriptor: NSAppleEventDescriptor.null(),
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        missingDescriptorInterceptor.handleGetURL(
+            emptyEvent,
+            withReplyEvent: NSAppleEventDescriptor.null()
+        )
+        XCTAssertTrue(missingDescriptorInterceptor.hasReceivedGetURLEvent)
+        XCTAssertEqual(missingDescriptorInterceptor.receivedGetURLEventCount, 1)
+        XCTAssertFalse(missingDescriptorInterceptor.hasBufferedURLs)
+        XCTAssertTrue(missingDescriptorInterceptor.drainBufferedURLs().isEmpty)
+
+        let uppercasedURL = URL(string: "KONTEXT://run?action=copyPath&token=abc&target=%2Ftmp")!
+        let caseInsensitiveInterceptor = EarlyURLInterceptor()
+        caseInsensitiveInterceptor.handleGetURL(
+            makeGetURLEvent(urlString: uppercasedURL.absoluteString),
+            withReplyEvent: NSAppleEventDescriptor.null()
+        )
+        XCTAssertTrue(caseInsensitiveInterceptor.hasReceivedGetURLEvent)
+        XCTAssertEqual(caseInsensitiveInterceptor.drainBufferedURLs(), [uppercasedURL])
     }
 
     @MainActor
