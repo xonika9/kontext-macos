@@ -3,6 +3,7 @@
 import atexit
 import base64
 import concurrent.futures
+import errno
 import fcntl
 import hashlib
 import multiprocessing
@@ -858,6 +859,213 @@ class ReleaseScriptTests(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual(alive, [], f"Timed-out process group members still alive: {alive}")
 
+    def write_sigterm_ignoring_helper(self):
+        helper = self.root / "sigterm-ignoring-helper.py"
+        write_executable(
+            helper,
+            "#!/usr/bin/env python3\n"
+            "import os\n"
+            "import signal\n"
+            "import subprocess\n"
+            "import sys\n"
+            "import time\n"
+            "\n"
+            "ready_file = sys.argv[1]\n"
+            "term_file = sys.argv[2]\n"
+            "\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "grandchild = subprocess.Popen(['/bin/sleep', '30'])\n"
+            "\n"
+            "def on_term(_signum, _frame):\n"
+            "    tmp = term_file + '.tmp'\n"
+            "    with open(tmp, 'w') as stream:\n"
+            "        stream.write('term\\n')\n"
+            "    os.replace(tmp, term_file)\n"
+            "\n"
+            "signal.signal(signal.SIGTERM, on_term)\n"
+            "\n"
+            "tmp = ready_file + '.tmp'\n"
+            "with open(tmp, 'w') as stream:\n"
+            "    stream.write(f'{os.getpid()} {grandchild.pid} {os.getppid()}\\n')\n"
+            "os.replace(tmp, ready_file)\n"
+            "\n"
+            "while True:\n"
+            "    time.sleep(0.05)\n",
+        )
+        return helper
+
+    def wait_for_file(self, path, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if path.exists():
+                return
+            time.sleep(0.02)
+        self.fail(f"Timed out waiting for {path}")
+
+    def assert_process_group_dead(self, pgid, *pids, timeout=2.0):
+        deadline = time.monotonic() + timeout
+        while True:
+            pgid_dead = False
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError as exc:
+                self.assertEqual(exc.errno, errno.ESRCH)
+                pgid_dead = True
+
+            pids_dead = True
+            for pid in pids:
+                try:
+                    os.kill(pid, 0)
+                    pids_dead = False
+                except ProcessLookupError as exc:
+                    self.assertEqual(exc.errno, errno.ESRCH)
+
+            if pgid_dead and pids_dead:
+                return
+            if time.monotonic() >= deadline:
+                self.fail(
+                    f"Process group {pgid} or members {pids} still alive "
+                    f"(pgid_dead={pgid_dead}, pids_dead={pids_dead})"
+                )
+            time.sleep(0.02)
+
+    def test_run_with_timeout_sigint_during_grace_wait_kills_sigterm_ignoring_group(self):
+        helper = self.write_sigterm_ignoring_helper()
+        ready_file = self.root / "sigint-ready.txt"
+        term_file = self.root / "sigint-term.txt"
+        wrapper = subprocess.Popen(
+            [
+                "/bin/zsh", "-c",
+                f"source scripts/release-metadata.sh; "
+                f"run_with_timeout 30 'sigint grace' '{helper}' '{ready_file}' '{term_file}'",
+            ],
+            cwd=self.root, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        child_pgid = None
+        grandchild_pid = None
+        try:
+            self.wait_for_file(ready_file)
+            child_pgid, grandchild_pid, wrapper_pid = map(
+                int, ready_file.read_text().split()
+            )
+            os.kill(wrapper_pid, signal.SIGINT)
+            self.wait_for_file(term_file)
+            # Deliver repeated SIGINTs during terminate_group()'s 2s grace wait.
+            os.kill(wrapper_pid, signal.SIGINT)
+            time.sleep(0.1)
+            os.kill(wrapper_pid, signal.SIGINT)
+            stdout, stderr = wrapper.communicate(timeout=10)
+            self.assertEqual(wrapper.returncode, 130, stdout + stderr)
+            self.assertNotIn("Traceback", stderr)
+            self.assert_process_group_dead(child_pgid, grandchild_pid)
+        finally:
+            if child_pgid is not None:
+                try:
+                    os.killpg(child_pgid, signal.SIGKILL)
+                except OSError:
+                    pass
+            if grandchild_pid is not None:
+                try:
+                    os.kill(grandchild_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            if wrapper.poll() is None:
+                wrapper.kill()
+                wrapper.wait(timeout=5)
+            for stream in (wrapper.stdout, wrapper.stderr):
+                if stream is not None:
+                    stream.close()
+
+    def test_run_with_timeout_sigterm_kills_sigterm_ignoring_group(self):
+        helper = self.write_sigterm_ignoring_helper()
+        ready_file = self.root / "sigterm-ready.txt"
+        term_file = self.root / "sigterm-term.txt"
+        wrapper = subprocess.Popen(
+            [
+                "/bin/zsh", "-c",
+                f"source scripts/release-metadata.sh; "
+                f"run_with_timeout 30 'sigterm cleanup' '{helper}' '{ready_file}' '{term_file}'",
+            ],
+            cwd=self.root, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        child_pgid = None
+        grandchild_pid = None
+        try:
+            self.wait_for_file(ready_file)
+            child_pgid, grandchild_pid, wrapper_pid = map(
+                int, ready_file.read_text().split()
+            )
+            os.kill(wrapper_pid, signal.SIGTERM)
+            self.wait_for_file(term_file)
+            # A follow-up SIGINT during SIGTERM cleanup must not interrupt SIGKILL.
+            os.kill(wrapper_pid, signal.SIGINT)
+            stdout, stderr = wrapper.communicate(timeout=10)
+            self.assertEqual(wrapper.returncode, 143, stdout + stderr)
+            self.assertNotIn("Traceback", stderr)
+            self.assert_process_group_dead(child_pgid, grandchild_pid)
+        finally:
+            if child_pgid is not None:
+                try:
+                    os.killpg(child_pgid, signal.SIGKILL)
+                except OSError:
+                    pass
+            if grandchild_pid is not None:
+                try:
+                    os.kill(grandchild_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            if wrapper.poll() is None:
+                wrapper.kill()
+                wrapper.wait(timeout=5)
+            for stream in (wrapper.stdout, wrapper.stderr):
+                if stream is not None:
+                    stream.close()
+
+    def test_run_with_timeout_sigint_during_timeout_grace_wait_preserves_124(self):
+        helper = self.write_sigterm_ignoring_helper()
+        ready_file = self.root / "timeout-grace-ready.txt"
+        term_file = self.root / "timeout-grace-term.txt"
+        wrapper = subprocess.Popen(
+            [
+                "/bin/zsh", "-c",
+                f"source scripts/release-metadata.sh; "
+                f"run_with_timeout 1 'timeout grace' '{helper}' '{ready_file}' '{term_file}'",
+            ],
+            cwd=self.root, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        child_pgid = None
+        grandchild_pid = None
+        try:
+            self.wait_for_file(ready_file)
+            child_pgid, grandchild_pid, wrapper_pid = map(
+                int, ready_file.read_text().split()
+            )
+            self.wait_for_file(term_file)
+            os.kill(wrapper_pid, signal.SIGINT)
+            os.kill(wrapper_pid, signal.SIGTERM)
+            stdout, stderr = wrapper.communicate(timeout=10)
+            self.assertEqual(wrapper.returncode, 124, stdout + stderr)
+            self.assertIn("Timed out waiting for timeout grace after 1s", stderr)
+            self.assertNotIn("Traceback", stderr)
+            self.assert_process_group_dead(child_pgid, grandchild_pid)
+        finally:
+            if child_pgid is not None:
+                try:
+                    os.killpg(child_pgid, signal.SIGKILL)
+                except OSError:
+                    pass
+            if grandchild_pid is not None:
+                try:
+                    os.kill(grandchild_pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            if wrapper.poll() is None:
+                wrapper.kill()
+                wrapper.wait(timeout=5)
+            for stream in (wrapper.stdout, wrapper.stderr):
+                if stream is not None:
+                    stream.close()
+
     def test_sparkle_keychain_helpers_respect_timeout_env(self):
         self.git("init", "-q")
         (self.root / "CHANGELOG.md").write_text(
@@ -1032,6 +1240,139 @@ print -r -- fixture-disk-image > "$dmg_path"
         result = run_extract()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(result.stdout, trailing_body + "\n")
+
+    def test_extract_release_notes_ignores_headings_in_fenced_code_blocks_and_comments(self):
+        def run_extract():
+            return subprocess.run(
+                [
+                    "/bin/zsh", "-c",
+                    "source scripts/release-metadata.sh; extract_release_notes",
+                ],
+                cwd=self.root, text=True, capture_output=True, timeout=20,
+            )
+
+        rich_body = (
+            "\n"
+            "- Intro bullet.\n"
+            "\n"
+            "  ```markdown\n"
+            "## 26.11.21.1 — 2026-11-21\n"
+            "<!-- unclosed comment inside backtick fence\n"
+            "  ```  \n"
+            "\n"
+            "````markdown\n"
+            "```\n"
+            "## 26.11.21.1 — 2026-11-21\n"
+            "~~~not a closing fence\n"
+            "````\n"
+            "\n"
+            "~~~\n"
+            "## 26.11.21.1 — 2026-11-21\n"
+            "~~~\n"
+            "\n"
+            "   ~~~~markdown\n"
+            "~~~\n"
+            "~~~~still-info\n"
+            "## 26.11.21.1 — 2026-11-21\n"
+            "  ~~~~~ \t\n"
+            "\n"
+            "<!--\n"
+            "## 26.11.21.1 — 2026-11-21\n"
+            "```\n"
+            "- Hidden note inside multiline comment.\n"
+            "-->\n"
+            "\n"
+            "- Inline ```not-a-fence``` still works.\n"
+            "- Trailing bullet after comments and fences."
+        )
+        (self.root / "CHANGELOG.md").write_text(
+            "## Unreleased\n\n"
+            "```markdown\n"
+            "## 26.11.22.1 — 2026-11-22\n"
+            "- Fake fenced release notes.\n"
+            "```\n\n"
+            "~~~\n"
+            "## 26.11.22.1 — 2026-11-22\n"
+            "- Fake tilde-fenced release notes.\n"
+            "~~~\n\n"
+            "<!--\n"
+            "## 26.11.22.1 — 2026-11-22\n"
+            "- Fake commented release notes.\n"
+            "-->\n\n"
+            f"## 26.11.22.1 — 2026-11-22\n{rich_body}\n\n"
+            "## 26.11.21.1 — 2026-11-21\n\n- Older note.\n"
+        )
+        result = run_extract()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, rich_body + "\n")
+        self.assertNotIn("Older note.", result.stdout)
+        self.assertNotIn("Fake fenced release notes.", result.stdout)
+
+        # Four leading spaces start an indented code block, not a CommonMark fence.
+        indented_body = "\n    ```\n- Still regular text."
+        (self.root / "CHANGELOG.md").write_text(
+            f"## 26.11.22.1 — 2026-11-22\n{indented_body}\n\n"
+            "## 26.11.21.1 — 2026-11-21\n\n- Older note.\n"
+        )
+        result = run_extract()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, indented_body + "\n")
+        self.assertNotIn("Older note.", result.stdout)
+
+        missing_cases = (
+            (
+                "only-in-backtick-fence",
+                "## Unreleased\n\n"
+                "```markdown\n"
+                "## 26.11.22.1 — 2026-11-22\n\n- Fenced only.\n"
+                "```\n",
+            ),
+            (
+                "only-in-tilde-fence",
+                "## Unreleased\n\n"
+                "~~~~markdown\n"
+                "## 26.11.22.1 — 2026-11-22\n\n- Tilde fenced only.\n"
+                "~~~~\n",
+            ),
+            (
+                "only-in-multiline-comment",
+                "## Unreleased\n\n"
+                "<!--\n"
+                "## 26.11.22.1 — 2026-11-22\n\n- Commented only.\n"
+                "-->\n",
+            ),
+        )
+        for name, changelog in missing_cases:
+            with self.subTest(missing=name):
+                (self.root / "CHANGELOG.md").write_text(changelog)
+                result = run_extract()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("has no section", result.stderr)
+
+        # A section containing only a multiline HTML comment with a fake heading is still empty.
+        (self.root / "CHANGELOG.md").write_text(
+            "## 26.11.22.1 — 2026-11-22\n\n"
+            "<!--\n"
+            "## 26.11.21.1 — 2026-11-21\n"
+            "- Hidden bullet.\n"
+            "-->\n\n"
+            "## 26.11.21.1 — 2026-11-21\n\n- Older note.\n"
+        )
+        result = run_extract()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("empty", result.stderr)
+
+        # Real duplicate headings outside fences/comments are still rejected.
+        (self.root / "CHANGELOG.md").write_text(
+            "## 26.11.22.1 — 2026-11-22\n\n- First.\n\n"
+            "## 26.11.22.1 — 2026-11-22\n\n- Second.\n"
+        )
+        result = run_extract()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("duplicate sections", result.stderr)
 
     def test_build_release_artifacts_rejects_bad_changelog_before_touching_artifacts(self):
         self.git("init", "-q")

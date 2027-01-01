@@ -87,16 +87,43 @@ seconds = int(sys.argv[1])
 label = sys.argv[2]
 command = sys.argv[3:]
 
-try:
-    process = subprocess.Popen(command, start_new_session=True)
-except OSError as error:
-    print(f"Could not run {label}: {error}", file=sys.stderr)
-    sys.exit(127)
+HANDLED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+pending_signal = None
+in_wait = False
+process = None
+
+
+class _SignalInterrupt(BaseException):
+    def __init__(self, signum):
+        self.signum = signum
+
+
+def handle_signal(signum, _frame):
+    global pending_signal
+    if pending_signal is None:
+        pending_signal = signum
+    if in_wait:
+        raise _SignalInterrupt(signum)
+
+
+def ignore_termination_signals():
+    for sig in HANDLED_SIGNALS:
+        signal.signal(sig, signal.SIG_IGN)
+
 
 def terminate_group():
+    ignore_termination_signals()
+    if process is None:
+        return
     try:
         os.killpg(process.pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError):
+    except ProcessLookupError:
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        return
+    except PermissionError:
         pass
     deadline = time.monotonic() + 2
     while process.poll() is None and time.monotonic() < deadline:
@@ -109,18 +136,39 @@ def terminate_group():
         process.wait(timeout=2)
     except subprocess.TimeoutExpired:
         pass
+    kill_deadline = time.monotonic() + 1
+    while time.monotonic() < kill_deadline:
+        try:
+            os.killpg(process.pid, 0)
+        except (ProcessLookupError, PermissionError):
+            break
+        time.sleep(0.02)
 
-def handle_signal(signum, _frame):
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    terminate_group()
-    sys.exit(128 + signum)
 
-signal.signal(signal.SIGTERM, handle_signal)
-signal.signal(signal.SIGHUP, handle_signal)
+for sig in HANDLED_SIGNALS:
+    signal.signal(sig, handle_signal)
+
+if pending_signal is not None:
+    sys.exit(128 + pending_signal)
 
 try:
-    status = process.wait(timeout=seconds)
+    process = subprocess.Popen(command, start_new_session=True)
+except OSError as error:
+    print(f"Could not run {label}: {error}", file=sys.stderr)
+    sys.exit(127)
+
+if pending_signal is not None:
+    terminate_group()
+    sys.exit(128 + pending_signal)
+
+try:
+    try:
+        in_wait = True
+        if pending_signal is not None:
+            raise _SignalInterrupt(pending_signal)
+        status = process.wait(timeout=seconds)
+    finally:
+        in_wait = False
 except subprocess.TimeoutExpired:
     terminate_group()
     print(
@@ -129,9 +177,13 @@ except subprocess.TimeoutExpired:
         file=sys.stderr,
     )
     sys.exit(124)
-except KeyboardInterrupt:
+except _SignalInterrupt as interrupted:
     terminate_group()
-    sys.exit(130)
+    sys.exit(128 + interrupted.signum)
+
+if pending_signal is not None:
+    terminate_group()
+    sys.exit(128 + pending_signal)
 
 if status < 0:
     sys.exit(128 + (-status))
@@ -287,13 +339,117 @@ extract_release_notes() {
   local heading="## $canonical_version — $release_date"
   local notes
   notes=$(awk -v version="$canonical_version" -v heading="$heading" '
-    BEGIN { prefix = "## " version }
+    function try_open_fence(s,    i, n, spaces, ch, run, rest) {
+      n = length(s)
+      i = 1
+      spaces = 0
+      while (i <= n && substr(s, i, 1) == " ") {
+        spaces++
+        i++
+      }
+      if (spaces > 3 || i > n) return 0
+      ch = substr(s, i, 1)
+      if (ch != "`" && ch != "~") return 0
+      run = 0
+      while (i <= n && substr(s, i, 1) == ch) {
+        run++
+        i++
+      }
+      if (run < 3) return 0
+      rest = substr(s, i)
+      if (ch == "`" && index(rest, "`") > 0) return 0
+      fence_char = ch
+      fence_len = run
+      return 1
+    }
+    function is_closing_fence(s, ch, min_len,    i, n, spaces, run, c) {
+      n = length(s)
+      i = 1
+      spaces = 0
+      while (i <= n && substr(s, i, 1) == " ") {
+        spaces++
+        i++
+      }
+      if (spaces > 3) return 0
+      run = 0
+      while (i <= n && substr(s, i, 1) == ch) {
+        run++
+        i++
+      }
+      if (run < min_len) return 0
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (c != " " && c != "\t") return 0
+        i++
+      }
+      return 1
+    }
+    function strip_comments(line,    visible, close_idx, open_idx) {
+      visible = ""
+      while (length(line) > 0) {
+        if (in_comment) {
+          close_idx = index(line, "-->")
+          if (close_idx == 0) {
+            line = ""
+          } else {
+            line = substr(line, close_idx + 3)
+            in_comment = 0
+          }
+        } else {
+          open_idx = index(line, "<!--")
+          if (open_idx == 0) {
+            visible = visible line
+            line = ""
+          } else {
+            visible = visible substr(line, 1, open_idx - 1)
+            line = substr(line, open_idx + 4)
+            in_comment = 1
+          }
+        }
+      }
+      return visible
+    }
+    BEGIN {
+      prefix = "## " version
+      in_fence = 0
+      fence_char = ""
+      fence_len = 0
+      in_comment = 0
+    }
     {
       lines[NR] = $0
-      if (substr($0, 1, length(prefix)) == prefix &&
-          (length($0) == length(prefix) || substr($0, length(prefix) + 1, 1) == " ")) {
-        count++
-        if (count == 1) start = NR
+      is_h2[NR] = 0
+      is_substantive[NR] = 0
+      if (in_fence) {
+        is_substantive[NR] = 1
+        if (is_closing_fence($0, fence_char, fence_len)) {
+          in_fence = 0
+          fence_char = ""
+          fence_len = 0
+        }
+      } else if (in_comment) {
+        visible = strip_comments($0)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", visible)
+        if (visible != "" && visible !~ /^###+([[:space:]]|$)/) {
+          is_substantive[NR] = 1
+        }
+      } else if (try_open_fence($0)) {
+        in_fence = 1
+        is_substantive[NR] = 1
+      } else {
+        if ($0 ~ /^## /) {
+          is_h2[NR] = 1
+          if (substr($0, 1, length(prefix)) == prefix &&
+              (length($0) == length(prefix) || substr($0, length(prefix) + 1, 1) == " ")) {
+            count++
+            if (count == 1) start = NR
+          }
+        }
+        visible = strip_comments($0)
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", visible)
+        if (visible != "" && visible !~ /^###+([[:space:]]|$)/) {
+          is_substantive[NR] = 1
+        }
       }
     }
     END {
@@ -309,36 +465,11 @@ extract_release_notes() {
         printf "CHANGELOG.md has no section '\''%s'\''\n", heading > "/dev/stderr"
         exit 1
       }
-      in_comment = 0
       has_content = 0
       for (i = start + 1; i <= NR; i++) {
-        if (lines[i] ~ /^## /) break
+        if (is_h2[i]) break
         print lines[i]
-        line = lines[i]
-        visible = ""
-        while (length(line) > 0) {
-          if (in_comment) {
-            close_idx = index(line, "-->")
-            if (close_idx == 0) {
-              line = ""
-            } else {
-              line = substr(line, close_idx + 3)
-              in_comment = 0
-            }
-          } else {
-            open_idx = index(line, "<!--")
-            if (open_idx == 0) {
-              visible = visible line
-              line = ""
-            } else {
-              visible = visible substr(line, 1, open_idx - 1)
-              line = substr(line, open_idx + 4)
-              in_comment = 1
-            }
-          }
-        }
-        gsub(/^[[:space:]]+|[[:space:]]+$/, "", visible)
-        if (visible != "" && visible !~ /^###+([[:space:]]|$)/) {
+        if (is_substantive[i]) {
           has_content = 1
         }
       }
