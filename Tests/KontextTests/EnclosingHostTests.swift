@@ -312,7 +312,6 @@ final class EnclosingHostTests: XCTestCase {
 
         let fileVectors: [(name: String, data: Data)] = [
             ("empty plist", Data()),
-            ("oversized plist", Data(repeating: 0x20, count: 1_048_577)),
             ("missing CFBundleIdentifier", missingIdentifierPlist),
             ("non-string CFBundleIdentifier", nonStringIdentifierPlist),
             ("array root plist", arrayPlist)
@@ -346,6 +345,48 @@ final class EnclosingHostTests: XCTestCase {
             EnclosingHost.hostAppURL(forExtensionBundleAt: extensionURL),
             "Expected directory Info.plist to be rejected"
         )
+    }
+
+    func testEnforcesMaxInfoPlistByteCount() throws {
+        let maxInfoPlistByteCount = 1_048_576
+        let basePlist = try PropertyListSerialization.data(
+            fromPropertyList: [
+                "CFBundleIdentifier": KontextConstants.appBundleIdentifier,
+                "CFBundlePackageType": "APPL"
+            ],
+            format: .xml,
+            options: 0
+        )
+        XCTAssertLessThan(basePlist.count, maxInfoPlistByteCount)
+
+        let exactLimitPlist = basePlist + Data(repeating: 0x20, count: maxInfoPlistByteCount - basePlist.count)
+        let oversizedPlist = exactLimitPlist + Data([0x20])
+
+        XCTAssertEqual(exactLimitPlist.count, maxInfoPlistByteCount)
+        XCTAssertEqual(oversizedPlist.count, maxInfoPlistByteCount + 1)
+
+        let parsedOversized = try PropertyListSerialization.propertyList(
+            from: oversizedPlist,
+            options: [],
+            format: nil
+        ) as? [String: Any]
+        XCTAssertEqual(parsedOversized?["CFBundleIdentifier"] as? String, KontextConstants.appBundleIdentifier)
+
+        let root = try makeTempDirectory(prefix: "EnclosingHostPlistSizeLimit")
+        let (appURL, extensionURL) = try makeHostBundle(
+            in: root,
+            appName: "Kontext.app",
+            bundleIdentifier: nil
+        )
+        let infoPlistURL = appURL.appending(path: "Contents/Info.plist", directoryHint: .notDirectory)
+
+        try exactLimitPlist.write(to: infoPlistURL)
+        let resolvedAtLimit = EnclosingHost.hostAppURL(forExtensionBundleAt: extensionURL)
+        XCTAssertEqual(resolvedAtLimit?.isFileURL, true)
+        XCTAssertEqual(resolvedAtLimit?.path, appURL.path)
+
+        try oversizedPlist.write(to: infoPlistURL)
+        XCTAssertNil(EnclosingHost.hostAppURL(forExtensionBundleAt: extensionURL))
     }
 
     func testRejectsSymlinkedComponents() throws {
