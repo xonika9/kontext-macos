@@ -70,6 +70,16 @@ final class EarlyURLInterceptor: NSObject, @unchecked Sendable {
         }
     }
 
+    func removeObserver() {
+        lock.withLock {
+            observer = nil
+        }
+    }
+
+    var hasObserver: Bool {
+        lock.withLock { observer != nil }
+    }
+
     var hasBufferedURLs: Bool {
         lock.withLock { !bufferedURLs.isEmpty }
     }

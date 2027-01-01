@@ -36,6 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var extensionRegistrationTask: Task<Void, Never>?
     private var incomingCommandTasks: [UUID: Task<Void, Never>] = [:]
     private var terminationGraceTimer: Timer?
+    private var terminationWaitTask: Task<Void, Never>?
     private var isTerminating = false
 
     override convenience init() {
@@ -140,6 +141,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func attachIncomingURLHandlers() {
+        guard !isTerminating else {
+            return
+        }
         singleInstanceGate.onActivationRequest = { [weak self] in
             self?.activateFromAnotherInstance()
         }
@@ -157,9 +161,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
+    private func detachIncomingURLHandlers() {
+        singleInstanceGate.onActivationRequest = nil
+        singleInstanceGate.onForwardedURL = nil
+        earlyURLInterceptor.removeObserver()
+    }
+
     /// Lets running commands finish so quitting never leaves a half-copied template behind.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         _ = sender
+        isTerminating = true
         guard terminationGraceTimer == nil else {
             return .terminateLater
         }
@@ -179,7 +190,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         RunLoop.main.add(timer, forMode: .common)
         RunLoop.main.add(timer, forMode: .modalPanel)
 
-        Task { [weak self] in
+        terminationWaitTask = Task { [weak self] in
             await self?.waitForIncomingURLCommands()
             self?.finishDeferredTermination()
         }
@@ -198,6 +209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         timer.invalidate()
         terminationGraceTimer = nil
+        terminationWaitTask = nil
         replyToTermination(true)
     }
 
@@ -206,6 +218,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         cancelUpdaterStartup()
         extensionRegistrationTask?.cancel()
         extensionRegistrationTask = nil
+        terminationGraceTimer?.invalidate()
+        terminationGraceTimer = nil
+        terminationWaitTask?.cancel()
+        terminationWaitTask = nil
+        cancelIncomingCommandTasks()
+        incomingCommandTasks.removeAll()
+        detachIncomingURLHandlers()
         removePopoverObservers()
         popover.performClose(nil)
         statusItem = nil
@@ -593,7 +612,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @discardableResult
     func handleIncomingURL(_ url: URL) -> Task<Void, Never>? {
-        guard ActionURLCodec.isWithinSizeLimit(url),
+        guard !isTerminating,
+              terminationGraceTimer == nil,
+              ActionURLCodec.isWithinSizeLimit(url),
               let token = tokenReader(),
               let command = try? ActionURLCodec.decode(url, expectedToken: token) else {
             return nil
