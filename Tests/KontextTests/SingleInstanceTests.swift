@@ -1253,9 +1253,15 @@ final class DistributedActivationChannelTests: XCTestCase {
             }
         }
 
-        writersGroup.wait()
+        let writersResult = writersGroup.wait(timeout: .now() + 10)
         writersDone.withLock { $0 = true }
-        drainerGroup.wait()
+        let drainerResult = drainerGroup.wait(timeout: .now() + 10)
+
+        XCTAssertEqual(writersResult, .success, "Writers did not finish before timeout")
+        XCTAssertEqual(drainerResult, .success, "Drainer did not finish before timeout")
+        guard writersResult == .success, drainerResult == .success else {
+            return
+        }
 
         XCTAssertNil(writeErrors.value)
         let enqueued = enqueuedRecorder.value
@@ -1269,6 +1275,52 @@ final class DistributedActivationChannelTests: XCTestCase {
             remainingEntries.isEmpty,
             "No .tmp or .url files should remain after final drain, found: \(remainingEntries)"
         )
+    }
+
+    func testDrainRejectsQueueDirectoryWithGroupOrOtherPermissionsUntilTightened() throws {
+        let pendingDirectory = makePendingDirectory()
+        let queue = ForwardedURLQueue(directoryURL: pendingDirectory)
+        let url = URL(string: "kontext://run?action=copyPath&token=abc&target=%2Ftmp%2Fperm-check")!
+        try queue.enqueue(url)
+
+        defer {
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o700],
+                ofItemAtPath: pendingDirectory.path
+            )
+        }
+
+        let entries = try FileManager.default.contentsOfDirectory(
+            at: pendingDirectory,
+            includingPropertiesForKeys: nil
+        )
+        XCTAssertEqual(entries.count, 1)
+        let pendingFile = try XCTUnwrap(entries.first)
+        XCTAssertEqual(try posixPermissions(at: pendingFile), 0o600)
+
+        for insecureMode: mode_t in [0o750, 0o705, 0o755] {
+            try FileManager.default.setAttributes(
+                [.posixPermissions: Int(insecureMode)],
+                ofItemAtPath: pendingDirectory.path
+            )
+            XCTAssertEqual(try posixPermissions(at: pendingDirectory), insecureMode)
+            XCTAssertTrue(
+                queue.drain().isEmpty,
+                "drain() must reject pending-urls/ with mode \(String(insecureMode, radix: 8))"
+            )
+            XCTAssertTrue(
+                FileManager.default.fileExists(atPath: pendingFile.path),
+                "drain() must leave queued .url files untouched when pending-urls/ has mode \(String(insecureMode, radix: 8))"
+            )
+        }
+
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o700],
+            ofItemAtPath: pendingDirectory.path
+        )
+        XCTAssertEqual(try posixPermissions(at: pendingDirectory), 0o700)
+        XCTAssertEqual(queue.drain(), [url])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: pendingFile.path))
     }
 
     func testDrainEnforcesStrict0600PermissionsAndCleansOnlyStaleMatchingTempFiles() throws {
