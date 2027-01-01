@@ -7,6 +7,20 @@ final class EnclosingHostTests: XCTestCase {
         let root = try makeTempDirectory(prefix: "EnclosingHostStandard")
         let (appURL, extensionURL) = try makeHostBundle(in: root, appName: "Kontext.app", bundleIdentifier: KontextConstants.appBundleIdentifier)
         let resolved = EnclosingHost.hostAppURL(forExtensionBundleAt: extensionURL)
+        XCTAssertEqual(resolved?.isFileURL, true)
+        XCTAssertEqual(resolved?.path, appURL.path)
+    }
+
+    func testAcceptsExtensionURLWithTrailingSlashes() throws {
+        let root = try makeTempDirectory(prefix: "EnclosingHostTrailingSlash")
+        let (appURL, extensionURL) = try makeHostBundle(
+            in: root,
+            appName: "Kontext.app",
+            bundleIdentifier: KontextConstants.appBundleIdentifier
+        )
+        let trailingSlashURL = URL(fileURLWithPath: extensionURL.path + "///", isDirectory: true)
+        let resolved = EnclosingHost.hostAppURL(forExtensionBundleAt: trailingSlashURL)
+        XCTAssertEqual(resolved?.isFileURL, true)
         XCTAssertEqual(resolved?.path, appURL.path)
     }
 
@@ -27,7 +41,167 @@ final class EnclosingHostTests: XCTestCase {
         let root = try makeTempDirectory(prefix: "EnclosingHostRenamed")
         let (appURL, extensionURL) = try makeHostBundle(in: root, appName: "Kontext Beta.app", bundleIdentifier: KontextConstants.appBundleIdentifier)
         let resolved = EnclosingHost.hostAppURL(forExtensionBundleAt: extensionURL)
+        XCTAssertEqual(resolved?.isFileURL, true)
         XCTAssertEqual(resolved?.path, appURL.path)
+    }
+
+    func testRejectsNonFileURLs() throws {
+        let root = try makeTempDirectory(prefix: "EnclosingHostNonFile")
+        let (_, extensionURL) = try makeHostBundle(
+            in: root,
+            appName: "Kontext.app",
+            bundleIdentifier: KontextConstants.appBundleIdentifier
+        )
+
+        var httpsComponents = URLComponents()
+        httpsComponents.scheme = "https"
+        httpsComponents.host = "example.com"
+        httpsComponents.path = extensionURL.path
+
+        var ftpComponents = URLComponents()
+        ftpComponents.scheme = "ftp"
+        ftpComponents.host = "example.com"
+        ftpComponents.path = extensionURL.path
+
+        let vectors: [(name: String, url: URL)] = [
+            ("https URL with valid bundle path", try XCTUnwrap(httpsComponents.url)),
+            ("kontext scheme URL", try XCTUnwrap(URL(string: "kontext://run?action=copy&target=%2Ftmp%2Ffile"))),
+            ("ftp URL with valid bundle path", try XCTUnwrap(ftpComponents.url))
+        ]
+
+        for vector in vectors {
+            XCTAssertFalse(vector.url.isFileURL, "Precondition failed for \(vector.name): expected non-file URL")
+            XCTAssertNil(
+                EnclosingHost.hostAppURL(forExtensionBundleAt: vector.url),
+                "Expected \(vector.name) to be rejected"
+            )
+        }
+    }
+
+    func testRejectsDotAndDotDotPathComponents() throws {
+        let root = try makeTempDirectory(prefix: "EnclosingHostTraversal")
+        let (_, extensionURL) = try makeHostBundle(
+            in: root,
+            appName: "Kontext.app",
+            bundleIdentifier: KontextConstants.appBundleIdentifier
+        )
+        let subURL = root.appending(path: "sub", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: subURL, withIntermediateDirectories: true)
+
+        let rootPath = root.path
+        let extensionPath = extensionURL.path
+
+        let encodedSubPath = try XCTUnwrap(subURL.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed))
+        var encodedDotDotComponents = URLComponents()
+        encodedDotDotComponents.scheme = "file"
+        encodedDotDotComponents.percentEncodedPath = encodedSubPath
+            + "/%2e%2e/Kontext.app/Contents/PlugIns/KontextFinderSync.appex"
+
+        let encodedPlugInsPath = try XCTUnwrap(
+            root.appending(path: "Kontext.app/Contents/PlugIns", directoryHint: .isDirectory).path
+                .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
+        )
+        var encodedDotComponents = URLComponents()
+        encodedDotComponents.scheme = "file"
+        encodedDotComponents.percentEncodedPath = encodedPlugInsPath
+            + "/%2e/KontextFinderSync.appex"
+
+        let vectors: [(name: String, url: URL, forbiddenComponent: String, resolvesToExtension: Bool)] = [
+            (
+                "dot before app bundle",
+                URL(fileURLWithPath: "\(rootPath)/./Kontext.app/Contents/PlugIns/KontextFinderSync.appex", isDirectory: true),
+                ".",
+                true
+            ),
+            (
+                "dot before extension bundle",
+                URL(fileURLWithPath: "\(rootPath)/Kontext.app/Contents/PlugIns/./KontextFinderSync.appex", isDirectory: true),
+                ".",
+                true
+            ),
+            (
+                "trailing dot component",
+                URL(fileURLWithPath: "\(extensionPath)/.", isDirectory: true),
+                ".",
+                true
+            ),
+            (
+                "dot-dot before app bundle",
+                URL(fileURLWithPath: "\(rootPath)/sub/../Kontext.app/Contents/PlugIns/KontextFinderSync.appex", isDirectory: true),
+                "..",
+                true
+            ),
+            (
+                "dot-dot after extension bundle",
+                URL(fileURLWithPath: "\(extensionPath)/../KontextFinderSync.appex", isDirectory: true),
+                "..",
+                true
+            ),
+            (
+                "trailing dot-dot component",
+                URL(fileURLWithPath: "\(extensionPath)/..", isDirectory: true),
+                "..",
+                false
+            ),
+            (
+                "percent-encoded dot-dot component",
+                try XCTUnwrap(encodedDotDotComponents.url),
+                "..",
+                true
+            ),
+            (
+                "percent-encoded dot component",
+                try XCTUnwrap(encodedDotComponents.url),
+                ".",
+                true
+            )
+        ]
+
+        for vector in vectors {
+            XCTAssertTrue(vector.url.isFileURL, "Precondition failed for \(vector.name): expected file URL")
+            XCTAssertTrue(vector.url.path.hasPrefix("/"), "Precondition failed for \(vector.name): expected absolute path")
+            XCTAssertTrue(
+                vector.url.pathComponents.contains(vector.forbiddenComponent),
+                "Precondition failed for \(vector.name): expected pathComponents to contain '\(vector.forbiddenComponent)', got \(vector.url.pathComponents)"
+            )
+            if vector.resolvesToExtension {
+                XCTAssertEqual(
+                    vector.url.standardizedFileURL.path,
+                    extensionURL.path,
+                    "Precondition failed for \(vector.name): expected path to resolve to real extension bundle"
+                )
+            }
+            XCTAssertNil(
+                EnclosingHost.hostAppURL(forExtensionBundleAt: vector.url),
+                "Expected \(vector.name) to be rejected"
+            )
+        }
+    }
+
+    func testRejectsRelativeAndMalformedFileURLs() throws {
+        let relativeURL = try XCTUnwrap(URL(string: "file:Kontext.app/Contents/PlugIns/KontextFinderSync.appex"))
+        XCTAssertTrue(relativeURL.isFileURL)
+        XCTAssertFalse(relativeURL.path.hasPrefix("/"))
+        XCTAssertNil(EnclosingHost.hostAppURL(forExtensionBundleAt: relativeURL))
+
+        let relativeTraversalURL = try XCTUnwrap(URL(string: "file:../Kontext.app/Contents/PlugIns/KontextFinderSync.appex"))
+        XCTAssertTrue(relativeTraversalURL.isFileURL)
+        XCTAssertFalse(relativeTraversalURL.path.hasPrefix("/"))
+        XCTAssertNil(EnclosingHost.hostAppURL(forExtensionBundleAt: relativeTraversalURL))
+
+        let hostOnlyURL = try XCTUnwrap(URL(string: "file://localhost"))
+        XCTAssertTrue(hostOnlyURL.isFileURL)
+        XCTAssertNil(EnclosingHost.hostAppURL(forExtensionBundleAt: hostOnlyURL))
+
+        let rootURL = URL(fileURLWithPath: "/", isDirectory: true)
+        XCTAssertNil(EnclosingHost.hostAppURL(forExtensionBundleAt: rootURL))
+
+        let root = try makeTempDirectory(prefix: "EnclosingHostMissing")
+        let missingExtensionURL = root.appending(
+            path: "Missing.app/Contents/PlugIns/KontextFinderSync.appex",
+            directoryHint: .isDirectory
+        )
+        XCTAssertNil(EnclosingHost.hostAppURL(forExtensionBundleAt: missingExtensionURL))
     }
 
     func testRejectsWrongNestingStructure() throws {
@@ -50,6 +224,52 @@ final class EnclosingHostTests: XCTestCase {
         let nonAppexURL = plugInsURL.appendingPathComponent("KontextFinderSync.bundle", isDirectory: true)
         try FileManager.default.createDirectory(at: nonAppexURL, withIntermediateDirectories: true)
         XCTAssertNil(EnclosingHost.hostAppURL(forExtensionBundleAt: nonAppexURL))
+    }
+
+    func testRejectsInvalidBundleNamesAndContentsDirectory() throws {
+        let vectors: [(name: String, appName: String, contentsName: String, extensionName: String)] = [
+            ("wrong Contents directory", "Kontext.app", "Resources", "KontextFinderSync.appex"),
+            ("non-.app host bundle", "Kontext.bundle", "Contents", "KontextFinderSync.appex"),
+            ("bare .app host name", ".app", "Contents", "KontextFinderSync.appex"),
+            ("bare .appex extension name", "Kontext.app", "Contents", ".appex")
+        ]
+
+        for vector in vectors {
+            let root = try makeTempDirectory(prefix: "EnclosingHostNames")
+            let contentsURL = root
+                .appending(path: vector.appName, directoryHint: .isDirectory)
+                .appending(path: vector.contentsName, directoryHint: .isDirectory)
+            let extensionURL = contentsURL
+                .appending(path: "PlugIns", directoryHint: .isDirectory)
+                .appending(path: vector.extensionName, directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: extensionURL, withIntermediateDirectories: true)
+            try writeInfoPlist(in: contentsURL, bundleIdentifier: KontextConstants.appBundleIdentifier)
+
+            XCTAssertNil(
+                EnclosingHost.hostAppURL(forExtensionBundleAt: extensionURL),
+                "Expected \(vector.name) to be rejected"
+            )
+        }
+    }
+
+    func testRejectsNonDirectoryBundleComponents() throws {
+        let fileAsExtensionRoot = try makeTempDirectory(prefix: "EnclosingHostFileExt")
+        let appContentsURL = fileAsExtensionRoot.appending(path: "Kontext.app/Contents", directoryHint: .isDirectory)
+        let plugInsURL = appContentsURL.appending(path: "PlugIns", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: plugInsURL, withIntermediateDirectories: true)
+        try writeInfoPlist(in: appContentsURL, bundleIdentifier: KontextConstants.appBundleIdentifier)
+        let fileExtensionURL = plugInsURL.appending(path: "KontextFinderSync.appex", directoryHint: .isDirectory)
+        try Data("not-a-directory".utf8).write(to: fileExtensionURL)
+        XCTAssertNil(EnclosingHost.hostAppURL(forExtensionBundleAt: fileExtensionURL))
+
+        let fileAsPlugInsRoot = try makeTempDirectory(prefix: "EnclosingHostFilePlugIns")
+        let contentsURL = fileAsPlugInsRoot.appending(path: "Kontext.app/Contents", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: contentsURL, withIntermediateDirectories: true)
+        try writeInfoPlist(in: contentsURL, bundleIdentifier: KontextConstants.appBundleIdentifier)
+        let filePlugInsURL = contentsURL.appending(path: "PlugIns", directoryHint: .notDirectory)
+        try Data("not-a-directory".utf8).write(to: filePlugInsURL)
+        let nestedURL = filePlugInsURL.appending(path: "KontextFinderSync.appex", directoryHint: .isDirectory)
+        XCTAssertNil(EnclosingHost.hostAppURL(forExtensionBundleAt: nestedURL))
     }
 
     func testRejectsForeignBundleIdentifier() throws {
@@ -79,6 +299,53 @@ final class EnclosingHostTests: XCTestCase {
         try Data("not-a-plist".utf8).write(to: infoPlistURL)
 
         XCTAssertNil(EnclosingHost.hostAppURL(forExtensionBundleAt: extensionURL))
+    }
+
+    func testRejectsInvalidInfoPlistVariants() throws {
+        let nonStringIdentifierPlist = try encodePlist(["CFBundleIdentifier": 123])
+        let missingIdentifierPlist = try encodePlist(["CFBundlePackageType": "APPL"])
+        let arrayPlist = try PropertyListSerialization.data(
+            fromPropertyList: [KontextConstants.appBundleIdentifier],
+            format: .xml,
+            options: 0
+        )
+
+        let fileVectors: [(name: String, data: Data)] = [
+            ("empty plist", Data()),
+            ("oversized plist", Data(repeating: 0x20, count: 1_048_577)),
+            ("missing CFBundleIdentifier", missingIdentifierPlist),
+            ("non-string CFBundleIdentifier", nonStringIdentifierPlist),
+            ("array root plist", arrayPlist)
+        ]
+
+        for vector in fileVectors {
+            let root = try makeTempDirectory(prefix: "EnclosingHostPlistVariant")
+            let (appURL, extensionURL) = try makeHostBundle(
+                in: root,
+                appName: "Kontext.app",
+                bundleIdentifier: nil
+            )
+            let infoPlistURL = appURL.appending(path: "Contents/Info.plist", directoryHint: .notDirectory)
+            try vector.data.write(to: infoPlistURL)
+
+            XCTAssertNil(
+                EnclosingHost.hostAppURL(forExtensionBundleAt: extensionURL),
+                "Expected \(vector.name) to be rejected"
+            )
+        }
+
+        let dirRoot = try makeTempDirectory(prefix: "EnclosingHostPlistDir")
+        let (appURL, extensionURL) = try makeHostBundle(
+            in: dirRoot,
+            appName: "Kontext.app",
+            bundleIdentifier: nil
+        )
+        let dirInfoPlistURL = appURL.appending(path: "Contents/Info.plist", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: dirInfoPlistURL, withIntermediateDirectories: true)
+        XCTAssertNil(
+            EnclosingHost.hostAppURL(forExtensionBundleAt: extensionURL),
+            "Expected directory Info.plist to be rejected"
+        )
     }
 
     func testRejectsSymlinkedComponents() throws {
