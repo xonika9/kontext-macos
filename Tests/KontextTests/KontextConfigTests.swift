@@ -110,6 +110,36 @@ final class KontextConfigTests: XCTestCase {
         XCTAssertEqual(KontextConfigStore(fileURL: missingURL).loadCached(), .default)
     }
 
+    func testDeletingConfigResetsWarmCacheToDefaultAndReloadsWhenRecreated() throws {
+        let directory = try makeTempDirectory()
+        let fileURL = directory.appendingPathComponent("config.json")
+        let store = KontextConfigStore(fileURL: fileURL)
+
+        let first = KontextConfig(actions: [
+            ActionEntry(id: .openInVSCode, isEnabled: false),
+            ActionEntry(id: .copyPath, isEnabled: true),
+            ActionEntry(id: .createFile, isEnabled: true)
+        ])
+        try store.save(first)
+        XCTAssertEqual(store.loadCached(), first)
+
+        try FileManager.default.removeItem(at: fileURL)
+        XCTAssertEqual(store.loadCached(), .default)
+
+        // Confirm the warm cache was cleared (a subsequent corrupt file does not resurrect the deleted config).
+        try Data("{ not valid json".utf8).write(to: fileURL)
+        XCTAssertEqual(store.loadCached(), .default)
+
+        // Recreating the file loads the fresh config without needing manual invalidation.
+        let second = KontextConfig(actions: [
+            ActionEntry(id: .createFile, isEnabled: true),
+            ActionEntry(id: .openInVSCode, isEnabled: true),
+            ActionEntry(id: .copyPath, isEnabled: false)
+        ])
+        try KontextConfigStore(fileURL: fileURL).save(second)
+        XCTAssertEqual(store.loadCached(), second)
+    }
+
     func testSaveCreatesLeafSupportDirectoryWith0700And0600ConfigWithoutChangingParentPermissions() throws {
         let root = try makeTempDirectory()
         let parent = root.appendingPathComponent("Parent", isDirectory: true)

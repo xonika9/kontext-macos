@@ -181,7 +181,8 @@ public final class KontextConfigStore: @unchecked Sendable {
     }
 
     /// Loads the config, reusing the cache when `(mtime, size, inode)` is unchanged.
-    /// Transient read/parse failures retain the last valid cached config; a cold failure returns `.default`.
+    /// Deleting the config file clears the cache and returns `.default`; other read/parse
+    /// failures retain the last valid cached config, and a cold failure returns `.default`.
     public func loadCached() -> KontextConfig {
         lock.withLock {
             do {
@@ -199,6 +200,10 @@ public final class KontextConfigStore: @unchecked Sendable {
                 cachedConfig = decoded
                 cachedStamp = currentStamp
                 return decoded
+            } catch KontextConfigStoreError.openFailed(ENOENT) {
+                cachedConfig = nil
+                cachedStamp = nil
+                return .default
             } catch {
                 return cachedConfig ?? .default
             }

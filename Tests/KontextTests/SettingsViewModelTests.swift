@@ -202,6 +202,38 @@ final class SettingsViewModelTests: XCTestCase {
         XCTAssertEqual(fixture.notifications.postCount, 1)
     }
 
+    func testNewerSchemaVersionRecoversWhenConfigFileIsDeleted() throws {
+        let fixture = try makeFixture()
+        let v2JSON = #"{"schemaVersion":2,"unknownFutureFlag":"preserve-me","actions":[{"id":"openInVSCode","isEnabled":true},{"id":"copyPath","isEnabled":false},{"id":"createFile","isEnabled":true}]}"#
+        let v2Data = Data(v2JSON.utf8)
+        try v2Data.write(to: fixture.configURL)
+
+        let model = fixture.makeModel()
+        let initialActions = model.actions
+        XCTAssertEqual(initialActions.map(\.id), [.openInVSCode, .copyPath, .createFile])
+        XCTAssertNotNil(model.configErrorMessage)
+        XCTAssertEqual(fixture.notifications.postCount, 0)
+
+        model.setEnabled(false, for: .createFile)
+        XCTAssertEqual(try Data(contentsOf: fixture.configURL), v2Data)
+        XCTAssertEqual(model.actions, initialActions)
+        XCTAssertEqual(fixture.notifications.postCount, 0)
+        XCTAssertNotNil(model.configErrorMessage)
+
+        try FileManager.default.removeItem(at: fixture.configURL)
+        model.refresh()
+
+        XCTAssertNil(model.configErrorMessage)
+        XCTAssertEqual(model.actions, KontextConfig.default.actions)
+        XCTAssertEqual(fixture.notifications.postCount, 0)
+
+        model.setEnabled(true, for: .createFile)
+        XCTAssertNil(model.configErrorMessage)
+        XCTAssertTrue(model.isEnabled(.createFile))
+        XCTAssertEqual(try fixture.configStore.load().actions, model.actions)
+        XCTAssertEqual(fixture.notifications.postCount, 1)
+    }
+
     func testExternalUpgradeToNewerSchemaAfterInitBlocksSaveWithoutOverwriting() throws {
         let fixture = try makeFixture()
         let model = fixture.makeModel()
