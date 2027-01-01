@@ -74,6 +74,127 @@ final class FinderSyncSafetyTests: XCTestCase {
         )
     }
 
+    func testFinderSyncCopiesCachedVSCodeIconOnlyUnderStateLock() throws {
+        let code = try finderSyncCode()
+        guard let methodBody = extractFunctionBody(named: "vsCodeMenuImage", from: code) else {
+            return XCTFail("Expected vsCodeMenuImage(for:) in FinderSync.swift")
+        }
+
+        let lockBlocks = extractStateLockBlocks(from: methodBody)
+        XCTAssertEqual(
+            lockBlocks.count,
+            2,
+            "vsCodeMenuImage(for:) must synchronize both the cache-hit and cache-store paths with stateLock"
+        )
+        XCTAssertTrue(
+            lockBlocks.allSatisfy { $0.contains(".copy()") },
+            "NSImage.copy() on cachedVSCodeIcon must run while holding stateLock on both cache-hit and cache-store paths"
+        )
+
+        var outsideLocks = methodBody
+        for block in lockBlocks {
+            outsideLocks = outsideLocks.replacingOccurrences(of: block, with: "")
+        }
+        XCTAssertFalse(
+            outsideLocks.contains("cachedVSCodeIcon"),
+            "cachedVSCodeIcon must not be accessed outside stateLock.withLock"
+        )
+        XCTAssertFalse(
+            outsideLocks.contains("resized.copy()"),
+            "Stored resized icon must be copied inside stateLock.withLock before releasing the lock"
+        )
+        XCTAssertFalse(
+            outsideLocks.contains("cached.copy()"),
+            "Cached icon must be copied inside stateLock.withLock before releasing the lock"
+        )
+    }
+
+    func testFinderSyncReusesStoredIPCTokenStoreAndVSCodeDiscoveryCache() throws {
+        let code = try finderSyncCode()
+
+        let tokenStoreInstantiations = code.matches(of: /IPCTokenStore\(\)/)
+        XCTAssertEqual(
+            tokenStoreInstantiations.count,
+            1,
+            "FinderSync must reuse a single stored IPCTokenStore instance instead of allocating one per action click"
+        )
+        XCTAssertTrue(
+            code.contains(/private\s+let\s+\w+\s*=\s*IPCTokenStore\(\)/),
+            "IPCTokenStore must be stored as a property on KontextFinderSync"
+        )
+        XCTAssertFalse(
+            code.contains("IPCTokenStore().readToken()"),
+            "Action handlers must read tokens from the stored tokenStore property"
+        )
+
+        XCTAssertTrue(
+            code.contains(/private\s+let\s+\w+\s*=\s*VSCodeDiscoveryCache\(\)/),
+            "FinderSync must reuse a stored VSCodeDiscoveryCache instance"
+        )
+        XCTAssertFalse(
+            code.contains("VSCodeDiscovery().locateApplication()"),
+            "FinderSync menu(for:) must use the cached VSCodeDiscoveryCache instead of uncached per-click discovery"
+        )
+        if let invalidateBody = extractFunctionBody(named: "invalidateCachedState", from: code) {
+            XCTAssertTrue(
+                invalidateBody.contains("vsCodeDiscoveryCache.invalidate()"),
+                "invalidateCachedState() must invalidate vsCodeDiscoveryCache"
+            )
+        } else {
+            XCTFail("Expected invalidateCachedState() in FinderSync.swift")
+        }
+    }
+
+    private func extractFunctionBody(named name: String, from code: String) -> String? {
+        guard let nameRange = code.range(of: "func \(name)("),
+              let openBrace = code[nameRange.upperBound...].firstIndex(of: "{") else {
+            return nil
+        }
+        var depth = 0
+        var index = openBrace
+        while index < code.endIndex {
+            let char = code[index]
+            if char == "{" {
+                depth += 1
+            } else if char == "}" {
+                depth -= 1
+                if depth == 0 {
+                    return String(code[openBrace...index])
+                }
+            }
+            index = code.index(after: index)
+        }
+        return nil
+    }
+
+    private func extractStateLockBlocks(from code: String) -> [String] {
+        var blocks: [String] = []
+        var searchStart = code.startIndex
+        while let matchRange = code.range(of: "stateLock.withLock", range: searchStart..<code.endIndex),
+              let openBrace = code[matchRange.upperBound...].firstIndex(of: "{") {
+            var depth = 0
+            var index = openBrace
+            while index < code.endIndex {
+                let char = code[index]
+                if char == "{" {
+                    depth += 1
+                } else if char == "}" {
+                    depth -= 1
+                    if depth == 0 {
+                        blocks.append(String(code[matchRange.lowerBound...index]))
+                        searchStart = code.index(after: index)
+                        break
+                    }
+                }
+                index = code.index(after: index)
+            }
+            if depth != 0 {
+                break
+            }
+        }
+        return blocks
+    }
+
     private func finderSyncCode() throws -> String {
         let sourceURL = repositoryRoot.appendingPathComponent("Sources/KontextFinderSync/FinderSync.swift")
         return try String(contentsOf: sourceURL, encoding: .utf8)

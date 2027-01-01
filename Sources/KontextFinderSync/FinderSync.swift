@@ -14,7 +14,9 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
     private let stateLock = NSLock()
     private let configStore = KontextConfigStore()
     private let templateCache = TemplateCache()
+    private let vsCodeDiscoveryCache = VSCodeDiscoveryCache()
     private let menuContextStore = FinderMenuContextStore()
+    private let tokenStore = IPCTokenStore()
     private var cachedVSCodeIconPath: String?
     private var cachedVSCodeIcon: NSImage?
     private var configObserver: NSObjectProtocol?
@@ -41,6 +43,7 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
     private func invalidateCachedState() {
         configStore.invalidateCacheStamp()
         templateCache.invalidate()
+        vsCodeDiscoveryCache.invalidate()
         stateLock.withLock {
             cachedVSCodeIconPath = nil
             cachedVSCodeIcon = nil
@@ -78,7 +81,7 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
         let openInVSCodeEnabled = config.actions.contains { entry in
             entry.id == .openInVSCode && entry.isEnabled
         }
-        let vsCodeAppURL = openInVSCodeEnabled ? VSCodeDiscovery().locateApplication() : nil
+        let vsCodeAppURL = openInVSCodeEnabled ? vsCodeDiscoveryCache.locateApplication() : nil
 
         let visibleActions = FinderMenuActions.visibleActions(
             config: config,
@@ -171,7 +174,7 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
             return
         }
         let targets = currentTargets(for: context.menuKind)
-        guard !targets.isEmpty, let token = IPCTokenStore().readToken() else {
+        guard !targets.isEmpty, let token = tokenStore.readToken() else {
             return
         }
         let command = KontextCommand(
@@ -195,7 +198,7 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
             menuKind: context.menuKind,
             selectedItemURLs: controller.selectedItemURLs() ?? [],
             targetedURL: controller.targetedURL()
-        ), let token = IPCTokenStore().readToken() else {
+        ), let token = tokenStore.readToken() else {
             return
         }
         let command = KontextCommand(
@@ -251,20 +254,23 @@ final class KontextFinderSync: FIFinderSync, @unchecked Sendable {
 
     private func vsCodeMenuImage(for appURL: URL) -> NSImage {
         let path = appURL.path
-        if let cached = stateLock.withLock({
-            cachedVSCodeIconPath == path ? cachedVSCodeIcon : nil
-        }) {
+        if let cachedCopy = stateLock.withLock({ () -> NSImage? in
+            guard cachedVSCodeIconPath == path, let cached = cachedVSCodeIcon else {
+                return nil
+            }
             return (cached.copy() as? NSImage) ?? cached
+        }) {
+            return cachedCopy
         }
 
         let appIcon = NSWorkspace.shared.icon(forFile: path)
         let resized = (appIcon.copy() as? NSImage) ?? appIcon
         resized.size = NSSize(width: 16, height: 16)
-        stateLock.withLock {
+        return stateLock.withLock {
             cachedVSCodeIconPath = path
             cachedVSCodeIcon = resized
+            return (resized.copy() as? NSImage) ?? resized
         }
-        return (resized.copy() as? NSImage) ?? resized
     }
 
     private func makeItem(

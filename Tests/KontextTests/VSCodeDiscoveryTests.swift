@@ -208,6 +208,192 @@ final class VSCodeDiscoveryTests: XCTestCase {
         XCTAssertFalse(source.contains("vsCodeFallbackApplicationPath"))
     }
 
+    func testDiscoveryCacheSkipsRepeatedLookupsWhileBundleStampMatches() throws {
+        let root = try makeTempDirectory(prefix: "VSCodeDiscoveryTests")
+        let appURL = try makeMockAppBundle(
+            in: root,
+            name: "Visual Studio Code.app",
+            bundleIdentifier: KontextConstants.vsCodeBundleIdentifier
+        )
+        let counter = LookupCounter()
+        let discovery = VSCodeDiscovery(
+            fallbackApplicationURL: root.appendingPathComponent("MissingFallback.app", isDirectory: true),
+            launchServicesLookup: { _ in
+                counter.increment()
+                return appURL
+            }
+        )
+        let cache = VSCodeDiscoveryCache(discovery: discovery)
+
+        XCTAssertEqual(cache.locateApplication(), appURL)
+        XCTAssertEqual(counter.value, 1)
+
+        XCTAssertEqual(cache.locateApplication(), appURL)
+        XCTAssertEqual(cache.locateApplication(), appURL)
+        XCTAssertEqual(counter.value, 1)
+
+        cache.invalidate()
+        XCTAssertEqual(cache.locateApplication(), appURL)
+        XCTAssertEqual(counter.value, 2)
+    }
+
+    func testDiscoveryCacheRediscoversWhenBundleIsRemoved() throws {
+        let root = try makeTempDirectory(prefix: "VSCodeDiscoveryTests")
+        let launchApp = try makeMockAppBundle(
+            in: root,
+            name: "LaunchVSCode.app",
+            bundleIdentifier: KontextConstants.vsCodeBundleIdentifier
+        )
+        let fallbackApp = try makeMockAppBundle(
+            in: root,
+            name: "FallbackVSCode.app",
+            bundleIdentifier: KontextConstants.vsCodeBundleIdentifier
+        )
+        let counter = LookupCounter()
+        let discovery = VSCodeDiscovery(
+            fallbackApplicationURL: fallbackApp,
+            launchServicesLookup: { _ in
+                counter.increment()
+                return launchApp
+            }
+        )
+        let cache = VSCodeDiscoveryCache(discovery: discovery)
+
+        XCTAssertEqual(cache.locateApplication(), launchApp)
+        XCTAssertEqual(counter.value, 1)
+
+        try FileManager.default.removeItem(at: launchApp)
+
+        XCTAssertEqual(cache.locateApplication(), fallbackApp)
+        XCTAssertEqual(counter.value, 2)
+
+        XCTAssertEqual(cache.locateApplication(), fallbackApp)
+        XCTAssertEqual(counter.value, 2)
+    }
+
+    func testDiscoveryCacheRediscoversWhenBundleIsReplacedAtSamePath() throws {
+        let root = try makeTempDirectory(prefix: "VSCodeDiscoveryTests")
+        let appURL = try makeMockAppBundle(
+            in: root,
+            name: "Visual Studio Code.app",
+            bundleIdentifier: KontextConstants.vsCodeBundleIdentifier
+        )
+        let counter = LookupCounter()
+        let discovery = VSCodeDiscovery(
+            fallbackApplicationURL: appURL,
+            launchServicesLookup: { _ in
+                counter.increment()
+                return appURL
+            }
+        )
+        let cache = VSCodeDiscoveryCache(discovery: discovery)
+
+        XCTAssertEqual(cache.locateApplication(), appURL)
+        XCTAssertEqual(counter.value, 1)
+
+        // Replace the bundle directory at the same path with a different inode and valid bundle ID.
+        let movedAside = root.appendingPathComponent("OldVSCode.app", isDirectory: true)
+        try FileManager.default.moveItem(at: appURL, to: movedAside)
+        _ = try makeMockAppBundle(
+            in: root,
+            name: "Visual Studio Code.app",
+            bundleIdentifier: KontextConstants.vsCodeBundleIdentifier
+        )
+        XCTAssertEqual(cache.locateApplication(), appURL)
+        XCTAssertEqual(counter.value, 2)
+        XCTAssertEqual(cache.locateApplication(), appURL)
+        XCTAssertEqual(counter.value, 2)
+
+        // Replace again at the same path with a foreign bundle identifier.
+        let movedSecond = root.appendingPathComponent("SecondVSCode.app", isDirectory: true)
+        try FileManager.default.moveItem(at: appURL, to: movedSecond)
+        _ = try makeMockAppBundle(
+            in: root,
+            name: "Visual Studio Code.app",
+            bundleIdentifier: "com.example.NotVSCode"
+        )
+        XCTAssertNil(cache.locateApplication())
+        XCTAssertEqual(counter.value, 3)
+    }
+
+    func testDiscoveryCacheRediscoversWhenInfoPlistIsUpdatedInPlace() throws {
+        let root = try makeTempDirectory(prefix: "VSCodeDiscoveryTests")
+        let appURL = try makeMockAppBundle(
+            in: root,
+            name: "Visual Studio Code.app",
+            bundleIdentifier: KontextConstants.vsCodeBundleIdentifier
+        )
+        let counter = LookupCounter()
+        let discovery = VSCodeDiscovery(
+            fallbackApplicationURL: appURL,
+            launchServicesLookup: { _ in
+                counter.increment()
+                return appURL
+            }
+        )
+        let cache = VSCodeDiscoveryCache(discovery: discovery)
+
+        XCTAssertEqual(cache.locateApplication(), appURL)
+        XCTAssertEqual(counter.value, 1)
+
+        let infoPlistURL = appURL
+            .appendingPathComponent("Contents", isDirectory: true)
+            .appendingPathComponent("Info.plist", isDirectory: false)
+        let updatedData = try encodePlist([
+            "CFBundleIdentifier": "com.example.NotVSCode",
+            "CFBundleName": "Not VS Code"
+        ])
+        try updatedData.write(to: infoPlistURL)
+
+        XCTAssertNil(cache.locateApplication())
+        XCTAssertEqual(counter.value, 2)
+    }
+
+    func testDiscoveryCacheDoesNotPermanentlyCacheNil() throws {
+        let root = try makeTempDirectory(prefix: "VSCodeDiscoveryTests")
+        let appURL = root.appendingPathComponent("Visual Studio Code.app", isDirectory: true)
+        let counter = LookupCounter()
+        let discovery = VSCodeDiscovery(
+            fallbackApplicationURL: appURL,
+            launchServicesLookup: { _ in
+                counter.increment()
+                return nil
+            }
+        )
+        let cache = VSCodeDiscoveryCache(discovery: discovery)
+
+        XCTAssertNil(cache.locateApplication())
+        XCTAssertEqual(counter.value, 1)
+
+        XCTAssertNil(cache.locateApplication())
+        XCTAssertEqual(counter.value, 2)
+
+        _ = try makeMockAppBundle(
+            in: root,
+            name: "Visual Studio Code.app",
+            bundleIdentifier: KontextConstants.vsCodeBundleIdentifier
+        )
+
+        XCTAssertEqual(cache.locateApplication(), appURL)
+        XCTAssertEqual(counter.value, 3)
+
+        XCTAssertEqual(cache.locateApplication(), appURL)
+        XCTAssertEqual(counter.value, 3)
+    }
+
+    private final class LookupCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+
+        var value: Int {
+            lock.withLock { count }
+        }
+
+        func increment() {
+            lock.withLock { count += 1 }
+        }
+    }
+
     private func makeMockAppBundle(
         in directory: URL,
         name: String,
