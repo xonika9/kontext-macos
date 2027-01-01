@@ -1940,6 +1940,47 @@ exec /bin/mv "$@"
         )
         self.assert_no_staging_leftovers()
 
+    def test_build_release_artifacts_trailing_slash_symlink_is_not_dereferenced(self):
+        self.git("init", "-q")
+        self.install_dist_app()
+        fake_bin = self.prepare_staged_build_stubs()
+        expected_artifacts = sorted(
+            [self.dmg_name, "appcast.xml", "SHA256SUMS", "RELEASE_NOTES.md"]
+        )
+        release_dir = self.root / "dist/release"
+        release_dir.parent.mkdir(parents=True, exist_ok=True)
+
+        dangling_target = self.root / "missing-trailing-slash-target"
+        release_dir.symlink_to(dangling_target)
+        broken_result = self.run_script(
+            "build-release-artifacts.sh",
+            env=env_with_path(fake_bin, KONTEXT_RELEASE_DIR=f"{release_dir}/"),
+        )
+        self.assertEqual(broken_result.returncode, 0, broken_result.stdout + broken_result.stderr)
+        self.assertFalse(release_dir.is_symlink())
+        self.assertTrue(release_dir.is_dir())
+        self.assertFalse(dangling_target.exists())
+        self.assertEqual(sorted(path.name for path in release_dir.iterdir()), expected_artifacts)
+        self.assert_no_staging_leftovers()
+
+        shutil.rmtree(release_dir)
+        external_dir = self.root / "external-release-target"
+        external_dir.mkdir()
+        (external_dir / "keep.txt").write_text("external-sentinel\n")
+        external_before = self.snapshot_directory_hashes(external_dir)
+        release_dir.symlink_to(external_dir)
+        valid_result = self.run_script(
+            "build-release-artifacts.sh",
+            env=env_with_path(fake_bin, KONTEXT_RELEASE_DIR=f"{release_dir}///"),
+        )
+        self.assertEqual(valid_result.returncode, 0, valid_result.stdout + valid_result.stderr)
+        self.assertFalse(release_dir.is_symlink())
+        self.assertTrue(release_dir.is_dir())
+        self.assertTrue(external_dir.is_dir())
+        self.assertEqual(self.snapshot_directory_hashes(external_dir), external_before)
+        self.assertEqual(sorted(path.name for path in release_dir.iterdir()), expected_artifacts)
+        self.assert_no_staging_leftovers()
+
     def test_verify_release_artifacts_require_notes_flag_preserves_downloaded_mode(self):
         env = self.stub_signature_verifier()
         staged = self.root / "staged release"

@@ -30,6 +30,9 @@ dmg_name="Kontext-$canonical_version.dmg"
 
 set_release_paths() {
   release_dir=$1
+  while [[ "$release_dir" != "/" && "$release_dir" == */ ]]; do
+    release_dir=${release_dir%/}
+  done
   dmg_path="$release_dir/$dmg_name"
   appcast_path="$release_dir/appcast.xml"
   checksums_path="$release_dir/SHA256SUMS"
