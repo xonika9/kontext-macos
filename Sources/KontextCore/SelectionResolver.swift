@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import UniformTypeIdentifiers
 
 public enum MenuKind: String, Codable, Sendable, Hashable, CaseIterable {
     case items
@@ -83,14 +84,44 @@ public enum SelectionResolver {
         }
 
         if outcome.result == 0 {
-            return (fileStatus.st_mode & S_IFMT) == S_IFDIR ? .directory : .file
+            guard (fileStatus.st_mode & S_IFMT) == S_IFDIR else {
+                return .file
+            }
+            return isPackageOnDisk(url) ? .file : .directory
         }
 
         // Finder can supply URLs outside the sandbox. The host verifies the destination.
         if outcome.errorCode == EACCES || outcome.errorCode == EPERM {
+            if isPackageOnDisk(url) || hasDeclaredPackageExtension(url) {
+                return .file
+            }
             return url.hasDirectoryPath ? .directory : .file
         }
         return .unknown
+    }
+
+    private static func isPackageOnDisk(_ url: URL) -> Bool {
+        if hasPackageMetadata(url) {
+            return true
+        }
+        let resolvedURL = url.resolvingSymlinksInPath()
+        if resolvedURL.path != url.path, hasPackageMetadata(resolvedURL) {
+            return true
+        }
+        return false
+    }
+
+    private static func hasDeclaredPackageExtension(_ url: URL) -> Bool {
+        let pathExtension = url.pathExtension
+        guard !pathExtension.isEmpty,
+              let contentType = UTType(filenameExtension: pathExtension, conformingTo: .package) else {
+            return false
+        }
+        return contentType.isDeclared
+    }
+
+    private static func hasPackageMetadata(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.isPackageKey]).isPackage) == true
     }
 
     private static func isLocalFileURL(_ url: URL) -> Bool {

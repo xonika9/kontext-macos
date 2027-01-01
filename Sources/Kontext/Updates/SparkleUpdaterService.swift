@@ -60,10 +60,29 @@ final class SparkleUpdaterService: UpdateChecking {
             return nil
         }
     }
+
+    nonisolated static func report(
+        forUpdateCycle updateCheck: SPUUpdateCheck,
+        error: NSError?
+    ) -> UpdateReport? {
+        guard let error else {
+            return .updateCycleFinished
+        }
+        // Ignore scheduled/background failures so transient offline wakes do not
+        // overwrite Settings with an error; only surface errors from user-initiated checks.
+        switch updateCheck {
+        case .updates:
+            return UpdateErrorMapping.report(forError: error)
+        case .updatesInBackground, .updateInformation:
+            return nil
+        @unknown default:
+            return nil
+        }
+    }
 }
 
 @MainActor
-private final class SparkleDelegateBridge: NSObject, SPUUpdaterDelegate,
+final class SparkleDelegateBridge: NSObject, SPUUpdaterDelegate,
     SPUStandardUserDriverDelegate
 {
     private let report: (UpdateReport) -> Void
@@ -115,6 +134,11 @@ private final class SparkleDelegateBridge: NSObject, SPUUpdaterDelegate,
         }
     }
 
+    func userDidCancelDownload(_ updater: SPUUpdater) {
+        _ = updater
+        report(.cancelledByUser)
+    }
+
     func updaterDidNotFindUpdate(_ updater: SPUUpdater) {
         report(.noUpdateFound)
     }
@@ -124,14 +148,11 @@ private final class SparkleDelegateBridge: NSObject, SPUUpdaterDelegate,
         didFinishUpdateCycleFor updateCheck: SPUUpdateCheck,
         error: (any Error)?
     ) {
-        guard let error = error as NSError? else {
-            report(.updateCycleFinished)
-            return
+        if let updateReport = SparkleUpdaterService.report(
+            forUpdateCycle: updateCheck,
+            error: error as NSError?
+        ) {
+            report(updateReport)
         }
-        report(UpdateErrorMapping.report(forError: error))
-    }
-
-    func updater(_ updater: SPUUpdater, didAbortWithError error: any Error) {
-        report(UpdateErrorMapping.report(forError: error as NSError))
     }
 }

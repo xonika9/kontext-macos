@@ -78,23 +78,61 @@ final class MainAppLoginItemService: LoginItemServicing {
         bundle: Bundle = .main,
         fileManager: FileManager = .default
     ) {
+        self.init(
+            service: SystemLoginItemService(),
+            bundleURL: bundle.bundleURL,
+            executableURL: bundle.executableURL,
+            bundleIdentifier: bundle.bundleIdentifier ?? KontextConstants.appBundleIdentifier,
+            homeDirectoryURL: fileManager.homeDirectoryForCurrentUser,
+            fileManager: fileManager
+        )
+    }
+
+    convenience init(
+        service: any SystemLoginItemServicing,
+        bundleURL: URL,
+        executableURL: URL?,
+        bundleIdentifier: String,
+        homeDirectoryURL: URL,
+        fileManager: FileManager = .default
+    ) {
         let fallback: LaunchAgentLoginItemService?
-        if let executableURL = bundle.executableURL,
-           bundle.bundleURL.standardizedFileURL.path.hasPrefix("/Applications/") {
-            let identifier = bundle.bundleIdentifier ?? KontextConstants.appBundleIdentifier
-            let plistURL = fileManager.homeDirectoryForCurrentUser
+        if let executableURL,
+           Self.isInstalledInApplicationsFolder(
+               bundleURL: bundleURL,
+               homeDirectoryURL: homeDirectoryURL
+           ) {
+            let plistURL = homeDirectoryURL
                 .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
-                .appendingPathComponent("\(identifier).plist")
+                .appendingPathComponent("\(bundleIdentifier).plist")
             fallback = LaunchAgentLoginItemService(
                 plistURL: plistURL,
                 executableURL: executableURL,
-                bundleIdentifier: identifier,
+                bundleIdentifier: bundleIdentifier,
                 fileManager: fileManager
             )
         } else {
             fallback = nil
         }
-        self.init(service: SystemLoginItemService(), fallback: fallback)
+        self.init(service: service, fallback: fallback)
+    }
+
+    static func isInstalledInApplicationsFolder(
+        bundleURL: URL,
+        homeDirectoryURL: URL
+    ) -> Bool {
+        let bundlePath = bundleURL.standardizedFileURL.path
+        if bundlePath.hasPrefix("/Applications/") {
+            return true
+        }
+        let userApplicationsPath = homeDirectoryURL
+            .appendingPathComponent("Applications", isDirectory: true)
+            .standardizedFileURL
+            .path
+        let userApplicationsPrefix = userApplicationsPath.hasSuffix("/")
+            ? userApplicationsPath
+            : userApplicationsPath + "/"
+        return bundlePath.hasPrefix(userApplicationsPrefix)
     }
 
     init(

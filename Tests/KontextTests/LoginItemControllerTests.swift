@@ -603,6 +603,95 @@ final class LoginItemControllerTests: XCTestCase {
         XCTAssertEqual(try lstatItem(at: plistURL).st_mode & S_IFMT, S_IFLNK)
         XCTAssertEqual(try Data(contentsOf: targetURL), targetData)
     }
+
+    func testMainAppLoginItemServiceRecognizesSystemAndUserApplicationsFolders() {
+        let homeURL = URL(fileURLWithPath: "/Users/example", isDirectory: true)
+
+        let accepted = [
+            URL(fileURLWithPath: "/Applications/Kontext.app", isDirectory: true),
+            URL(fileURLWithPath: "/Applications/Utilities/Kontext.app", isDirectory: true),
+            URL(fileURLWithPath: "/Users/example/Applications/Kontext.app", isDirectory: true),
+            URL(fileURLWithPath: "/Users/example/Applications/Tools/Kontext.app", isDirectory: true)
+        ]
+        for url in accepted {
+            XCTAssertTrue(
+                MainAppLoginItemService.isInstalledInApplicationsFolder(
+                    bundleURL: url,
+                    homeDirectoryURL: homeURL
+                ),
+                url.path
+            )
+        }
+
+        let rejected = [
+            URL(fileURLWithPath: "/Applications", isDirectory: true),
+            URL(fileURLWithPath: "/ApplicationsExtra/Kontext.app", isDirectory: true),
+            URL(fileURLWithPath: "/Users/example/Applications", isDirectory: true),
+            URL(fileURLWithPath: "/Users/example/ApplicationsExtra/Kontext.app", isDirectory: true),
+            URL(fileURLWithPath: "/Users/example/Applications/../Desktop/Kontext.app", isDirectory: true),
+            URL(fileURLWithPath: "/Volumes/Kontext/Kontext.app", isDirectory: true),
+            URL(fileURLWithPath: "/Users/example/Downloads/Kontext.app", isDirectory: true)
+        ]
+        for url in rejected {
+            XCTAssertFalse(
+                MainAppLoginItemService.isInstalledInApplicationsFolder(
+                    bundleURL: url,
+                    homeDirectoryURL: homeURL
+                ),
+                url.path
+            )
+        }
+    }
+
+    func testMainAppLoginItemServiceSupportsFallbackLaunchAgentInUserApplications() throws {
+        let tempHome = try makeTempDirectory(prefix: "KontextUserAppsHome")
+        let userAppURL = tempHome
+            .appendingPathComponent("Applications", isDirectory: true)
+            .appendingPathComponent("Kontext.app", isDirectory: true)
+        let executableURL = userAppURL.appendingPathComponent("Contents/MacOS/Kontext", isDirectory: false)
+        let stubSystem = StubSystemLoginItemService(status: .notFound)
+
+        let service = MainAppLoginItemService(
+            service: stubSystem,
+            bundleURL: userAppURL,
+            executableURL: executableURL,
+            bundleIdentifier: bundleIdentifier,
+            homeDirectoryURL: tempHome
+        )
+
+        XCTAssertEqual(service.status, .disabled)
+        try service.register()
+        XCTAssertEqual(service.status, .enabled)
+        XCTAssertEqual(stubSystem.registerCount, 0)
+
+        let plistURL = tempHome
+            .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+            .appendingPathComponent("\(bundleIdentifier).plist", isDirectory: false)
+        XCTAssertEqual(try posixPermissions(at: plistURL), 0o600)
+        let parsed = try XCTUnwrap(
+            PropertyListSerialization.propertyList(
+                from: try Data(contentsOf: plistURL),
+                format: nil
+            ) as? [String: Any]
+        )
+        XCTAssertEqual(parsed["ProgramArguments"] as? [String], [executableURL.path])
+
+        try service.unregister()
+        XCTAssertEqual(service.status, .disabled)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: plistURL.path))
+
+        let desktopService = MainAppLoginItemService(
+            service: stubSystem,
+            bundleURL: tempHome.appendingPathComponent("Desktop/Kontext.app", isDirectory: true),
+            executableURL: tempHome.appendingPathComponent("Desktop/Kontext.app/Contents/MacOS/Kontext", isDirectory: false),
+            bundleIdentifier: bundleIdentifier,
+            homeDirectoryURL: tempHome
+        )
+        XCTAssertEqual(desktopService.status, .unavailable)
+        XCTAssertThrowsError(try desktopService.register()) { error in
+            XCTAssertEqual(error as? LoginItemError, .applicationMustBeInstalled)
+        }
+    }
 }
 
 @MainActor

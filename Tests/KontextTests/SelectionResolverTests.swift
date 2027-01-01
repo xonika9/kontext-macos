@@ -252,6 +252,77 @@ final class SelectionResolverTests: XCTestCase {
             tempRoot
         )
         XCTAssertEqual(SelectionResolver.defaultTargetKind(inaccessibleFolder), .directory)
+
+        let inaccessiblePackage = tempRoot.appendingPathComponent("Demo.app", isDirectory: true)
+        XCTAssertEqual(SelectionResolver.defaultTargetKind(inaccessiblePackage), .file)
+        XCTAssertEqual(
+            SelectionResolver.resolveCreationDirectory(
+                menuKind: .items,
+                selectedItemURLs: [inaccessiblePackage],
+                targetedURL: tempRoot
+            ),
+            tempRoot
+        )
+    }
+
+    func testPackagesResolveToParentDirectoryAndDanglingSymlinksReturnNil() throws {
+        let tempRoot = try makeTempDirectory(prefix: "kontext-selection-packages")
+
+        let packageNames = ["Sample.app", "Notes.rtfd", "Workspace.xcodeproj"]
+        for name in packageNames {
+            let packageURL = tempRoot.appendingPathComponent(name, isDirectory: true)
+            try FileManager.default.createDirectory(at: packageURL, withIntermediateDirectories: true)
+
+            XCTAssertEqual(SelectionResolver.defaultTargetKind(packageURL), .file, name)
+            XCTAssertEqual(
+                SelectionResolver.resolveCreationDirectory(
+                    menuKind: .items,
+                    selectedItemURLs: [packageURL],
+                    targetedURL: tempRoot
+                ),
+                tempRoot,
+                name
+            )
+        }
+
+        let dottedFolder = tempRoot.appendingPathComponent("release.2026", isDirectory: true)
+        try FileManager.default.createDirectory(at: dottedFolder, withIntermediateDirectories: true)
+        XCTAssertEqual(SelectionResolver.defaultTargetKind(dottedFolder), .directory)
+        XCTAssertEqual(
+            SelectionResolver.resolveCreationDirectory(
+                menuKind: .items,
+                selectedItemURLs: [dottedFolder],
+                targetedURL: tempRoot
+            ),
+            dottedFolder
+        )
+
+        let targetApp = tempRoot.appendingPathComponent("Sample.app", isDirectory: true)
+        let symlinkToApp = tempRoot.appendingPathComponent("AppAlias", isDirectory: false)
+        try FileManager.default.createSymbolicLink(at: symlinkToApp, withDestinationURL: targetApp)
+        XCTAssertEqual(SelectionResolver.defaultTargetKind(symlinkToApp), .file)
+        XCTAssertEqual(
+            SelectionResolver.resolveCreationDirectory(
+                menuKind: .items,
+                selectedItemURLs: [symlinkToApp],
+                targetedURL: tempRoot
+            ),
+            tempRoot
+        )
+
+        let danglingLink = tempRoot.appendingPathComponent("Broken.app", isDirectory: false)
+        try FileManager.default.createSymbolicLink(
+            at: danglingLink,
+            withDestinationURL: tempRoot.appendingPathComponent("MissingTarget.app", isDirectory: true)
+        )
+        XCTAssertEqual(SelectionResolver.defaultTargetKind(danglingLink), .unknown)
+        XCTAssertNil(
+            SelectionResolver.resolveCreationDirectory(
+                menuKind: .items,
+                selectedItemURLs: [danglingLink],
+                targetedURL: tempRoot
+            )
+        )
     }
 
     func testMixedSelectionWithNonFileURLIsRejectedAsWhole() throws {

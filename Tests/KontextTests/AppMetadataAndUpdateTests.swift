@@ -475,6 +475,84 @@ final class UpdateViewModelTests: XCTestCase {
         }
     }
 
+    func testUpdateCycleReportIgnoresBackgroundErrorsAndSurfacesUserErrors() {
+        let offlineError = NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet)
+
+        XCTAssertEqual(
+            SparkleUpdaterService.report(forUpdateCycle: .updates, error: offlineError),
+            .failed(message: "Couldn't download the update. Check your connection.")
+        )
+        XCTAssertNil(
+            SparkleUpdaterService.report(forUpdateCycle: .updatesInBackground, error: offlineError)
+        )
+        XCTAssertNil(
+            SparkleUpdaterService.report(forUpdateCycle: .updateInformation, error: offlineError)
+        )
+
+        XCTAssertEqual(
+            SparkleUpdaterService.report(forUpdateCycle: .updates, error: nil),
+            .updateCycleFinished
+        )
+        XCTAssertEqual(
+            SparkleUpdaterService.report(forUpdateCycle: .updatesInBackground, error: nil),
+            .updateCycleFinished
+        )
+    }
+
+    func testDelegateBridgeCancelsDownloadAndIgnoresBackgroundCheckErrors() {
+        var reports: [UpdateReport] = []
+        let bridge = SparkleDelegateBridge { reports.append($0) }
+        let controller = SPUStandardUpdaterController(
+            startingUpdater: false,
+            updaterDelegate: bridge,
+            userDriverDelegate: bridge
+        )
+
+        let cancelSelector = #selector(SPUUpdaterDelegate.userDidCancelDownload(_:))
+        XCTAssertEqual(NSStringFromSelector(cancelSelector), "userDidCancelDownload:")
+        XCTAssertTrue(bridge.responds(to: cancelSelector))
+        XCTAssertFalse(
+            bridge.responds(to: #selector(SPUUpdaterDelegate.updater(_:didAbortWithError:))),
+            "didAbortWithError must not be implemented so background errors cannot bypass updateCheck filtering"
+        )
+
+        let checker = UpdateCheckerSpy()
+        let model = makeModel(checker: checker)
+        model.checkForUpdates()
+        model.handle(.foundUpdate(version: "26.12.28.1"))
+        XCTAssertEqual(model.state, .available(version: "26.12.28.1"))
+
+        // User chooses Install, then cancels during download.
+        XCTAssertNil(SparkleUpdaterService.report(forUserChoice: .install, stage: .notDownloaded))
+        bridge.userDidCancelDownload(controller.updater)
+        bridge.updater(controller.updater, didFinishUpdateCycleFor: .updates, error: nil)
+        for report in reports {
+            model.handle(report)
+        }
+        XCTAssertEqual(reports, [.cancelledByUser, .updateCycleFinished])
+        XCTAssertEqual(model.state, .idle)
+        XCTAssertTrue(model.canCheck)
+
+        // Background check error must not overwrite existing calm state.
+        reports.removeAll()
+        model.handle(.noUpdateFound)
+        XCTAssertEqual(model.state, .upToDate)
+
+        let offlineError = NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet)
+        bridge.updater(controller.updater, didFinishUpdateCycleFor: .updatesInBackground, error: offlineError)
+        XCTAssertTrue(reports.isEmpty)
+        XCTAssertEqual(model.state, .upToDate)
+
+        // User-initiated check error must be surfaced.
+        model.checkForUpdates()
+        bridge.updater(controller.updater, didFinishUpdateCycleFor: .updates, error: offlineError)
+        for report in reports {
+            model.handle(report)
+        }
+        XCTAssertEqual(model.state, .failed("Couldn't download the update. Check your connection."))
+        XCTAssertTrue(model.canCheck)
+    }
+
     func testFailureIsShownAndDoesNotBlockTheNextCheck() {
         let checker = UpdateCheckerSpy()
         let model = makeModel(checker: checker)
