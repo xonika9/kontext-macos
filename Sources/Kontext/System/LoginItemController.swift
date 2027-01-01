@@ -174,7 +174,7 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
 
     private enum ExistingPlistState {
         case missing
-        case owned(Int32)
+        case owned(Int32, stat)
         case foreign
     }
 
@@ -188,29 +188,56 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
     private let executableURL: URL
     private let bundleIdentifier: String
     private let fileManager: FileManager
+    private let beforePublish: (() throws -> Void)?
+    private let beforeUnlinkVerification: (() throws -> Void)?
 
     init(
         plistURL: URL,
         executableURL: URL,
         bundleIdentifier: String,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        beforePublish: (() throws -> Void)? = nil,
+        beforeUnlinkVerification: (() throws -> Void)? = nil
     ) {
         self.plistURL = plistURL
         self.executableURL = executableURL
         self.bundleIdentifier = bundleIdentifier
         self.fileManager = fileManager
+        self.beforePublish = beforePublish
+        self.beforeUnlinkVerification = beforeUnlinkVerification
     }
 
     var status: LoginItemController.Status {
-        guard case let .owned(descriptor) = inspectExistingPlist() else {
+        let directoryPath = Self.normalizedDirectoryPath(for: plistURL.deletingLastPathComponent())
+        let directoryDescriptor = open(directoryPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard directoryDescriptor >= 0 else {
+            return .disabled
+        }
+        defer {
+            close(directoryDescriptor)
+        }
+        guard case let .owned(descriptor, _) = inspectExistingPlist(
+            in: directoryDescriptor,
+            name: plistURL.lastPathComponent
+        ) else {
             return .disabled
         }
         close(descriptor)
         return .enabled
     }
 
-    private func inspectExistingPlist() -> ExistingPlistState {
-        let descriptor = open(plistURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    private static func normalizedDirectoryPath(for directory: URL) -> String {
+        var path = directory.standardizedFileURL.path
+        while path.count > 1 && path.hasSuffix("/") {
+            path.removeLast()
+        }
+        return path
+    }
+
+    private func inspectExistingPlist(in directoryDescriptor: Int32, name: String) -> ExistingPlistState {
+        let descriptor = name.withCString { entryName in
+            openat(directoryDescriptor, entryName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        }
         guard descriptor >= 0 else {
             return errno == ENOENT ? .missing : .foreign
         }
@@ -234,7 +261,7 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
             close(descriptor)
             return .foreign
         }
-        return .owned(descriptor)
+        return .owned(descriptor, fileStat)
     }
 
     private func isOwnedPlistData(_ data: Data) -> Bool {
@@ -259,13 +286,86 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
     }
 
     static func publishExclusively(from tempURL: URL, to destinationURL: URL) -> ExclusivePublishResult {
-        tempURL.path.withCString { fromPath in
-            destinationURL.path.withCString { toPath in
+        let fromDirectoryDescriptor = open(
+            normalizedDirectoryPath(for: tempURL.deletingLastPathComponent()),
+            O_RDONLY | O_DIRECTORY | O_CLOEXEC
+        )
+        guard fromDirectoryDescriptor >= 0 else {
+            return .failed(errno)
+        }
+        defer {
+            close(fromDirectoryDescriptor)
+        }
+
+        let toDirectoryDescriptor = open(
+            normalizedDirectoryPath(for: destinationURL.deletingLastPathComponent()),
+            O_RDONLY | O_DIRECTORY | O_CLOEXEC
+        )
+        guard toDirectoryDescriptor >= 0 else {
+            return .failed(errno)
+        }
+        defer {
+            close(toDirectoryDescriptor)
+        }
+
+        return publishExclusively(
+            fromDirectory: fromDirectoryDescriptor,
+            tempName: tempURL.lastPathComponent,
+            toDirectory: toDirectoryDescriptor,
+            destinationName: destinationURL.lastPathComponent
+        )
+    }
+
+    static func publishExclusively(
+        in directoryDescriptor: Int32,
+        from tempName: String,
+        to destinationName: String,
+        renameExclusive: (Int32, UnsafePointer<CChar>, Int32, UnsafePointer<CChar>, UInt32) -> Int32 = {
+            fromDirectory, fromName, toDirectory, toName, flags in
+            renameatx_np(fromDirectory, fromName, toDirectory, toName, flags) == 0 ? 0 : errno
+        },
+        linkExclusive: (Int32, UnsafePointer<CChar>, Int32, UnsafePointer<CChar>, Int32) -> Int32 = {
+            fromDirectory, fromName, toDirectory, toName, flags in
+            linkat(fromDirectory, fromName, toDirectory, toName, flags) == 0 ? 0 : errno
+        }
+    ) -> ExclusivePublishResult {
+        publishExclusively(
+            fromDirectory: directoryDescriptor,
+            tempName: tempName,
+            toDirectory: directoryDescriptor,
+            destinationName: destinationName,
+            renameExclusive: renameExclusive,
+            linkExclusive: linkExclusive
+        )
+    }
+
+    private static func publishExclusively(
+        fromDirectory: Int32,
+        tempName: String,
+        toDirectory: Int32,
+        destinationName: String,
+        renameExclusive: (Int32, UnsafePointer<CChar>, Int32, UnsafePointer<CChar>, UInt32) -> Int32 = {
+            fromDirectory, fromName, toDirectory, toName, flags in
+            renameatx_np(fromDirectory, fromName, toDirectory, toName, flags) == 0 ? 0 : errno
+        },
+        linkExclusive: (Int32, UnsafePointer<CChar>, Int32, UnsafePointer<CChar>, Int32) -> Int32 = {
+            fromDirectory, fromName, toDirectory, toName, flags in
+            linkat(fromDirectory, fromName, toDirectory, toName, flags) == 0 ? 0 : errno
+        }
+    ) -> ExclusivePublishResult {
+        tempName.withCString { fromName in
+            destinationName.withCString { toName in
                 while true {
-                    if renamex_np(fromPath, toPath, UInt32(RENAME_EXCL)) == 0 {
+                    let code = renameExclusive(
+                        fromDirectory,
+                        fromName,
+                        toDirectory,
+                        toName,
+                        UInt32(RENAME_EXCL)
+                    )
+                    if code == 0 {
                         return .published
                     }
-                    let code = errno
                     if code == EINTR {
                         continue
                     }
@@ -273,7 +373,13 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
                         return .alreadyExists
                     }
                     if code == ENOTSUP {
-                        return linkExclusively(fromPath: fromPath, toPath: toPath)
+                        return linkExclusively(
+                            fromDirectory: fromDirectory,
+                            fromName: fromName,
+                            toDirectory: toDirectory,
+                            toName: toName,
+                            linkExclusive: linkExclusive
+                        )
                     }
                     return .failed(code)
                 }
@@ -282,14 +388,17 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
     }
 
     private static func linkExclusively(
-        fromPath: UnsafePointer<CChar>,
-        toPath: UnsafePointer<CChar>
+        fromDirectory: Int32,
+        fromName: UnsafePointer<CChar>,
+        toDirectory: Int32,
+        toName: UnsafePointer<CChar>,
+        linkExclusive: (Int32, UnsafePointer<CChar>, Int32, UnsafePointer<CChar>, Int32) -> Int32
     ) -> ExclusivePublishResult {
         while true {
-            if link(fromPath, toPath) == 0 {
+            let code = linkExclusive(fromDirectory, fromName, toDirectory, toName, 0)
+            if code == 0 {
                 return .published
             }
-            let code = errno
             if code == EINTR {
                 continue
             }
@@ -300,26 +409,106 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
         }
     }
 
-    func register() throws {
-        switch inspectExistingPlist() {
-        case .foreign:
-            throw LoginItemError.foreignLaunchAgent
-        case let .owned(descriptor):
-            defer {
-                close(descriptor)
+    private func openOrCreateLaunchAgentsDirectory(at directory: URL) throws -> Int32 {
+        let path = Self.normalizedDirectoryPath(for: directory)
+        guard !path.isEmpty, path != "/" else {
+            throw POSIXError(.EINVAL)
+        }
+
+        if mkdir(path, 0o700) != 0 {
+            let createError = errno
+            if createError == ENOENT {
+                let parentURL = URL(fileURLWithPath: path, isDirectory: true).deletingLastPathComponent()
+                try fileManager.createDirectory(at: parentURL, withIntermediateDirectories: true)
+                if mkdir(path, 0o700) != 0 {
+                    let retryError = errno
+                    if retryError != EEXIST {
+                        throw POSIXError(POSIXErrorCode(rawValue: retryError) ?? .EIO)
+                    }
+                }
+            } else if createError != EEXIST {
+                throw POSIXError(POSIXErrorCode(rawValue: createError) ?? .EIO)
             }
-            var fileStat = stat()
-            guard fstat(descriptor, &fileStat) == 0 else {
+        }
+
+        // Do not pass O_NOFOLLOW here: symlinked ~/Library/LaunchAgents support is parked as an owner decision.
+        let descriptor = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+
+        do {
+            try validateAndSecureDirectoryDescriptor(descriptor)
+            return descriptor
+        } catch {
+            close(descriptor)
+            throw error
+        }
+    }
+
+    private func validateAndSecureDirectoryDescriptor(_ descriptor: Int32) throws {
+        var directoryStat = stat()
+        guard fstat(descriptor, &directoryStat) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard (directoryStat.st_mode & S_IFMT) == S_IFDIR else {
+            throw POSIXError(.ENOTDIR)
+        }
+        guard directoryStat.st_uid == getuid() else {
+            throw POSIXError(.EPERM)
+        }
+        if (directoryStat.st_mode & 0o7777) != 0o700 {
+            guard fchmod(descriptor, 0o700) == 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
-            if (fileStat.st_mode & 0o7777) != 0o600 {
-                guard fchmod(descriptor, 0o600) == 0 else {
+        }
+    }
+
+    func register() throws {
+        let directory = plistURL.deletingLastPathComponent()
+        let entryName = plistURL.lastPathComponent
+        let directoryPath = Self.normalizedDirectoryPath(for: directory)
+
+        // Do not pass O_NOFOLLOW here: symlinked ~/Library/LaunchAgents support is parked as an owner decision.
+        var directoryDescriptor = open(directoryPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        if directoryDescriptor >= 0 {
+            switch inspectExistingPlist(in: directoryDescriptor, name: entryName) {
+            case .foreign:
+                close(directoryDescriptor)
+                throw LoginItemError.foreignLaunchAgent
+            case let .owned(descriptor, _):
+                defer {
+                    close(directoryDescriptor)
+                    close(descriptor)
+                }
+                var fileStat = stat()
+                guard fstat(descriptor, &fileStat) == 0 else {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
+                if (fileStat.st_mode & 0o7777) != 0o600 {
+                    guard fchmod(descriptor, 0o600) == 0 else {
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
+                }
+                return
+            case .missing:
+                do {
+                    try validateAndSecureDirectoryDescriptor(directoryDescriptor)
+                } catch {
+                    close(directoryDescriptor)
+                    throw error
+                }
             }
-            return
-        case .missing:
-            break
+        } else {
+            let openError = errno
+            if openError == ENOENT {
+                directoryDescriptor = try openOrCreateLaunchAgentsDirectory(at: directory)
+            } else {
+                throw POSIXError(POSIXErrorCode(rawValue: openError) ?? .EIO)
+            }
+        }
+        defer {
+            close(directoryDescriptor)
         }
 
         let definition: [String: Any] = [
@@ -333,22 +522,8 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
             format: .xml,
             options: 0
         )
-        let directory = plistURL.deletingLastPathComponent()
-        try fileManager.createDirectory(
-            at: directory,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
 
-        let tempName = ".\(plistURL.lastPathComponent).\(UUID().uuidString).tmp"
-        let directoryDescriptor = open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-        guard directoryDescriptor >= 0 else {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
-        defer {
-            close(directoryDescriptor)
-        }
-
+        let tempName = ".\(entryName).\(UUID().uuidString).tmp"
         do {
             _ = try KontextConstants.writePrivateFile(
                 in: directoryDescriptor,
@@ -362,12 +537,16 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
         defer {
             unlinkat(directoryDescriptor, tempName, 0)
         }
-        let tempURL = directory.appendingPathComponent(tempName, isDirectory: false)
-        try publishExclusivelyOrThrow(from: tempURL)
+        try beforePublish?()
+        try publishExclusivelyOrThrow(in: directoryDescriptor, from: tempName, to: entryName)
     }
 
-    private func publishExclusivelyOrThrow(from tempURL: URL) throws {
-        switch Self.publishExclusively(from: tempURL, to: plistURL) {
+    private func publishExclusivelyOrThrow(
+        in directoryDescriptor: Int32,
+        from tempName: String,
+        to destinationName: String
+    ) throws {
+        switch Self.publishExclusively(in: directoryDescriptor, from: tempName, to: destinationName) {
         case .published:
             return
         case .alreadyExists:
@@ -378,11 +557,52 @@ final class LaunchAgentLoginItemService: LoginItemServicing {
     }
 
     func unregister() throws {
-        guard case let .owned(descriptor) = inspectExistingPlist() else {
+        let directoryPath = Self.normalizedDirectoryPath(for: plistURL.deletingLastPathComponent())
+        let entryName = plistURL.lastPathComponent
+        // Do not pass O_NOFOLLOW here: symlinked ~/Library/LaunchAgents support is parked as an owner decision.
+        let directoryDescriptor = open(directoryPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard directoryDescriptor >= 0 else {
             return
         }
-        close(descriptor)
-        if unlink(plistURL.path) != 0 && errno != ENOENT {
+        defer {
+            close(directoryDescriptor)
+        }
+
+        guard case let .owned(descriptor, inspectedStat) = inspectExistingPlist(
+            in: directoryDescriptor,
+            name: entryName
+        ) else {
+            return
+        }
+        // Keep the inspected fd open until after unlinkat so the kernel cannot reuse (st_dev, st_ino).
+        defer {
+            close(descriptor)
+        }
+
+        try beforeUnlinkVerification?()
+
+        var currentStat = stat()
+        let statResult = entryName.withCString { name in
+            fstatat(directoryDescriptor, name, &currentStat, AT_SYMLINK_NOFOLLOW)
+        }
+        guard statResult == 0 else {
+            let code = errno
+            if code == ENOENT {
+                return
+            }
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+
+        guard currentStat.st_dev == inspectedStat.st_dev,
+              currentStat.st_ino == inspectedStat.st_ino,
+              (currentStat.st_mode & S_IFMT) == S_IFREG else {
+            return
+        }
+
+        let unlinkResult = entryName.withCString { name in
+            unlinkat(directoryDescriptor, name, 0)
+        }
+        if unlinkResult != 0 && errno != ENOENT {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
     }

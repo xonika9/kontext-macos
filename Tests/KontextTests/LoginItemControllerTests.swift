@@ -415,6 +415,194 @@ final class LoginItemControllerTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
         XCTAssertEqual(try Data(contentsOf: target), Data("new".utf8))
     }
+
+    func testRegisterCreatesIntermediateParentsWithDefaultPermissionsAndLeafWith0700() throws {
+        let tempDir = try makeTempDirectory(prefix: "KontextLoginItemParents")
+        let referenceDir = tempDir.appendingPathComponent("Reference", isDirectory: true)
+        try FileManager.default.createDirectory(at: referenceDir, withIntermediateDirectories: true)
+        let defaultPermissions = try posixPermissions(at: referenceDir)
+
+        let intermediateDir = tempDir.appendingPathComponent("Home", isDirectory: true)
+        let libraryDir = intermediateDir.appendingPathComponent("Library", isDirectory: true)
+        let launchAgentsDir = libraryDir.appendingPathComponent("LaunchAgents", isDirectory: true)
+        let (service, plistURL, _) = makeService(in: launchAgentsDir)
+
+        try service.register()
+
+        XCTAssertEqual(try posixPermissions(at: intermediateDir), defaultPermissions)
+        XCTAssertEqual(try posixPermissions(at: libraryDir), defaultPermissions)
+        XCTAssertEqual(try posixPermissions(at: launchAgentsDir), 0o700)
+        XCTAssertEqual(try posixPermissions(at: plistURL), 0o600)
+    }
+
+    func testRegisterTightensExistingLeafDirectoryTo0700WithoutChangingParent() throws {
+        let tempDir = try makeTempDirectory(prefix: "KontextLoginItemTightenLeaf")
+        let libraryDir = tempDir.appendingPathComponent("Library", isDirectory: true)
+        let launchAgentsDir = libraryDir.appendingPathComponent("LaunchAgents", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: launchAgentsDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o755]
+        )
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755],
+            ofItemAtPath: libraryDir.path
+        )
+        let (service, plistURL, _) = makeService(in: launchAgentsDir)
+
+        try service.register()
+
+        XCTAssertEqual(try posixPermissions(at: libraryDir), 0o755)
+        XCTAssertEqual(try posixPermissions(at: launchAgentsDir), 0o700)
+        XCTAssertEqual(try posixPermissions(at: plistURL), 0o600)
+    }
+
+    func testRegisterPublishesThroughPinnedDirectoryDescriptorWhenPathIsSwapped() throws {
+        let tempDir = try makeTempDirectory(prefix: "KontextLoginItemPinnedPublish")
+        let launchAgentsDir = tempDir.appendingPathComponent("LaunchAgents", isDirectory: true)
+        let originalMovedDir = tempDir.appendingPathComponent("LaunchAgents-original", isDirectory: true)
+        let executableURL = URL(fileURLWithPath: "/Applications/Kontext.app/Contents/MacOS/Kontext")
+        let plistName = "\(bundleIdentifier).plist"
+        let plistURL = launchAgentsDir.appendingPathComponent(plistName, isDirectory: false)
+
+        let service = LaunchAgentLoginItemService(
+            plistURL: plistURL,
+            executableURL: executableURL,
+            bundleIdentifier: bundleIdentifier,
+            beforePublish: {
+                try FileManager.default.moveItem(at: launchAgentsDir, to: originalMovedDir)
+                try FileManager.default.createDirectory(at: launchAgentsDir, withIntermediateDirectories: false)
+            }
+        )
+
+        try service.register()
+
+        let decoyEntries = try FileManager.default.contentsOfDirectory(atPath: launchAgentsDir.path)
+        XCTAssertTrue(decoyEntries.isEmpty, "Swapped decoy directory must not receive the plist")
+
+        let originalEntries = try FileManager.default.contentsOfDirectory(atPath: originalMovedDir.path)
+        XCTAssertEqual(originalEntries, [plistName])
+        let publishedURL = originalMovedDir.appendingPathComponent(plistName, isDirectory: false)
+        XCTAssertEqual(try posixPermissions(at: publishedURL), 0o600)
+    }
+
+    func testExclusivePublishInDescriptorRetriesEINTRAndFallsBackToLinkatOnENOTSUP() throws {
+        let tempDir = try makeTempDirectory(prefix: "KontextLaunchAgentPublishAt")
+        let sourceName = "temp.plist"
+        let targetName = "target.plist"
+        let existingName = "existing.plist"
+        let sourceURL = tempDir.appendingPathComponent(sourceName)
+        let targetURL = tempDir.appendingPathComponent(targetName)
+        let existingURL = tempDir.appendingPathComponent(existingName)
+        try Data("new".utf8).write(to: sourceURL)
+        try Data("foreign".utf8).write(to: existingURL)
+
+        let directoryDescriptor = open(tempDir.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        XCTAssertGreaterThanOrEqual(directoryDescriptor, 0)
+        defer {
+            close(directoryDescriptor)
+        }
+
+        var renameAttempts = 0
+        var linkAttempts = 0
+        let result = LaunchAgentLoginItemService.publishExclusively(
+            in: directoryDescriptor,
+            from: sourceName,
+            to: targetName,
+            renameExclusive: { fromDir, _, toDir, _, flags in
+                XCTAssertEqual(fromDir, directoryDescriptor)
+                XCTAssertEqual(toDir, directoryDescriptor)
+                XCTAssertEqual(flags, UInt32(RENAME_EXCL))
+                renameAttempts += 1
+                return renameAttempts == 1 ? EINTR : ENOTSUP
+            },
+            linkExclusive: { fromDir, fromName, toDir, toName, flags in
+                XCTAssertEqual(fromDir, directoryDescriptor)
+                XCTAssertEqual(toDir, directoryDescriptor)
+                XCTAssertEqual(flags, 0)
+                linkAttempts += 1
+                if linkAttempts == 1 {
+                    return EINTR
+                }
+                return linkat(fromDir, fromName, toDir, toName, flags) == 0 ? 0 : errno
+            }
+        )
+        XCTAssertEqual(result, .published)
+        XCTAssertEqual(renameAttempts, 2)
+        XCTAssertEqual(linkAttempts, 2)
+        XCTAssertEqual(try Data(contentsOf: targetURL), Data("new".utf8))
+
+        let existingResult = LaunchAgentLoginItemService.publishExclusively(
+            in: directoryDescriptor,
+            from: sourceName,
+            to: existingName,
+            renameExclusive: { _, _, _, _, _ in ENOTSUP }
+        )
+        XCTAssertEqual(existingResult, .alreadyExists)
+        XCTAssertEqual(try Data(contentsOf: existingURL), Data("foreign".utf8))
+
+        let failedResult = LaunchAgentLoginItemService.publishExclusively(
+            in: directoryDescriptor,
+            from: sourceName,
+            to: "other.plist",
+            renameExclusive: { _, _, _, _, _ in ENOTSUP },
+            linkExclusive: { _, _, _, _, _ in EIO }
+        )
+        XCTAssertEqual(failedResult, .failed(EIO))
+    }
+
+    func testUnregisterPreservesForeignPlistSwappedAfterInspection() throws {
+        let tempDir = try makeTempDirectory(prefix: "KontextLoginItemUnregisterSwapForeign")
+        let executableURL = URL(fileURLWithPath: "/Applications/Kontext.app/Contents/MacOS/Kontext")
+        let plistURL = tempDir.appendingPathComponent("\(bundleIdentifier).plist", isDirectory: false)
+        let foreignData = try launchAgentPlist(["ProgramArguments": ["/bin/echo", "foreign"]])
+
+        let service = LaunchAgentLoginItemService(
+            plistURL: plistURL,
+            executableURL: executableURL,
+            bundleIdentifier: bundleIdentifier,
+            beforeUnlinkVerification: {
+                let replacementURL = tempDir.appendingPathComponent("foreign-swap.plist", isDirectory: false)
+                try foreignData.write(to: replacementURL, options: .atomic)
+                _ = try FileManager.default.replaceItemAt(plistURL, withItemAt: replacementURL)
+            }
+        )
+
+        try service.register()
+        XCTAssertEqual(service.status, .enabled)
+
+        try service.unregister()
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: plistURL.path))
+        XCTAssertEqual(try Data(contentsOf: plistURL), foreignData)
+    }
+
+    func testUnregisterPreservesSymlinkSwappedAfterInspection() throws {
+        let tempDir = try makeTempDirectory(prefix: "KontextLoginItemUnregisterSwapSymlink")
+        let executableURL = URL(fileURLWithPath: "/Applications/Kontext.app/Contents/MacOS/Kontext")
+        let plistURL = tempDir.appendingPathComponent("\(bundleIdentifier).plist", isDirectory: false)
+        let targetURL = tempDir.appendingPathComponent("real-target.plist", isDirectory: false)
+        let targetData = try launchAgentPlist()
+        try targetData.write(to: targetURL, options: .atomic)
+
+        let service = LaunchAgentLoginItemService(
+            plistURL: plistURL,
+            executableURL: executableURL,
+            bundleIdentifier: bundleIdentifier,
+            beforeUnlinkVerification: {
+                try FileManager.default.removeItem(at: plistURL)
+                try FileManager.default.createSymbolicLink(at: plistURL, withDestinationURL: targetURL)
+            }
+        )
+
+        try service.register()
+        XCTAssertEqual(service.status, .enabled)
+
+        try service.unregister()
+
+        XCTAssertEqual(try lstatItem(at: plistURL).st_mode & S_IFMT, S_IFLNK)
+        XCTAssertEqual(try Data(contentsOf: targetURL), targetData)
+    }
 }
 
 @MainActor
