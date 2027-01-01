@@ -697,15 +697,27 @@ final class ActionExecutorTests: XCTestCase {
 
     func testSystemExternalAppLauncherTimesOutAndTerminatesHangingOpenProcess() async throws {
         let root = try makeTempDirectory(prefix: "KontextOpenTimeout")
-        let hangingScript = root.appendingPathComponent("hang-open.sh")
-        let script = "#!/bin/sh\nsleep 10\n"
-        try Data(script.utf8).write(to: hangingScript)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: hangingScript.path)
+        let pidFile = root.appendingPathComponent("child.pid")
+        defer { killRecordedPIDIfAlive(at: pidFile) }
 
+        let hangingScript = try makeExecutableScript(
+            named: "hang-open.sh",
+            in: root,
+            body: """
+            #!/bin/sh
+            echo $$ > \(shellSingleQuoted(pidFile.path))
+            exec /bin/sleep 30
+            """
+        )
+
+        let fallbackCalled = LockedTestState(false)
         let launcher = SystemExternalAppLauncher(
             openExecutableURL: hangingScript,
-            openTimeout: 0.1,
-            killGracePeriod: 0.1
+            openTimeout: 0.25,
+            killGracePeriod: 0.2,
+            workspaceFallback: { _, _, _ in
+                fallbackCalled.withLock { $0 = true }
+            }
         )
         let started = Date()
         do {
@@ -719,9 +731,432 @@ final class ActionExecutorTests: XCTestCase {
             XCTAssertEqual(error, .launchFailed)
         }
         XCTAssertLessThan(Date().timeIntervalSince(started), 2.0)
+        XCTAssertFalse(fallbackCalled.value, "Timeout must not fall back to NSWorkspace")
+
+        let childPID = try readRecordedPID(at: pidFile)
+        assertProcessExited(childPID)
+    }
+
+    func testSystemExternalAppLauncherEscalatesToSIGKILLWhenChildIgnoresSIGTERM() async throws {
+        let root = try makeTempDirectory(prefix: "KontextOpenSIGKILL")
+        let pidFile = root.appendingPathComponent("child.pid")
+        defer { killRecordedPIDIfAlive(at: pidFile) }
+
+        let stubbornScript = try makeExecutableScript(
+            named: "ignore-sigterm.sh",
+            in: root,
+            body: """
+            #!/bin/sh
+            trap '' TERM
+            echo $$ > \(shellSingleQuoted(pidFile.path))
+            exec /bin/sleep 30
+            """
+        )
+
+        let fallbackCalled = LockedTestState(false)
+        let launcher = SystemExternalAppLauncher(
+            openExecutableURL: stubbornScript,
+            openTimeout: 0.2,
+            killGracePeriod: 0.15,
+            workspaceFallback: { _, _, _ in
+                fallbackCalled.withLock { $0 = true }
+            }
+        )
+        let started = Date()
+        do {
+            try await launcher.launchVSCode(
+                bundleIdentifier: "com.microsoft.VSCode",
+                applicationURL: root.appendingPathComponent("Missing.app", isDirectory: true),
+                targetURLs: [root]
+            )
+            XCTFail("Expected launchFailed after SIGKILL escalation")
+        } catch let error as ActionExecutorError {
+            XCTAssertEqual(error, .launchFailed)
+        }
+        let elapsed = Date().timeIntervalSince(started)
+        XCTAssertGreaterThanOrEqual(elapsed, 0.3, "Launcher must wait for killGracePeriod before SIGKILL")
+        XCTAssertLessThan(elapsed, 3.0)
+        XCTAssertFalse(fallbackCalled.value, "Timeout must not fall back to NSWorkspace")
+
+        let childPID = try readRecordedPID(at: pidFile)
+        assertProcessExited(childPID)
+    }
+
+    func testSystemExternalAppLauncherExitsPromptlyAfterSIGTERMAndCancelsSIGKILLGraceTimer() async throws {
+        let root = try makeTempDirectory(prefix: "KontextOpenSIGTERM")
+        let pidFile = root.appendingPathComponent("child.pid")
+        let sleeperPIDFile = root.appendingPathComponent("sleeper.pid")
+        let termMarkerFile = root.appendingPathComponent("term.marker")
+        defer {
+            killRecordedPIDIfAlive(at: pidFile)
+            killRecordedPIDIfAlive(at: sleeperPIDFile)
+        }
+
+        let gracefulScript = try makeExecutableScript(
+            named: "graceful-term.sh",
+            in: root,
+            body: """
+            #!/bin/sh
+            trap 'printf term > \(shellSingleQuoted(termMarkerFile.path)); kill "$sleeper" 2>/dev/null; exit 0' TERM
+            echo $$ > \(shellSingleQuoted(pidFile.path))
+            /bin/sleep 30 &
+            sleeper=$!
+            echo "$sleeper" > \(shellSingleQuoted(sleeperPIDFile.path))
+            wait "$sleeper"
+            """
+        )
+
+        let fallbackCalled = LockedTestState(false)
+        let launcher = SystemExternalAppLauncher(
+            openExecutableURL: gracefulScript,
+            openTimeout: 0.25,
+            killGracePeriod: 10.0,
+            workspaceFallback: { _, _, _ in
+                fallbackCalled.withLock { $0 = true }
+            }
+        )
+        let started = Date()
+        do {
+            try await launcher.launchVSCode(
+                bundleIdentifier: "com.microsoft.VSCode",
+                applicationURL: root.appendingPathComponent("Missing.app", isDirectory: true),
+                targetURLs: [root]
+            )
+            XCTFail("Expected launchFailed on timeout even when SIGTERM handler exits 0")
+        } catch let error as ActionExecutorError {
+            XCTAssertEqual(error, .launchFailed)
+        }
+
+        let elapsed = Date().timeIntervalSince(started)
+        XCTAssertLessThan(
+            elapsed,
+            2.0,
+            "Prompt exit after SIGTERM must cancel the long killGracePeriod timer instead of waiting for it"
+        )
+        XCTAssertFalse(fallbackCalled.value)
+        XCTAssertEqual(try String(contentsOf: termMarkerFile, encoding: .utf8), "term")
+
+        let childPID = try readRecordedPID(at: pidFile)
+        assertProcessExited(childPID)
+    }
+
+    func testSystemExternalAppLauncherTaskCancellationTerminatesHangingChildWithoutWorkspaceFallback() async throws {
+        let root = try makeTempDirectory(prefix: "KontextOpenCancel")
+        let pidFile = root.appendingPathComponent("child.pid")
+        defer { killRecordedPIDIfAlive(at: pidFile) }
+
+        let hangingScript = try makeExecutableScript(
+            named: "hang-cancel.sh",
+            in: root,
+            body: """
+            #!/bin/sh
+            echo $$ > \(shellSingleQuoted(pidFile.path))
+            exec /bin/sleep 30
+            """
+        )
+
+        let fallbackCalled = LockedTestState(false)
+        let launcher = SystemExternalAppLauncher(
+            openExecutableURL: hangingScript,
+            openTimeout: 15.0,
+            killGracePeriod: 0.2,
+            workspaceFallback: { _, _, _ in
+                fallbackCalled.withLock { $0 = true }
+            }
+        )
+
+        let launchTask = Task {
+            try await launcher.launchVSCode(
+                bundleIdentifier: "com.microsoft.VSCode",
+                applicationURL: root.appendingPathComponent("Missing.app", isDirectory: true),
+                targetURLs: [root]
+            )
+        }
+
+        let childPID = try await waitForRecordedPID(at: pidFile, timeout: 3.0)
+        let cancelStarted = Date()
+        launchTask.cancel()
+
+        do {
+            try await launchTask.value
+            XCTFail("Expected CancellationError when launch task is cancelled")
+        } catch is CancellationError {
+            // Expected
+        } catch {
+            XCTFail("Expected CancellationError, got \(error)")
+        }
+
+        XCTAssertLessThan(
+            Date().timeIntervalSince(cancelStarted),
+            2.0,
+            "Task cancellation must terminate the hanging child well below openTimeout"
+        )
+        XCTAssertFalse(fallbackCalled.value, "Task cancellation must not fall back to openViaWorkspace")
+        assertProcessExited(childPID)
+    }
+
+    func testSystemExternalAppLauncherPreCancelledTaskDoesNotSpawnChildOrCallWorkspaceFallback() async throws {
+        let root = try makeTempDirectory(prefix: "KontextOpenPreCancel")
+        let ranMarker = root.appendingPathComponent("ran.marker")
+        let script = try makeExecutableScript(
+            named: "should-not-run.sh",
+            in: root,
+            body: """
+            #!/bin/sh
+            printf ran > \(shellSingleQuoted(ranMarker.path))
+            exit 0
+            """
+        )
+
+        let fallbackCalled = LockedTestState(false)
+        let launcher = SystemExternalAppLauncher(
+            openExecutableURL: script,
+            openTimeout: 5.0,
+            killGracePeriod: 0.2,
+            workspaceFallback: { _, _, _ in
+                fallbackCalled.withLock { $0 = true }
+            }
+        )
+
+        let cancelledTask = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await launcher.launchVSCode(
+                bundleIdentifier: "com.microsoft.VSCode",
+                applicationURL: root.appendingPathComponent("Missing.app", isDirectory: true),
+                targetURLs: [root]
+            )
+        }
+
+        do {
+            try await cancelledTask.value
+            XCTFail("Expected CancellationError for pre-cancelled task")
+        } catch is CancellationError {
+            // Expected
+        } catch {
+            XCTFail("Expected CancellationError, got \(error)")
+        }
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ranMarker.path))
+        XCTAssertFalse(fallbackCalled.value)
+    }
+
+    func testSystemExternalAppLauncherVeryShortTimeoutDoesNotLeakChildProcess() async throws {
+        let root = try makeTempDirectory(prefix: "KontextOpenShortTimeout")
+        let fallbackCalled = LockedTestState(false)
+        var pidFiles: [URL] = []
+        defer {
+            for pidFile in pidFiles {
+                killRecordedPIDIfAlive(at: pidFile)
+            }
+        }
+
+        for iteration in 0..<5 {
+            let pidFile = root.appendingPathComponent("child-\(iteration).pid")
+            pidFiles.append(pidFile)
+            let script = try makeExecutableScript(
+                named: "short-timeout-\(iteration).sh",
+                in: root,
+                body: """
+                #!/bin/sh
+                echo $$ > \(shellSingleQuoted(pidFile.path))
+                exec /bin/sleep 30
+                """
+            )
+            let launcher = SystemExternalAppLauncher(
+                openExecutableURL: script,
+                openTimeout: 0.001,
+                killGracePeriod: 0.1,
+                workspaceFallback: { _, _, _ in
+                    fallbackCalled.withLock { $0 = true }
+                }
+            )
+            do {
+                try await launcher.launchVSCode(
+                    bundleIdentifier: "com.microsoft.VSCode",
+                    applicationURL: root.appendingPathComponent("Missing.app", isDirectory: true),
+                    targetURLs: [root]
+                )
+                XCTFail("Expected launchFailed on very short timeout")
+            } catch let error as ActionExecutorError {
+                XCTAssertEqual(error, .launchFailed)
+            }
+        }
+
+        // Allow any hypothetically orphaned child enough time to start and write its PID file.
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        XCTAssertFalse(fallbackCalled.value)
+        for pidFile in pidFiles where FileManager.default.fileExists(atPath: pidFile.path) {
+            let childPID = try readRecordedPID(at: pidFile)
+            assertProcessExited(childPID)
+        }
+    }
+
+    func testSystemExternalAppLauncherStripsElectronRunAsNodeAndPassesExactArguments() async throws {
+        let root = try makeTempDirectory(prefix: "KontextOpenEnvAndArgs")
+        let envOutput = root.appendingPathComponent("env.txt")
+        let argsOutput = root.appendingPathComponent("args.txt")
+        let stdinOutput = root.appendingPathComponent("stdin.txt")
+        let targetOne = try makeDirectory("Project One", in: root)
+        let targetTwo = root.appendingPathComponent("notes.md")
+        try Data("# Notes\n".utf8).write(to: targetTwo)
+
+        let inspectScript = try makeExecutableScript(
+            named: "inspect-open.sh",
+            in: root,
+            body: """
+            #!/bin/sh
+            printf 'ELECTRON_RUN_AS_NODE=%s\n' "${ELECTRON_RUN_AS_NODE+SET}" > \(shellSingleQuoted(envOutput.path))
+            printf 'KONTEXT_TEST_MARKER=%s\n' "${KONTEXT_TEST_MARKER:-}" >> \(shellSingleQuoted(envOutput.path))
+            if IFS= read -r _; then
+              printf 'data\n' > \(shellSingleQuoted(stdinOutput.path))
+            else
+              printf 'eof\n' > \(shellSingleQuoted(stdinOutput.path))
+            fi
+            : > \(shellSingleQuoted(argsOutput.path))
+            for arg in "$@"; do
+              printf '%s\n' "$arg" >> \(shellSingleQuoted(argsOutput.path))
+            done
+            exit 0
+            """
+        )
+
+        let fallbackCalled = LockedTestState(false)
+        let launcher = SystemExternalAppLauncher(
+            openExecutableURL: inspectScript,
+            openTimeout: 5.0,
+            killGracePeriod: 0.2,
+            environmentProvider: {
+                var environment = ProcessInfo.processInfo.environment
+                environment["ELECTRON_RUN_AS_NODE"] = "1"
+                environment["KONTEXT_TEST_MARKER"] = "preserved"
+                return environment
+            },
+            workspaceFallback: { _, _, _ in
+                fallbackCalled.withLock { $0 = true }
+            }
+        )
+
+        try await launcher.launchVSCode(
+            bundleIdentifier: "com.microsoft.VSCode",
+            applicationURL: root.appendingPathComponent("Visual Studio Code.app", isDirectory: true),
+            targetURLs: [targetOne, targetTwo]
+        )
+
+        XCTAssertFalse(fallbackCalled.value)
+        let recordedEnv = try String(contentsOf: envOutput, encoding: .utf8)
+        XCTAssertEqual(
+            recordedEnv,
+            "ELECTRON_RUN_AS_NODE=\nKONTEXT_TEST_MARKER=preserved\n",
+            "ELECTRON_RUN_AS_NODE must be stripped while preserving other environment variables"
+        )
+        let recordedStdin = try String(contentsOf: stdinOutput, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(recordedStdin, "eof", "Child standardInput must be redirected to /dev/null")
+
+        let recordedArgs = try String(contentsOf: argsOutput, encoding: .utf8)
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .dropLast()
+            .map(String.init)
+        XCTAssertEqual(
+            recordedArgs,
+            ["-b", "com.microsoft.VSCode", targetOne.path, targetTwo.path]
+        )
+    }
+
+    func testSystemExternalAppLauncherFallsBackToWorkspaceOnNonZeroExitWithSanitizedEnvironment() async throws {
+        let root = try makeTempDirectory(prefix: "KontextOpenFallback")
+        let failingScript = try makeExecutableScript(
+            named: "fail-open.sh",
+            in: root,
+            body: """
+            #!/bin/sh
+            exit 1
+            """
+        )
+        let appURL = root.appendingPathComponent("Visual Studio Code.app", isDirectory: true)
+        let fallbackCalls = LockedTestState<[(URL, [URL], [String: String])]>([])
+        let launcher = SystemExternalAppLauncher(
+            openExecutableURL: failingScript,
+            openTimeout: 5.0,
+            killGracePeriod: 0.2,
+            environmentProvider: {
+                var environment = ProcessInfo.processInfo.environment
+                environment["ELECTRON_RUN_AS_NODE"] = "1"
+                return environment
+            },
+            workspaceFallback: { applicationURL, targetURLs, environment in
+                fallbackCalls.withLock { $0.append((applicationURL, targetURLs, environment)) }
+            }
+        )
+
+        try await launcher.launchVSCode(
+            bundleIdentifier: "com.microsoft.VSCode",
+            applicationURL: appURL,
+            targetURLs: [root]
+        )
+
+        let calls = fallbackCalls.value
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls.first?.0, appURL)
+        XCTAssertEqual(calls.first?.1, [root])
+        XCTAssertNil(calls.first?.2["ELECTRON_RUN_AS_NODE"])
     }
 
     // MARK: - Helpers
+
+    private func makeExecutableScript(named name: String, in root: URL, body: String) throws -> URL {
+        let scriptURL = root.appendingPathComponent(name)
+        try Data((body + "\n").utf8).write(to: scriptURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+        return scriptURL
+    }
+
+    private func shellSingleQuoted(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private func readRecordedPID(at pidFile: URL) throws -> pid_t {
+        let text = try String(contentsOf: pidFile, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return try XCTUnwrap(pid_t(text), "Expected integer PID in \(pidFile.lastPathComponent)")
+    }
+
+    private func waitForRecordedPID(at pidFile: URL, timeout: TimeInterval) async throws -> pid_t {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if let text = try? String(contentsOf: pidFile, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               let pid = pid_t(text),
+               pid > 0 {
+                return pid
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTFail("Timed out waiting for child process to record its PID")
+        throw CancellationError()
+    }
+
+    private func killRecordedPIDIfAlive(at pidFile: URL) {
+        guard let text = try? String(contentsOf: pidFile, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              let pid = pid_t(text),
+              pid > 0 else {
+            return
+        }
+        _ = Darwin.kill(pid, SIGKILL)
+    }
+
+    private func assertProcessExited(
+        _ pid: pid_t,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let result = Darwin.kill(pid, 0)
+        let errorNumber = errno
+        XCTAssertEqual(result, -1, "Child process \(pid) must not remain alive", file: file, line: line)
+        XCTAssertEqual(errorNumber, ESRCH, "Child process \(pid) must be gone (ESRCH)", file: file, line: line)
+    }
 
     private func makeDirectory(_ name: String, in root: URL) throws -> URL {
         let directory = root.appendingPathComponent(name, isDirectory: true)

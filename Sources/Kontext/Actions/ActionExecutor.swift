@@ -42,55 +42,245 @@ struct SystemExternalAppLauncher: ExternalAppLaunching {
         case succeeded
         case failed
         case timedOut
+        case cancelled
     }
 
     private final class OpenCommandState: @unchecked Sendable {
+        enum AbortReason {
+            case timedOut
+            case cancelled
+        }
+
+        private enum Phase {
+            case notStarted
+            case launching
+            case running(pid: pid_t)
+            case terminated
+            case launchFailed
+        }
+
+        private enum TerminationStage {
+            case none
+            case sentSIGTERM
+            case sentSIGKILL
+        }
+
         private let lock = NSLock()
+        private let timeout: TimeInterval
+        private let killGracePeriod: TimeInterval
+        private var process: Process?
+        private var phase: Phase = .notStarted
+        private var abortReason: AbortReason?
+        private var terminationStage: TerminationStage = .none
         private var finished = false
-        private var timedOut = false
         private var continuation: CheckedContinuation<OpenCommandResult, Never>?
-        private var timer: DispatchSourceTimer?
+        private var timeoutTimer: DispatchSourceTimer?
+        private var killGraceTimer: DispatchSourceTimer?
 
-        func start(
-            continuation: CheckedContinuation<OpenCommandResult, Never>,
-            timeout: TimeInterval,
-            onTimeout: @escaping @Sendable () -> Void
-        ) {
-            lock.withLock {
-                self.continuation = continuation
-                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-                timer.schedule(deadline: .now() + timeout)
-                timer.setEventHandler { [weak self] in
-                    guard let self else { return }
-                    let shouldTimeout = self.lock.withLock { () -> Bool in
-                        guard !self.finished else { return false }
-                        self.timedOut = true
-                        return true
-                    }
-                    if shouldTimeout {
-                        onTimeout()
-                    }
+        init(process: Process, timeout: TimeInterval, killGracePeriod: TimeInterval) {
+            self.process = process
+            self.timeout = max(0, timeout.isFinite ? timeout : 0)
+            self.killGracePeriod = max(0, killGracePeriod.isFinite ? killGracePeriod : 0)
+        }
+
+        func beginLaunch(continuation: CheckedContinuation<OpenCommandResult, Never>) -> Bool {
+            let earlyCompletion: (CheckedContinuation<OpenCommandResult, Never>, OpenCommandResult, Process?)? = lock.withLock {
+                if let abortReason {
+                    let clearedProcess = finishLocked()
+                    return (continuation, Self.result(for: abortReason), clearedProcess)
                 }
-                self.timer = timer
-                timer.resume()
+                self.continuation = continuation
+                self.phase = .launching
+                return nil
+            }
+            if let (continuation, result, clearedProcess) = earlyCompletion {
+                clearedProcess?.terminationHandler = nil
+                continuation.resume(returning: result)
+                return false
+            }
+            return true
+        }
+
+        func handleLaunchSucceeded(pid: pid_t) {
+            let processToTerminate: Process? = lock.withLock {
+                guard case .launching = phase, !finished else {
+                    return nil
+                }
+                phase = .running(pid: pid)
+                if abortReason != nil {
+                    return startTerminationLocked()
+                }
+                armTimeoutTimerLocked()
+                return nil
+            }
+            processToTerminate?.terminate()
+        }
+
+        func handleLaunchFailed() {
+            let completion: (CheckedContinuation<OpenCommandResult, Never>, OpenCommandResult, Process?)? = lock.withLock {
+                guard !finished else {
+                    return nil
+                }
+                phase = .launchFailed
+                let result = abortReason.map(Self.result(for:)) ?? .failed
+                guard let continuation = self.continuation else {
+                    _ = finishLocked()
+                    return nil
+                }
+                let clearedProcess = finishLocked()
+                return (continuation, result, clearedProcess)
+            }
+            if let (continuation, result, clearedProcess) = completion {
+                clearedProcess?.terminationHandler = nil
+                continuation.resume(returning: result)
             }
         }
 
-        func finish(with result: OpenCommandResult) {
-            let resumed: CheckedContinuation<OpenCommandResult, Never>? = lock.withLock {
-                guard !finished else { return nil }
-                finished = true
-                timer?.cancel()
-                timer = nil
-                let continuation = self.continuation
-                self.continuation = nil
-                return continuation
+        func requestAbort(_ reason: AbortReason) {
+            let processToTerminate: Process? = lock.withLock {
+                guard !finished else {
+                    return nil
+                }
+                if abortReason == nil || reason == .cancelled {
+                    abortReason = reason
+                }
+                cancelTimeoutTimerLocked()
+                guard case .running = phase else {
+                    return nil
+                }
+                return startTerminationLocked()
             }
-            resumed?.resume(returning: result)
+            processToTerminate?.terminate()
         }
 
-        var didTimeOut: Bool {
-            lock.withLock { timedOut }
+        func handleProcessTerminated(succeeded: Bool) {
+            let completion: (CheckedContinuation<OpenCommandResult, Never>, OpenCommandResult, Process?)? = lock.withLock {
+                guard !finished else {
+                    return nil
+                }
+                phase = .terminated
+                let result: OpenCommandResult = if let abortReason {
+                    Self.result(for: abortReason)
+                } else {
+                    succeeded ? .succeeded : .failed
+                }
+                guard let continuation = self.continuation else {
+                    _ = finishLocked()
+                    return nil
+                }
+                let clearedProcess = finishLocked()
+                return (continuation, result, clearedProcess)
+            }
+            if let (continuation, result, clearedProcess) = completion {
+                clearedProcess?.terminationHandler = nil
+                continuation.resume(returning: result)
+            }
+        }
+
+        private func handleKillGraceExpired(expectedStage: TerminationStage) {
+            let completion: (CheckedContinuation<OpenCommandResult, Never>, OpenCommandResult, Process?)? = lock.withLock {
+                guard !finished,
+                      terminationStage == expectedStage,
+                      case .running(let pid) = phase else {
+                    return nil
+                }
+                switch expectedStage {
+                case .none:
+                    return nil
+                case .sentSIGTERM:
+                    terminationStage = .sentSIGKILL
+                    cancelKillGraceTimerLocked()
+                    if let process, process.isRunning, pid > 0 {
+                        _ = Darwin.kill(pid, SIGKILL)
+                    }
+                    // Give Foundation.Process a bounded window to reap the killed child so the
+                    // PID is gone before returning, without hanging if the child is unkillable.
+                    armKillGraceTimerLocked(
+                        delay: max(killGracePeriod, 0.5),
+                        expectedStage: .sentSIGKILL
+                    )
+                    return nil
+                case .sentSIGKILL:
+                    let result = Self.result(for: abortReason ?? .timedOut)
+                    guard let continuation = self.continuation else {
+                        _ = finishLocked()
+                        return nil
+                    }
+                    let clearedProcess = finishLocked()
+                    return (continuation, result, clearedProcess)
+                }
+            }
+            if let (continuation, result, clearedProcess) = completion {
+                clearedProcess?.terminationHandler = nil
+                continuation.resume(returning: result)
+            }
+        }
+
+        private func startTerminationLocked() -> Process? {
+            guard terminationStage == .none, let process else {
+                return nil
+            }
+            terminationStage = .sentSIGTERM
+            cancelTimeoutTimerLocked()
+            armKillGraceTimerLocked(delay: killGracePeriod, expectedStage: .sentSIGTERM)
+            return process
+        }
+
+        private func armTimeoutTimerLocked() {
+            cancelTimeoutTimerLocked()
+            timeoutTimer = makeTimer(delay: timeout) { [weak self] in
+                self?.requestAbort(.timedOut)
+            }
+        }
+
+        private func armKillGraceTimerLocked(
+            delay: TimeInterval,
+            expectedStage: TerminationStage
+        ) {
+            cancelKillGraceTimerLocked()
+            killGraceTimer = makeTimer(delay: delay) { [weak self] in
+                self?.handleKillGraceExpired(expectedStage: expectedStage)
+            }
+        }
+
+        private func cancelTimeoutTimerLocked() {
+            timeoutTimer?.cancel()
+            timeoutTimer = nil
+        }
+
+        private func cancelKillGraceTimerLocked() {
+            killGraceTimer?.cancel()
+            killGraceTimer = nil
+        }
+
+        private func finishLocked() -> Process? {
+            finished = true
+            cancelTimeoutTimerLocked()
+            cancelKillGraceTimerLocked()
+            continuation = nil
+            let clearedProcess = process
+            process = nil
+            return clearedProcess
+        }
+
+        private func makeTimer(
+            delay: TimeInterval,
+            handler: @escaping @Sendable () -> Void
+        ) -> DispatchSourceTimer {
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            timer.schedule(deadline: .now() + delay, leeway: .milliseconds(1))
+            timer.setEventHandler(handler: handler)
+            timer.resume()
+            return timer
+        }
+
+        private static func result(for reason: AbortReason) -> OpenCommandResult {
+            switch reason {
+            case .timedOut:
+                .timedOut
+            case .cancelled:
+                .cancelled
+            }
         }
     }
 
@@ -100,19 +290,28 @@ struct SystemExternalAppLauncher: ExternalAppLaunching {
     private let openExecutableURL: URL
     private let openTimeout: TimeInterval
     private let killGracePeriod: TimeInterval
+    private let environmentProvider: @Sendable () -> [String: String]
+    private let workspaceFallback: @Sendable (URL, [URL], [String: String]) async throws -> Void
 
     init(
         openExecutableURL: URL = URL(fileURLWithPath: "/usr/bin/open"),
         openTimeout: TimeInterval = defaultOpenTimeout,
-        killGracePeriod: TimeInterval = defaultKillGracePeriod
+        killGracePeriod: TimeInterval = defaultKillGracePeriod,
+        environmentProvider: @escaping @Sendable () -> [String: String] = {
+            ProcessInfo.processInfo.environment
+        },
+        workspaceFallback: @escaping @Sendable (URL, [URL], [String: String]) async throws -> Void =
+            SystemExternalAppLauncher.openViaWorkspace
     ) {
         self.openExecutableURL = openExecutableURL
         self.openTimeout = openTimeout
         self.killGracePeriod = killGracePeriod
+        self.environmentProvider = environmentProvider
+        self.workspaceFallback = workspaceFallback
     }
 
-    private static var launchEnvironment: [String: String] {
-        var environment = ProcessInfo.processInfo.environment
+    private var launchEnvironment: [String: String] {
+        var environment = environmentProvider()
         // Electron apps (including VS Code) exit immediately as plain Node if
         // launched with ELECTRON_RUN_AS_NODE inherited from a developer host.
         environment.removeValue(forKey: "ELECTRON_RUN_AS_NODE")
@@ -124,67 +323,75 @@ struct SystemExternalAppLauncher: ExternalAppLaunching {
         applicationURL: URL,
         targetURLs: [URL]
     ) async throws {
-        switch await runOpenCommand(bundleIdentifier: bundleIdentifier, targetURLs: targetURLs) {
+        try Task.checkCancellation()
+        let environment = launchEnvironment
+        switch await runOpenCommand(
+            bundleIdentifier: bundleIdentifier,
+            targetURLs: targetURLs,
+            environment: environment
+        ) {
         case .succeeded:
             return
+        case .cancelled:
+            throw CancellationError()
         case .timedOut:
             throw ActionExecutorError.launchFailed
         case .failed:
-            try await openViaWorkspace(applicationURL: applicationURL, targetURLs: targetURLs)
+            try Task.checkCancellation()
+            try await workspaceFallback(applicationURL, targetURLs, environment)
         }
     }
 
     private func runOpenCommand(
         bundleIdentifier: String,
-        targetURLs: [URL]
+        targetURLs: [URL],
+        environment: [String: String]
     ) async -> OpenCommandResult {
         let process = Process()
         process.executableURL = openExecutableURL
         process.arguments = ["-b", bundleIdentifier] + targetURLs.map(\.path)
-        process.environment = Self.launchEnvironment
+        process.environment = environment
+        process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
 
-        let state = OpenCommandState()
-        let timeout = openTimeout
-        let killGrace = killGracePeriod
+        let state = OpenCommandState(
+            process: process,
+            timeout: openTimeout,
+            killGracePeriod: killGracePeriod
+        )
 
-        return await withCheckedContinuation { continuation in
-            state.start(continuation: continuation, timeout: timeout) {
-                if process.isRunning {
-                    process.terminate()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard state.beginLaunch(continuation: continuation) else {
+                    return
                 }
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + killGrace) {
-                    if process.isRunning {
-                        let pid = process.processIdentifier
-                        if pid > 0 {
-                            _ = Darwin.kill(pid, SIGKILL)
-                        }
-                    }
-                    state.finish(with: .timedOut)
+                process.terminationHandler = { terminated in
+                    let succeeded = terminated.terminationReason == .exit && terminated.terminationStatus == 0
+                    state.handleProcessTerminated(succeeded: succeeded)
                 }
-            }
-            process.terminationHandler = { terminated in
-                let result: OpenCommandResult = if state.didTimeOut {
-                    .timedOut
-                } else {
-                    terminated.terminationStatus == 0 ? .succeeded : .failed
+                do {
+                    try process.run()
+                } catch {
+                    process.terminationHandler = nil
+                    state.handleLaunchFailed()
+                    return
                 }
-                state.finish(with: result)
+                state.handleLaunchSucceeded(pid: process.processIdentifier)
             }
-            do {
-                try process.run()
-            } catch {
-                process.terminationHandler = nil
-                state.finish(with: .failed)
-            }
+        } onCancel: {
+            state.requestAbort(.cancelled)
         }
     }
 
-    private func openViaWorkspace(applicationURL: URL, targetURLs: [URL]) async throws {
+    private static func openViaWorkspace(
+        applicationURL: URL,
+        targetURLs: [URL],
+        environment: [String: String]
+    ) async throws {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
-        configuration.environment = Self.launchEnvironment
+        configuration.environment = environment
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             NSWorkspace.shared.open(
                 targetURLs,
