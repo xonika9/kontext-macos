@@ -19,6 +19,7 @@ protocol ProcessRunning: Sendable {
 
 enum SystemProcessRunnerError: Error, Equatable, Sendable, LocalizedError {
     case timedOut
+    case outputTooLarge
 
     var errorDescription: String? {
         appLocalized(
@@ -30,23 +31,44 @@ enum SystemProcessRunnerError: Error, Equatable, Sendable, LocalizedError {
 
 private final class PipeDrainState: @unchecked Sendable {
     private let lock = NSLock()
+    private let maxBytes: Int
     private var buffer = Data()
     private var cancelled = false
+    private var exceededLimit = false
+
+    init(maxBytes: Int) {
+        self.maxBytes = max(0, maxBytes)
+    }
 
     var isCancelled: Bool {
         lock.withLock { cancelled }
+    }
+
+    var didExceedLimit: Bool {
+        lock.withLock { exceededLimit }
     }
 
     func markCancelled() {
         lock.withLock { cancelled = true }
     }
 
-    func append(_ bytes: UnsafeRawBufferPointer) {
+    @discardableResult
+    func append(_ bytes: UnsafeRawBufferPointer) -> Bool {
         guard !bytes.isEmpty else {
-            return
+            return true
         }
-        lock.withLock {
+        return lock.withLock {
+            if cancelled || exceededLimit {
+                return false
+            }
+            if bytes.count > maxBytes - buffer.count {
+                exceededLimit = true
+                cancelled = true
+                buffer.removeAll(keepingCapacity: false)
+                return false
+            }
             buffer.append(bytes.bindMemory(to: UInt8.self))
+            return true
         }
     }
 
@@ -58,16 +80,20 @@ private final class PipeDrainState: @unchecked Sendable {
 struct SystemProcessRunner: ProcessRunning {
     static let defaultTimeout: TimeInterval = 15
     static let defaultTerminationGracePeriod: TimeInterval = 0.25
+    static let defaultMaxOutputBytes = 1 * 1024 * 1024
 
     let timeout: TimeInterval
     let terminationGracePeriod: TimeInterval
+    let maxOutputBytes: Int
 
     init(
         timeout: TimeInterval = SystemProcessRunner.defaultTimeout,
-        terminationGracePeriod: TimeInterval = SystemProcessRunner.defaultTerminationGracePeriod
+        terminationGracePeriod: TimeInterval = SystemProcessRunner.defaultTerminationGracePeriod,
+        maxOutputBytes: Int = SystemProcessRunner.defaultMaxOutputBytes
     ) {
         self.timeout = max(0.01, timeout)
         self.terminationGracePeriod = max(0.01, terminationGracePeriod)
+        self.maxOutputBytes = max(0, maxOutputBytes)
     }
 
     func run(executablePath: String, arguments: [String]) throws -> ProcessResult {
@@ -83,8 +109,10 @@ struct SystemProcessRunner: ProcessRunning {
         process.standardInput = FileHandle.nullDevice
 
         let exitSemaphore = DispatchSemaphore(value: 0)
+        let wakeSemaphore = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in
             exitSemaphore.signal()
+            wakeSemaphore.signal()
         }
 
         do {
@@ -104,7 +132,7 @@ struct SystemProcessRunner: ProcessRunning {
             _ = Darwin.fcntl(readFD, F_SETFL, currentFlags | O_NONBLOCK)
         }
 
-        let drainState = PipeDrainState()
+        let drainState = PipeDrainState(maxBytes: maxOutputBytes)
         let readFinishedSemaphore = DispatchSemaphore(value: 0)
         let ioQueue = DispatchQueue(
             label: "dev.gotacat.Kontext.process-pipe-drain",
@@ -122,8 +150,13 @@ struct SystemProcessRunner: ProcessRunning {
                     return Darwin.read(readFD, baseAddress, rawBuffer.count)
                 }
                 if bytesRead > 0 {
-                    chunk.withUnsafeBytes { rawBuffer in
+                    let accepted = chunk.withUnsafeBytes { rawBuffer in
                         drainState.append(UnsafeRawBufferPointer(rebasing: rawBuffer.prefix(bytesRead)))
+                    }
+                    if !accepted {
+                        readSource.cancel()
+                        wakeSemaphore.signal()
+                        return
                     }
                     continue
                 }
@@ -150,7 +183,17 @@ struct SystemProcessRunner: ProcessRunning {
         readSource.resume()
 
         let deadline = DispatchTime.now() + timeout
-        if exitSemaphore.wait(timeout: deadline) == .timedOut {
+        let waitResult = wakeSemaphore.wait(timeout: deadline)
+
+        if drainState.didExceedLimit {
+            terminateChildProcess(process, exitSemaphore: exitSemaphore)
+            drainState.markCancelled()
+            readSource.cancel()
+            readFinishedSemaphore.wait()
+            throw SystemProcessRunnerError.outputTooLarge
+        }
+
+        if waitResult == .timedOut {
             terminateChildProcess(process, exitSemaphore: exitSemaphore)
             drainState.markCancelled()
             readSource.cancel()
@@ -158,7 +201,18 @@ struct SystemProcessRunner: ProcessRunning {
             throw SystemProcessRunnerError.timedOut
         }
 
-        if readFinishedSemaphore.wait(timeout: deadline) == .timedOut {
+        let readWaitResult = readFinishedSemaphore.wait(timeout: deadline)
+        if drainState.didExceedLimit {
+            terminateChildProcess(process, exitSemaphore: exitSemaphore)
+            drainState.markCancelled()
+            readSource.cancel()
+            if readWaitResult == .timedOut {
+                readFinishedSemaphore.wait()
+            }
+            throw SystemProcessRunnerError.outputTooLarge
+        }
+
+        if readWaitResult == .timedOut {
             drainState.markCancelled()
             readSource.cancel()
             readFinishedSemaphore.wait()
@@ -179,14 +233,24 @@ struct SystemProcessRunner: ProcessRunning {
             return
         }
 
-        process.terminate()
+        if exitSemaphore.wait(timeout: .now()) == .success {
+            process.waitUntilExit()
+            return
+        }
+
+        if process.isRunning {
+            process.terminate()
+        }
         if exitSemaphore.wait(timeout: .now() + terminationGracePeriod) == .success {
+            process.waitUntilExit()
             return
         }
 
         if process.isRunning {
             _ = Darwin.kill(pid, SIGKILL)
-            _ = exitSemaphore.wait(timeout: .now() + terminationGracePeriod)
+            if exitSemaphore.wait(timeout: .now() + terminationGracePeriod) == .success {
+                process.waitUntilExit()
+            }
         }
     }
 }

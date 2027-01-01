@@ -398,6 +398,123 @@ final class FinderExtensionManagerTests: XCTestCase {
         XCTAssertEqual(result.standardOutput, String(repeating: "A", count: expectedByteCount))
     }
 
+    func testSystemProcessRunnerAcceptsStdoutAtExactMaxOutputBytes() throws {
+        let limit = 70 * 1024
+        let runner = SystemProcessRunner(
+            timeout: 5.0,
+            terminationGracePeriod: 0.5,
+            maxOutputBytes: limit
+        )
+
+        let result = try runner.run(
+            executablePath: "/bin/sh",
+            arguments: ["-c", "dd if=/dev/zero bs=1024 count=70 2>/dev/null | tr '\\0' 'A'"]
+        )
+
+        XCTAssertEqual(result.exitCode, 0)
+        XCTAssertEqual(result.standardOutput.utf8.count, limit)
+        XCTAssertEqual(result.standardOutput, String(repeating: "A", count: limit))
+    }
+
+    func testSystemProcessRunnerRejectsStdoutExceedingMaxOutputBytesAndTerminatesChild() throws {
+        let tempDir = try makeTempDirectory(prefix: "kontext-output-limit")
+        let pidFileURL = tempDir.appendingPathComponent("child.pid")
+        addTeardownBlock {
+            if let text = try? String(contentsOf: pidFileURL, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               let pid = pid_t(text),
+               pid > 0
+            {
+                _ = Darwin.kill(pid, SIGKILL)
+            }
+        }
+
+        let secretMarker = "secret-stdout-payload-marker"
+        let limit = 1024
+        let runner = SystemProcessRunner(
+            timeout: 5.0,
+            terminationGracePeriod: 0.5,
+            maxOutputBytes: limit
+        )
+        let start = Date()
+
+        XCTAssertThrowsError(
+            try runner.run(
+                executablePath: "/bin/sh",
+                arguments: [
+                    "-c",
+                    "echo $$ > \"$1\"; printf '%s' \"$2\"; dd if=/dev/zero bs=1024 count=1 2>/dev/null | tr '\\0' 'B'; exec /bin/sleep 30",
+                    "_",
+                    pidFileURL.path,
+                    secretMarker
+                ]
+            )
+        ) { error in
+            XCTAssertEqual(error as? SystemProcessRunnerError, .outputTooLarge)
+            XCTAssertFalse(error.localizedDescription.isEmpty)
+            for fragment in [secretMarker, "/bin/sh", pidFileURL.path] {
+                assertErrorExcludesMarker(error, marker: fragment)
+            }
+        }
+
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertLessThan(elapsed, 3.0, "Overflowing subprocess must be terminated promptly instead of waiting for timeout")
+
+        let pidText = try String(contentsOf: pidFileURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let childPID = try XCTUnwrap(pid_t(pidText))
+        XCTAssertEqual(Darwin.kill(childPID, 0), -1)
+        XCTAssertEqual(errno, ESRCH, "Child process exceeding maxOutputBytes must be terminated")
+
+        let recovered = try runner.run(executablePath: "/bin/echo", arguments: ["recovered"])
+        XCTAssertEqual(recovered, ProcessResult(exitCode: 0, standardOutput: "recovered\n"))
+    }
+
+    func testSystemProcessRunnerRejectsImmediateExitStdoutExceedingMaxOutputBytes() throws {
+        let secretMarker = "secret-fast-exit-marker"
+        let limit = 1024
+        let runner = SystemProcessRunner(
+            timeout: 5.0,
+            terminationGracePeriod: 0.5,
+            maxOutputBytes: limit
+        )
+
+        XCTAssertThrowsError(
+            try runner.run(
+                executablePath: "/bin/sh",
+                arguments: [
+                    "-c",
+                    "printf '%s' \"$1\"; dd if=/dev/zero bs=1024 count=1 2>/dev/null | tr '\\0' 'C'",
+                    "_",
+                    secretMarker
+                ]
+            )
+        ) { error in
+            XCTAssertEqual(error as? SystemProcessRunnerError, .outputTooLarge)
+            for fragment in [secretMarker, "/bin/sh"] {
+                assertErrorExcludesMarker(error, marker: fragment)
+            }
+        }
+    }
+
+    func testCurrentStatusReturnsUnknownAndRegistrationRetriesWhenOutputExceedsLimit() throws {
+        let runner = ProcessRunnerSpy()
+        runner.runError = SystemProcessRunnerError.outputTooLarge
+        let manager = makeManager(runner: runner)
+        let appBundleURL = URL(fileURLWithPath: "/Applications/Kontext.app", isDirectory: true)
+
+        XCTAssertEqual(manager.currentStatus(), .unknown)
+        XCTAssertThrowsError(try manager.ensureRegisteredIfNeeded(currentVersion: "26.12.18.1", appBundleURL: appBundleURL)) { error in
+            XCTAssertEqual(error as? SystemProcessRunnerError, .outputTooLarge)
+            for fragment in ["lsregister", "pluginkit", appBundleURL.path] {
+                assertErrorExcludesMarker(error, marker: fragment)
+            }
+        }
+
+        runner.runError = nil
+        XCTAssertTrue(try manager.ensureRegisteredIfNeeded(currentVersion: "26.12.18.1", appBundleURL: appBundleURL))
+        XCTAssertFalse(try manager.ensureRegisteredIfNeeded(currentVersion: "26.12.18.1", appBundleURL: appBundleURL))
+    }
+
     // MARK: - Helpers
 
     private func makeManager(
