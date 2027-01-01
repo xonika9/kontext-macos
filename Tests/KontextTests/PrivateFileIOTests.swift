@@ -183,6 +183,34 @@ final class PrivateFileIOTests: XCTestCase {
         XCTAssertEqual(replacementAfterStat.st_mode & 0o7777, 0o755)
     }
 
+    func testOpenOrCreatePrivateDirectoryThrowsCreationFailedWhenParentIsRegularFile() throws {
+        let root = try makeTempDirectory(prefix: "private-file-io")
+        let blockerURL = root.appendingPathComponent("blocker")
+        let blockerData = Data("not-a-directory".utf8)
+        try blockerData.write(to: blockerURL)
+        let blockerStat = try lstatItem(at: blockerURL)
+
+        let leafURL = blockerURL
+            .appendingPathComponent("nested", isDirectory: true)
+            .appendingPathComponent("leaf", isDirectory: true)
+        let hookCalled = LockedTestState(false)
+
+        XCTAssertThrowsError(
+            try KontextConstants.openOrCreatePrivateDirectory(
+                at: leafURL,
+                onDirectoryOpened: { hookCalled.withLock { $0 = true } }
+            )
+        ) { error in
+            XCTAssertEqual(error as? KontextPrivateDirectoryError, .creationFailed(ENOTDIR))
+        }
+
+        XCTAssertFalse(hookCalled.value)
+        let afterStat = try lstatItem(at: blockerURL)
+        XCTAssertEqual(afterStat.st_mode & S_IFMT, S_IFREG)
+        XCTAssertEqual(afterStat.st_ino, blockerStat.st_ino)
+        XCTAssertEqual(try Data(contentsOf: blockerURL), blockerData)
+    }
+
     // MARK: - writeAll
 
     func testWriteAllEmptyDataFastPathSucceeds() throws {
@@ -246,24 +274,25 @@ final class PrivateFileIOTests: XCTestCase {
         XCTAssertEqual(collected.value.data, payload)
     }
 
-    func testWriteAllClosedAndReadOnlyDescriptorsReturnFalse() throws {
+    func testWriteAllInvalidAndReadOnlyDescriptorsReturnFalse() throws {
         let root = try makeTempDirectory(prefix: "private-file-io")
         let fileURL = root.appendingPathComponent("readonly")
         try Data("seed".utf8).write(to: fileURL)
 
-        let closedFD = open(fileURL.path, O_WRONLY | O_CLOEXEC)
-        XCTAssertGreaterThanOrEqual(closedFD, 0)
-        XCTAssertEqual(close(closedFD), 0)
         errno = 0
-        XCTAssertFalse(KontextConstants.writeAll(Data("payload".utf8), to: closedFD))
-        XCTAssertEqual(errno, EBADF)
+        let wroteInvalid = KontextConstants.writeAll(Data("payload".utf8), to: -1)
+        let invalidError = errno
+        XCTAssertFalse(wroteInvalid)
+        XCTAssertEqual(invalidError, EBADF)
 
         let readOnlyFD = open(fileURL.path, O_RDONLY | O_CLOEXEC)
         XCTAssertGreaterThanOrEqual(readOnlyFD, 0)
         defer { close(readOnlyFD) }
         errno = 0
-        XCTAssertFalse(KontextConstants.writeAll(Data("payload".utf8), to: readOnlyFD))
-        XCTAssertEqual(errno, EBADF)
+        let wroteReadOnly = KontextConstants.writeAll(Data("payload".utf8), to: readOnlyFD)
+        let readOnlyError = errno
+        XCTAssertFalse(wroteReadOnly)
+        XCTAssertEqual(readOnlyError, EBADF)
     }
 
     // MARK: - readAll
@@ -318,6 +347,24 @@ final class PrivateFileIOTests: XCTestCase {
         defer { close(fd) }
 
         XCTAssertEqual(KontextConstants.readAll(from: fd, maxBytes: payload.count), payload)
+    }
+
+    func testReadAllDescriptorErrorsReturnNil() throws {
+        let root = try makeTempDirectory(prefix: "private-file-io")
+
+        XCTAssertNil(KontextConstants.readAll(from: -1, maxBytes: 16))
+
+        let writeOnlyURL = root.appendingPathComponent("write-only")
+        try Data("seed".utf8).write(to: writeOnlyURL)
+        let writeOnlyFD = open(writeOnlyURL.path, O_WRONLY | O_CLOEXEC)
+        XCTAssertGreaterThanOrEqual(writeOnlyFD, 0)
+        defer { close(writeOnlyFD) }
+        XCTAssertNil(KontextConstants.readAll(from: writeOnlyFD, maxBytes: 16))
+
+        let dirFD = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        XCTAssertGreaterThanOrEqual(dirFD, 0)
+        defer { close(dirFD) }
+        XCTAssertNil(KontextConstants.readAll(from: dirFD, maxBytes: 16))
     }
 
     // MARK: - writePrivateFile
@@ -410,6 +457,47 @@ final class PrivateFileIOTests: XCTestCase {
         XCTAssertEqual(afterStat.st_ino, originalStat.st_ino)
         XCTAssertEqual(afterStat.st_mode & 0o7777, 0o600)
         XCTAssertEqual(try Data(contentsOf: targetURL), originalData)
+    }
+
+    func testWritePrivateFileThrowsWriteFailedOnTempCollisionAndInvalidDirectoryFD() throws {
+        let root = try makeTempDirectory(prefix: "private-file-io")
+        let targetDir = root.appendingPathComponent("store", isDirectory: true)
+        let dirFD = try KontextConstants.openOrCreatePrivateDirectory(at: targetDir)
+        defer { close(dirFD) }
+
+        let existingTempURL = targetDir.appendingPathComponent("existing.tmp")
+        let existingTempData = Data("pre-existing".utf8)
+        try existingTempData.write(to: existingTempURL)
+        XCTAssertEqual(chmod(existingTempURL.path, 0o644), 0)
+        let existingTempStat = try lstatItem(at: existingTempURL)
+
+        XCTAssertThrowsError(
+            try KontextConstants.writePrivateFile(
+                in: dirFD,
+                tempName: "existing.tmp",
+                finalName: "target",
+                data: Data("replacement".utf8)
+            )
+        ) { error in
+            XCTAssertEqual(error as? KontextPrivateFileError, .writeFailed(EEXIST))
+        }
+
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: targetDir.path), ["existing.tmp"])
+        let afterStat = try lstatItem(at: existingTempURL)
+        XCTAssertEqual(afterStat.st_ino, existingTempStat.st_ino)
+        XCTAssertEqual(afterStat.st_mode & 0o7777, 0o644)
+        XCTAssertEqual(try Data(contentsOf: existingTempURL), existingTempData)
+
+        XCTAssertThrowsError(
+            try KontextConstants.writePrivateFile(
+                in: -1,
+                tempName: "item.tmp",
+                finalName: "target",
+                data: Data("payload".utf8)
+            )
+        ) { error in
+            XCTAssertEqual(error as? KontextPrivateFileError, .writeFailed(EBADF))
+        }
     }
 
     // MARK: - Helpers
