@@ -104,6 +104,7 @@ public enum KontextConfigStoreError: Error, Equatable, Sendable {
     case openFailed(Int32)
     case statFailed(Int32)
     case nonRegularFile
+    case unexpectedOwner
     case fileTooLarge
     case readFailed(Int32)
     case writeFailed(Int32)
@@ -134,6 +135,7 @@ public final class KontextConfigStore: @unchecked Sendable {
 
     private let fileURL: URL
     private let fileManager: FileManager
+    private let expectedOwnerUID: uid_t
     private let tempNameGenerator: @Sendable () -> String
     private let onAfterRenameForTesting: (@Sendable () -> Void)?
     private let replaceFile: @Sendable (Int32, String, String) -> Int32
@@ -152,6 +154,7 @@ public final class KontextConfigStore: @unchecked Sendable {
     internal init(
         fileURL: URL,
         fileManager: FileManager = .default,
+        expectedOwnerUID: uid_t = getuid(),
         replaceFile: @escaping @Sendable (Int32, String, String) -> Int32 = { directory, source, destination in
             renameat(directory, source, directory, destination) == 0 ? 0 : errno
         },
@@ -160,13 +163,14 @@ public final class KontextConfigStore: @unchecked Sendable {
     ) {
         self.fileURL = fileURL
         self.fileManager = fileManager
+        self.expectedOwnerUID = expectedOwnerUID
         self.replaceFile = replaceFile
         self.tempNameGenerator = tempNameGenerator
         self.onAfterRenameForTesting = onAfterRenameForTesting
     }
 
     /// Unconditionally reads and decodes the config file from a pinned regular-file descriptor.
-    /// Throws on missing, non-regular, symlinked, oversized, or malformed files.
+    /// Throws on missing, non-regular, symlinked, foreign-owned, oversized, or malformed files.
     public func load() throws -> KontextConfig {
         let (descriptor, _) = try openAndValidateForReading()
         defer {
@@ -284,6 +288,11 @@ public final class KontextConfigStore: @unchecked Sendable {
         guard (fileStat.st_mode & S_IFMT) == S_IFREG else {
             close(descriptor)
             throw KontextConfigStoreError.nonRegularFile
+        }
+
+        guard fileStat.st_uid == expectedOwnerUID else {
+            close(descriptor)
+            throw KontextConfigStoreError.unexpectedOwner
         }
 
         guard fileStat.st_size >= 0, fileStat.st_size <= Int64(Self.maxConfigBytes) else {

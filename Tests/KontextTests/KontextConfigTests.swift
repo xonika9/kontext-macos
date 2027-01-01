@@ -575,4 +575,79 @@ final class KontextConfigTests: XCTestCase {
         let entries = try FileManager.default.contentsOfDirectory(atPath: directory.path)
         XCTAssertEqual(entries, ["config.json"])
     }
+
+    func testForeignOwnedConfigIsRejectedOnLoadLoadCachedAndSave() throws {
+        let directory = try makeTempDirectory()
+        let fileURL = directory.appendingPathComponent("config.json")
+        let foreignUID = getuid() &+ 1
+
+        let initial = KontextConfig(actions: [
+            ActionEntry(id: .copyPath, isEnabled: false),
+            ActionEntry(id: .openInVSCode, isEnabled: true),
+            ActionEntry(id: .createFile, isEnabled: true)
+        ])
+        let updated = KontextConfig(actions: [
+            ActionEntry(id: .createFile, isEnabled: false),
+            ActionEntry(id: .openInVSCode, isEnabled: false),
+            ActionEntry(id: .copyPath, isEnabled: true)
+        ])
+        let attempted = KontextConfig(actions: [
+            ActionEntry(id: .createFile, isEnabled: true),
+            ActionEntry(id: .copyPath, isEnabled: false),
+            ActionEntry(id: .openInVSCode, isEnabled: false)
+        ])
+
+        let warmForeignStore = KontextConfigStore(
+            fileURL: fileURL,
+            expectedOwnerUID: foreignUID
+        )
+        // Creating a missing file warms the cache; subsequent access sees the existing file as foreign-owned.
+        try warmForeignStore.save(initial)
+
+        let ownerStore = KontextConfigStore(fileURL: fileURL)
+        try ownerStore.save(updated)
+        let updatedBytes = try Data(contentsOf: fileURL)
+
+        XCTAssertThrowsError(try warmForeignStore.load()) { error in
+            XCTAssertEqual(error as? KontextConfigStoreError, .unexpectedOwner)
+        }
+        XCTAssertEqual(warmForeignStore.loadCached(), initial)
+        warmForeignStore.invalidateCacheStamp()
+        XCTAssertEqual(warmForeignStore.loadCached(), initial)
+
+        XCTAssertThrowsError(try warmForeignStore.save(attempted)) { error in
+            XCTAssertEqual(error as? KontextConfigStoreError, .unexpectedOwner)
+        }
+        XCTAssertEqual(try Data(contentsOf: fileURL), updatedBytes)
+        XCTAssertEqual(warmForeignStore.loadCached(), initial)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), ["config.json"])
+
+        let coldForeignStore = KontextConfigStore(
+            fileURL: fileURL,
+            expectedOwnerUID: foreignUID
+        )
+        XCTAssertThrowsError(try coldForeignStore.load()) { error in
+            XCTAssertEqual(error as? KontextConfigStoreError, .unexpectedOwner)
+        }
+        XCTAssertEqual(coldForeignStore.loadCached(), .default)
+    }
+
+    func testOwnedConfigWithWiderPermissionsRemainsReadable() throws {
+        let directory = try makeTempDirectory()
+        let fileURL = directory.appendingPathComponent("config.json")
+        let store = KontextConfigStore(fileURL: fileURL)
+
+        let config = KontextConfig(actions: [
+            ActionEntry(id: .openInVSCode, isEnabled: false),
+            ActionEntry(id: .copyPath, isEnabled: true),
+            ActionEntry(id: .createFile, isEnabled: true)
+        ])
+        try store.save(config)
+        XCTAssertEqual(chmod(fileURL.path, 0o644), 0)
+
+        let freshStore = KontextConfigStore(fileURL: fileURL)
+        XCTAssertEqual(try freshStore.load(), config)
+        XCTAssertEqual(freshStore.loadCached(), config)
+        XCTAssertEqual(try posixPermissions(at: fileURL), 0o644)
+    }
 }
