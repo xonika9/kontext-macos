@@ -18,7 +18,7 @@ smoke_pids=()
 typeset -A smoke_start_tokens
 smoke_temp_root=
 smoke_data_dir=
-url_dispatcher_script=
+url_dispatcher_bin=
 registered_app=
 registered_appex=
 lsregister_tool=$(command -v lsregister 2>/dev/null || true)
@@ -478,14 +478,92 @@ SWIFT
 
 dispatch_kontext_url() {
   local url=$1
-  if [[ -z "$url_dispatcher_script" ]]; then
-    url_dispatcher_script="$smoke_temp_root/dispatch-url.swift"
+  if [[ -z "$url_dispatcher_bin" ]]; then
+    local url_dispatcher_script="$smoke_temp_root/dispatch-url.swift"
+    url_dispatcher_bin="$smoke_temp_root/dispatch-url"
     write_url_dispatcher_script "$url_dispatcher_script"
+    swiftc "$url_dispatcher_script" -o "$url_dispatcher_bin" >/dev/null 2>&1 || {
+      url_dispatcher_bin=
+      print -u2 "Could not compile URL dispatcher for smoke test"
+      return 1
+    }
   fi
-  print -rn -- "$url" | swift "$url_dispatcher_script" "$target_app_path" >/dev/null 2>&1 || {
+  print -rn -- "$url" | "$url_dispatcher_bin" "$target_app_path" >/dev/null 2>&1 || {
     print -u2 "Could not dispatch a kontext URL to target application: $target_app_path"
     return 1
   }
+}
+
+pluginkit_lists_appex() {
+  local listing=$1 expected_id=$2 expected_path=$3 helper_script=
+  read -r -d '' helper_script <<'PY' || true
+import os
+import sys
+
+expected_id, expected_path = sys.argv[1:]
+
+
+def extract_extension_path(remainder):
+    if "\t" in remainder:
+        fields = [field.strip() for field in remainder.split("\t")]
+        fields = [field for field in fields if field]
+        if fields and fields[-1].startswith("/"):
+            return fields[-1]
+        return None
+
+    trimmed = remainder.strip()
+    if not trimmed:
+        return None
+    if trimmed.startswith("/"):
+        return trimmed
+    index = trimmed.find(" /")
+    if index != -1:
+        return trimmed[index + 1:]
+    return None
+
+
+def parse_extension_path(raw_line, bundle_id):
+    trimmed = raw_line.strip(" \t")
+    if not trimmed:
+        return None
+
+    if len(trimmed) >= 2 and trimmed[1] in (" ", "\t"):
+        after_flag = trimmed[2:].lstrip(" \t")
+    else:
+        after_flag = trimmed
+
+    if not after_flag.startswith(bundle_id):
+        return None
+
+    after_id = after_flag[len(bundle_id):]
+    if not after_id:
+        remainder = after_id
+    elif after_id[0] == "(":
+        close_paren = after_id.find(")")
+        if close_paren == -1:
+            return None
+        after_paren = after_id[close_paren + 1:]
+        if after_paren and after_paren[0] not in (" ", "\t"):
+            return None
+        remainder = after_paren
+    elif after_id[0] in (" ", "\t"):
+        remainder = after_id
+    else:
+        return None
+
+    path = extract_extension_path(remainder)
+    if path is None:
+        return None
+    return os.path.realpath(path)
+
+
+expected_canonical = os.path.realpath(expected_path)
+for line in sys.stdin.read().splitlines():
+    if parse_extension_path(line, expected_id) == expected_canonical:
+        sys.exit(0)
+sys.exit(1)
+PY
+  print -r -- "$listing" | python3 -c "$helper_script" "$expected_id" "$expected_path"
 }
 
 wait_for_file() {
@@ -1253,7 +1331,7 @@ pluginkit -a "$appex_path" >/dev/null 2>&1 \
   || fail "Could not register Finder extension with pluginkit: $appex_path"
 plugin_listing=$(pluginkit -m -v -D -i "$appex_bundle_identifier" 2>/dev/null) \
   || fail "Could not query pluginkit for $appex_bundle_identifier"
-print -r -- "$plugin_listing" | grep -F -- "$appex_path" >/dev/null \
+pluginkit_lists_appex "$plugin_listing" "$appex_bundle_identifier" "$appex_path" \
   || fail "pluginkit does not list the staged Finder extension: $appex_path"
 
 pluginkit -r "$appex_path" >/dev/null 2>&1 || true
@@ -1263,7 +1341,7 @@ deadline=$((SECONDS + 5))
 while true; do
   plugin_listing=$(pluginkit -m -v -D -i "$appex_bundle_identifier" 2>/dev/null) \
     || fail "Could not query pluginkit for $appex_bundle_identifier"
-  if ! print -r -- "$plugin_listing" | grep -F -- "$appex_path" >/dev/null; then
+  if ! pluginkit_lists_appex "$plugin_listing" "$appex_bundle_identifier" "$appex_path"; then
     break
   fi
   if (( SECONDS >= deadline )); then

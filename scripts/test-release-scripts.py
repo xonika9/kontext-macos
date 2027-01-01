@@ -2886,7 +2886,7 @@ while True:
     time.sleep(1)
 '''
 
-FAKE_SWIFT_SCRIPT = r'''#!/usr/bin/env python3
+FAKE_URL_DISPATCHER_SCRIPT = r'''#!/usr/bin/env python3
 import os
 from pathlib import Path
 import sys
@@ -2901,23 +2901,16 @@ def log(message):
         handle.write("{} {}\n".format(os.getpid(), message))
 
 
-if len(sys.argv) != 3:
+if len(sys.argv) != 2:
     log("dispatch_bad_argc {}".format(len(sys.argv)))
     sys.exit(2)
 
-script_text = Path(sys.argv[1]).read_text()
-target_app = sys.argv[2]
-if "NSWorkspace.shared.open" not in script_text or "withApplicationAt:" not in script_text:
-    log("dispatch_unexpected_script")
-    sys.exit(1)
+target_app = sys.argv[1]
 url = sys.stdin.read().strip()
 token_fixture = state / "fixture.token"
 marker = token_fixture.read_text().strip() if token_fixture.exists() else ""
 
 if marker:
-    if marker in script_text:
-        log("token_leaked_in_script")
-        sys.exit(1)
     if any(marker in arg for arg in sys.argv):
         log("token_leaked_in_argv")
         sys.exit(1)
@@ -2986,6 +2979,53 @@ maybe_kill_primary()
 sys.exit(0)
 '''
 
+FAKE_SWIFTC_SCRIPT = f'''#!/usr/bin/env python3
+import os
+from pathlib import Path
+import sys
+
+state = Path(os.environ["FAKE_APP_STATE"])
+DISPATCHER_BODY = {FAKE_URL_DISPATCHER_SCRIPT!r}
+
+
+def log(message):
+    with open(state / "events.log", "a") as handle:
+        handle.write("{{}} {{}}\\n".format(os.getpid(), message))
+
+
+if len(sys.argv) != 4 or sys.argv[2] != "-o":
+    log("swiftc_bad_args {{}}".format(sys.argv[1:]))
+    sys.exit(2)
+
+source_path = Path(sys.argv[1])
+output_path = Path(sys.argv[3])
+script_text = source_path.read_text()
+if "NSWorkspace.shared.open" not in script_text or "withApplicationAt:" not in script_text:
+    log("dispatch_unexpected_script")
+    sys.exit(1)
+
+token_fixture = state / "fixture.token"
+marker = token_fixture.read_text().strip() if token_fixture.exists() else ""
+if marker:
+    if marker in script_text:
+        log("token_leaked_in_script")
+        sys.exit(1)
+    if any(marker in arg for arg in sys.argv):
+        log("token_leaked_in_argv")
+        sys.exit(1)
+    if any(marker in k or marker in v for k, v in os.environ.items()):
+        log("token_leaked_in_env")
+        sys.exit(1)
+
+count_file = state / "swiftc.count"
+compile_count = int(count_file.read_text().strip()) + 1 if count_file.exists() else 1
+count_file.write_text(str(compile_count))
+log("swiftc_compile {{}}".format(source_path.name))
+output_path.write_text(DISPATCHER_BODY)
+os.chmod(output_path, 0o755)
+sys.exit(0)
+'''
+
 FAKE_PLUGINKIT_SCRIPT = r'''#!/bin/sh
 state="$FAKE_APP_STATE"
 echo "pluginkit $*" >> "$state/events.log"
@@ -3008,8 +3048,17 @@ case "$1" in
       fi
       shift
     done
-    if [ -f "$state/pluginkit.added" ]; then
-      printf '+   %s(26.11.22.1) %s\n' "$id" "$(cat "$state/pluginkit.added")"
+    if [ "${FAKE_PLUGINKIT_ONLY_BACKUP_PATH:-0}" = "1" ] && [ -f "$state/pluginkit.added" ]; then
+      added="$(cat "$state/pluginkit.added")"
+      printf '+    %s(26.11.22.1)\t00000000-0000-0000-0000-000000000001\t2026-11-22 00:00:00 +0000\t%s.bak\n' "$id" "$added"
+    elif [ -f "$state/pluginkit.added" ]; then
+      added="$(cat "$state/pluginkit.added")"
+      if [ "${FAKE_PLUGINKIT_EXTRA_BACKUP_PATH:-0}" = "1" ]; then
+        printf '+    %s(26.11.22.1)\t00000000-0000-0000-0000-000000000001\t2026-11-22 00:00:00 +0000\t%s.bak\n' "$id" "$added"
+      fi
+      printf '+   %s(26.11.22.1) %s\n' "$id" "$added"
+    elif [ "${FAKE_PLUGINKIT_EXTRA_BACKUP_PATH:-0}" = "1" ] && [ -n "${FAKE_PLUGINKIT_BACKUP_PATH:-}" ]; then
+      printf '+    %s(26.11.22.1)\t00000000-0000-0000-0000-000000000001\t2026-11-22 00:00:00 +0000\t%s.bak\n' "$id" "$FAKE_PLUGINKIT_BACKUP_PATH"
     fi
     ;;
 esac
@@ -3058,7 +3107,11 @@ exit 0
 echo "unexpected_open_called" >> "$FAKE_APP_STATE/events.log"
 exit 1
 ''')
-        write_executable(self.bin / "swift", FAKE_SWIFT_SCRIPT)
+        write_executable(self.bin / "swift", '''#!/bin/sh
+echo "unexpected_swift_called $*" >> "$FAKE_APP_STATE/events.log"
+exit 1
+''')
+        write_executable(self.bin / "swiftc", FAKE_SWIFTC_SCRIPT)
         write_executable(self.bin / "otool", '''#!/bin/sh
 flag="$1"
 target="$2"
@@ -3206,6 +3259,9 @@ exit 0
         self.assertNotIn("token_leaked_in_argv", events)
         self.assertNotIn("token_leaked_in_env", events)
         self.assertNotIn("unexpected_open_called", events)
+        self.assertNotIn("unexpected_swift_called", events)
+        self.assertEqual((self.state / "swiftc.count").read_text().strip(), "1")
+        self.assertEqual((self.state / "dispatch.count").read_text().strip(), "3")
         self.assertIn(f"dispatch_target {self.app.resolve()}", events)
         self.assertIn("launch 1 normal skip_registration=1", events)
         self.assertIn("primary_claimed", events)
@@ -3381,6 +3437,29 @@ exit 0
         )
         self.assertNotEqual(stale_result.returncode, 0)
         self.assertIn("Stale Finder extension registration remains in pluginkit", stale_result.stderr)
+        self.assertTrue(self.wait_not_running(self.read_pid("primary.pid")))
+
+    def test_smoke_test_pluginkit_uses_exact_path_matching(self):
+        only_backup = self.run_smoke(
+            "normal", extra_env={"FAKE_PLUGINKIT_ONLY_BACKUP_PATH": "1"}
+        )
+        self.assertNotEqual(only_backup.returncode, 0)
+        self.assertIn("pluginkit does not list the staged Finder extension", only_backup.stderr)
+        self.assertTrue(self.wait_not_running(self.read_pid("primary.pid")))
+
+        for entry in list(self.state.iterdir()):
+            entry.unlink()
+        appex_path = self.app.resolve() / EXTENSION
+        with_backup = self.run_smoke(
+            "normal",
+            extra_env={
+                "FAKE_PLUGINKIT_EXTRA_BACKUP_PATH": "1",
+                "FAKE_PLUGINKIT_BACKUP_PATH": str(appex_path),
+            },
+        )
+        self.assertEqual(with_backup.returncode, 0, with_backup.stdout + with_backup.stderr)
+        self.assertIn(f"Smoke test passed: {self.app.resolve()}", with_backup.stdout)
+        self.assertEqual(list(self.tmpdir.iterdir()), [])
         self.assertTrue(self.wait_not_running(self.read_pid("primary.pid")))
 
     def test_concurrent_foreign_launch_is_never_signaled(self):
