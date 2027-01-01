@@ -1719,6 +1719,59 @@ exec /bin/mv "$@"
         self.assertFalse(marker.exists())
         self.assertEqual([entry.name for entry in (self.root / "dist").iterdir()], ["Kontext.app"])
 
+    def test_package_app_replaces_broken_symlink_and_restores_on_failure(self):
+        _, fake_bin = self.prepare_package_fixture()
+        dist_dir = self.root / "dist"
+        dist_dir.mkdir(parents=True, exist_ok=True)
+        app_path = dist_dir / "Kontext.app"
+        dangling_target = self.root / "missing-app-target"
+        app_path.symlink_to(dangling_target)
+
+        swap_bin = self.root / "package-symlink-swap-fail-bin"
+        swap_bin.mkdir()
+        write_executable(
+            swap_bin / "mv",
+            '''#!/bin/zsh
+if [[ "$1" == *".kontext-package."* && "$2" == *"/dist/Kontext.app" ]]; then
+  exit 1
+fi
+if [[ "${FAIL_RESTORE:-0}" == "1" && "$1" == *".kontext-backup."* && "$2" == *"/dist/Kontext.app" ]]; then
+  exit 1
+fi
+exec /bin/mv "$@"
+''',
+        )
+        failed = self.run_script("package-app.sh", env=env_with_path(swap_bin, fake_bin))
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("restored previous bundle", failed.stderr)
+        self.assertTrue(app_path.is_symlink())
+        self.assertEqual(os.readlink(app_path), str(dangling_target))
+        self.assertEqual([entry.name for entry in dist_dir.iterdir()], ["Kontext.app"])
+
+        unrestored = self.run_script(
+            "package-app.sh",
+            env=env_with_path(swap_bin, fake_bin, FAIL_RESTORE="1"),
+        )
+        self.assertNotEqual(unrestored.returncode, 0)
+        self.assertIn("could not restore previous bundle", unrestored.stderr)
+        self.assertFalse(app_path.is_symlink())
+        self.assertFalse(app_path.exists())
+        backups = list(dist_dir.glob(".kontext-backup.*"))
+        self.assertEqual(len(backups), 1)
+        backup_app = backups[0] / "Kontext.app"
+        self.assertTrue(backup_app.is_symlink())
+        self.assertEqual(os.readlink(backup_app), str(dangling_target))
+        self.assertEqual(list(dist_dir.glob(".kontext-package.*")), [])
+
+        shutil.rmtree(backups[0])
+        app_path.symlink_to(dangling_target)
+        succeeded = self.run_script("package-app.sh", env=env_with_path(fake_bin))
+        self.assertEqual(succeeded.returncode, 0, succeeded.stdout + succeeded.stderr)
+        self.assertFalse(app_path.is_symlink())
+        self.assertTrue(app_path.is_dir())
+        self.assertFalse(dangling_target.exists())
+        self.assertEqual([entry.name for entry in dist_dir.iterdir()], ["Kontext.app"])
+
     def test_build_release_artifacts_atomic_staging_preserves_previous_on_every_failure(self):
         self.git("init", "-q")
         self.install_dist_app()
@@ -1824,6 +1877,67 @@ exec /bin/mv "$@"
         )
         self.assertIn("New staged release notes.", (artifacts / "RELEASE_NOTES.md").read_text())
         self.assertNotEqual(self.snapshot_directory_hashes(artifacts), before)
+        self.assert_no_staging_leftovers()
+
+    def test_build_release_artifacts_replaces_broken_symlink_and_restores_on_failure(self):
+        self.git("init", "-q")
+        self.install_dist_app()
+        fake_bin = self.prepare_staged_build_stubs()
+        base_env = env_with_path(fake_bin)
+        release_dir = self.root / "dist/release"
+        dangling_target = self.root / "missing-release-target"
+        release_dir.symlink_to(dangling_target)
+
+        swap_bin = self.root / "release-symlink-swap-fail-bin"
+        swap_bin.mkdir()
+        write_executable(
+            swap_bin / "mv",
+            '''#!/bin/zsh
+if [[ "$1" == *".release-staging."* && "$2" == *"/dist/release" ]]; then
+  exit 1
+fi
+if [[ "${FAIL_RESTORE:-0}" == "1" && "$1" == *".release-backup."* && "$2" == *"/dist/release" ]]; then
+  exit 1
+fi
+exec /bin/mv "$@"
+''',
+        )
+        failed = self.run_script(
+            "build-release-artifacts.sh",
+            env=env_with_path(swap_bin, fake_bin),
+        )
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("restored previous artifacts", failed.stderr)
+        self.assertTrue(release_dir.is_symlink())
+        self.assertEqual(os.readlink(release_dir), str(dangling_target))
+        self.assert_no_staging_leftovers()
+
+        unrestored = self.run_script(
+            "build-release-artifacts.sh",
+            env=env_with_path(swap_bin, fake_bin, FAIL_RESTORE="1"),
+        )
+        self.assertNotEqual(unrestored.returncode, 0)
+        self.assertIn("could not restore previous artifacts", unrestored.stderr)
+        self.assertFalse(release_dir.is_symlink())
+        self.assertFalse(release_dir.exists())
+        backups = list((self.root / "dist").glob(".release-backup.*"))
+        self.assertEqual(len(backups), 1)
+        backup_dir = backups[0] / "release"
+        self.assertTrue(backup_dir.is_symlink())
+        self.assertEqual(os.readlink(backup_dir), str(dangling_target))
+        self.assertEqual(list((self.root / "dist").glob(".release-staging.*")), [])
+
+        shutil.rmtree(backups[0])
+        release_dir.symlink_to(dangling_target)
+        succeeded = self.run_script("build-release-artifacts.sh", env=base_env)
+        self.assertEqual(succeeded.returncode, 0, succeeded.stdout + succeeded.stderr)
+        self.assertFalse(release_dir.is_symlink())
+        self.assertTrue(release_dir.is_dir())
+        self.assertFalse(dangling_target.exists())
+        self.assertEqual(
+            sorted(path.name for path in release_dir.iterdir()),
+            sorted([self.dmg_name, "appcast.xml", "SHA256SUMS", "RELEASE_NOTES.md"]),
+        )
         self.assert_no_staging_leftovers()
 
     def test_verify_release_artifacts_require_notes_flag_preserves_downloaded_mode(self):

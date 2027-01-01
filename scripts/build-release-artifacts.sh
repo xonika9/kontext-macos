@@ -20,14 +20,14 @@ backup_dir=
 swapped=0
 
 cleanup() {
-  if [[ -n "$staging_dir" && -e "$staging_dir" ]]; then
+  if [[ -n "$staging_dir" && ( -e "$staging_dir" || -L "$staging_dir" ) ]]; then
     rm -rf "$staging_dir"
   fi
-  if (( ! swapped )) && [[ -n "$backup_dir" && -e "$backup_dir" && ! -e "$release_dir" ]]; then
+  if (( ! swapped )) && [[ -n "$backup_dir" && ( -e "$backup_dir" || -L "$backup_dir" ) && ! -e "$release_dir" && ! -L "$release_dir" ]]; then
     mv "$backup_dir" "$release_dir" || true
   fi
-  if [[ -n "$backup_root" && -e "$backup_root" ]]; then
-    if (( swapped )) || [[ ! -e "$backup_dir" ]]; then
+  if [[ -n "$backup_root" && ( -e "$backup_root" || -L "$backup_root" ) ]]; then
+    if (( swapped )) || [[ ! -e "$backup_dir" && ! -L "$backup_dir" ]]; then
       rm -rf "$backup_root"
     fi
   fi
@@ -70,7 +70,7 @@ rm -rf "$staging_dir/old_updates"
 
 "$release_repo_root/scripts/verify-release-artifacts.sh" --require-release-notes "$staging_dir"
 
-if [[ -e "$release_dir" ]]; then
+if [[ -e "$release_dir" || -L "$release_dir" ]]; then
   backup_root=$(mktemp -d "$release_parent/.release-backup.XXXXXX")
   backup_dir="$backup_root/release"
   mv "$release_dir" "$backup_dir"

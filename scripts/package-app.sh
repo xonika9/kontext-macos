@@ -22,14 +22,14 @@ backup_app=
 swapped=0
 
 cleanup() {
-  if [[ -n "$staging_root" && -e "$staging_root" ]]; then
+  if [[ -n "$staging_root" && ( -e "$staging_root" || -L "$staging_root" ) ]]; then
     rm -rf "$staging_root"
   fi
-  if (( ! swapped )) && [[ -n "$backup_app" && -e "$backup_app" && ! -e "$app_path" ]]; then
+  if (( ! swapped )) && [[ -n "$backup_app" && ( -e "$backup_app" || -L "$backup_app" ) && ! -e "$app_path" && ! -L "$app_path" ]]; then
     mv "$backup_app" "$app_path" || true
   fi
-  if [[ -n "$backup_root" && -e "$backup_root" ]]; then
-    if (( swapped )) || [[ ! -e "$backup_app" ]]; then
+  if [[ -n "$backup_root" && ( -e "$backup_root" || -L "$backup_root" ) ]]; then
+    if (( swapped )) || [[ ! -e "$backup_app" && ! -L "$backup_app" ]]; then
       rm -rf "$backup_root"
     fi
   fi
@@ -208,7 +208,7 @@ plutil -lint "$staging_app/Contents/Info.plist"
 plutil -lint "$staging_appex/Contents/Info.plist"
 KONTEXT_SMOKE_STATIC_ONLY=1 "$release_repo_root/scripts/smoke-test-app.sh" "$staging_app"
 
-if [[ -e "$app_path" ]]; then
+if [[ -e "$app_path" || -L "$app_path" ]]; then
   backup_root=$(mktemp -d "$dist_dir/.kontext-backup.XXXXXX")
   backup_app="$backup_root/Kontext.app"
   mv "$app_path" "$backup_app"
