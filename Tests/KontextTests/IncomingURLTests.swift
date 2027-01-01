@@ -92,6 +92,37 @@ final class IncomingURLTests: XCTestCase {
         XCTAssertTrue(try harness.pendingQueueFileNames().isEmpty)
     }
 
+    func testColdStartMissedForwardedURLNotificationDrainsWhenHandlersAttach() async throws {
+        let harness = try makeHarness()
+        let token = try harness.tokenStore.ensureToken()
+
+        XCTAssertEqual(harness.primaryGate.claimSession(), .primary)
+        XCTAssertEqual(harness.secondaryGate.claimSession(), .secondary)
+
+        let missedURL = try harness.createFileURL(templateID: "md", token: token)
+        harness.secondaryGate.forwardURLToPrimary(missedURL)
+        // Simulate distnoted not yet delivering the distributed notification during cold start.
+        XCTAssertEqual(try harness.pendingQueueFileNames().count, 1)
+        XCTAssertTrue(try harness.destinationFileNames().isEmpty)
+
+        harness.delegate.attachIncomingURLHandlers()
+        await harness.delegate.waitForIncomingURLCommands()
+
+        XCTAssertEqual(try harness.destinationFileNames(), ["Untitled.md"])
+        XCTAssertEqual(harness.revealer.revealedBatches.count, 1)
+        XCTAssertTrue(
+            try harness.pendingQueueFileNames().isEmpty,
+            "Pending URL file must be drained and deleted when handlers attach"
+        )
+
+        // A delayed notification arriving after attachment must not execute the command again.
+        harness.notificationCenter.deliver(KontextConstants.forwardedURLNotification)
+        await harness.delegate.waitForIncomingURLCommands()
+
+        XCTAssertEqual(try harness.destinationFileNames(), ["Untitled.md"])
+        XCTAssertEqual(harness.revealer.revealedBatches.count, 1)
+    }
+
     // MARK: - Authorization boundary end-to-end
 
     func testUnauthorizedCommandsCreateNoFilesAndSubsequentValidCommandSucceeds() async throws {

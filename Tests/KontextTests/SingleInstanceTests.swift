@@ -558,6 +558,56 @@ final class SingleInstanceGateTests: XCTestCase {
         XCTAssertEqual(channel.forwardedURLObserverCount, 1)
     }
 
+    func testAttachingForwardedURLHandlerDrainsQueueFilesMissedBeforeNotification() throws {
+        let supportDirectory = try makeTempDirectory(prefix: "kontext-gate-cold-start")
+        let lockURL = supportDirectory.appendingPathComponent("instance.lock")
+        let pendingDirectory = supportDirectory.appendingPathComponent("pending-urls", isDirectory: true)
+        let spy = NotificationCenterSpy()
+        let activationName = Notification.Name("test.activate.\(UUID().uuidString)")
+        let makeRealGate = {
+            SingleInstanceGate(
+                lock: InstanceLock(url: lockURL),
+                channel: DistributedActivationChannel(
+                    name: activationName,
+                    forwardedURLName: KontextConstants.forwardedURLNotification,
+                    center: spy,
+                    pendingURLsDirectory: pendingDirectory
+                ),
+                sleep: { _ in }
+            )
+        }
+
+        let primary = makeRealGate()
+        let secondary = makeRealGate()
+        XCTAssertEqual(primary.claimSession(), .primary)
+        XCTAssertEqual(secondary.claimSession(), .secondary)
+
+        let missedURL = URL(string: "kontext://run?action=createFile&token=abc&target=%2Ftmp")!
+        secondary.forwardURLToPrimary(missedURL)
+        XCTAssertEqual(spy.postedNotifications.count, 1)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: pendingDirectory.path).count, 1)
+
+        // Attaching a handler on a non-primary gate must not drain the primary's queue.
+        var secondaryReceived: [URL] = []
+        secondary.onForwardedURL = { secondaryReceived.append($0) }
+        XCTAssertTrue(secondaryReceived.isEmpty)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: pendingDirectory.path).count, 1)
+
+        // Intentionally do not deliver the distributed notification before attaching the handler.
+        var received: [URL] = []
+        primary.onForwardedURL = { received.append($0) }
+        XCTAssertEqual(received, [missedURL])
+        XCTAssertTrue(
+            try FileManager.default.contentsOfDirectory(atPath: pendingDirectory.path).isEmpty,
+            "Attaching onForwardedURL must drain and remove queued files left by missed cold-start notifications"
+        )
+
+        // A delayed notification or handler re-attachment must not deliver the URL a second time.
+        spy.deliver(KontextConstants.forwardedURLNotification)
+        primary.onForwardedURL = { received.append($0) }
+        XCTAssertEqual(received, [missedURL])
+    }
+
     private func makeGate(
         channel: ActivationChannelSpy,
         lockURL: URL? = nil,
@@ -1034,6 +1084,65 @@ final class DistributedActivationChannelTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: pendingDirectory.path))
     }
 
+    func testReObservingActivationAndForwardedURLsRemovesPriorObservers() throws {
+        let pendingDirectory = makePendingDirectory()
+        let center = TrackingNotificationCenterSpy()
+        let activationName = Notification.Name("test.activate.\(UUID().uuidString)")
+        let channel = DistributedActivationChannel(
+            name: activationName,
+            forwardedURLName: KontextConstants.forwardedURLNotification,
+            center: center,
+            pendingURLsDirectory: pendingDirectory
+        )
+
+        let firstActivations = LockedTestState(0)
+        let secondActivations = LockedTestState(0)
+        channel.observeActivationRequests {
+            firstActivations.withLock { $0 += 1 }
+        }
+        XCTAssertEqual(center.activeObserverCount(for: activationName), 1)
+        XCTAssertEqual(center.removedObserverCount, 0)
+
+        channel.observeActivationRequests {
+            secondActivations.withLock { $0 += 1 }
+        }
+        XCTAssertEqual(center.activeObserverCount(for: activationName), 1)
+        XCTAssertEqual(center.removedObserverCount, 1)
+
+        center.deliver(activationName)
+        XCTAssertEqual(firstActivations.value, 0, "Replaced activation observer must not fire")
+        XCTAssertEqual(secondActivations.value, 1)
+
+        let firstURLs = LockedTestState<[URL]>([])
+        let secondURLs = LockedTestState<[URL]>([])
+        channel.observeForwardedURLs { url in
+            firstURLs.withLock { $0.append(url) }
+        }
+        XCTAssertEqual(center.activeObserverCount(for: KontextConstants.forwardedURLNotification), 1)
+        XCTAssertEqual(center.removedObserverCount, 1)
+
+        channel.observeForwardedURLs { url in
+            secondURLs.withLock { $0.append(url) }
+        }
+        XCTAssertEqual(center.activeObserverCount(for: KontextConstants.forwardedURLNotification), 1)
+        XCTAssertEqual(center.removedObserverCount, 2)
+
+        let url = URL(string: "kontext://run?action=copyPath&token=abc&target=%2Ftmp")!
+        try ForwardedURLQueue(directoryURL: pendingDirectory).enqueue(url)
+        center.deliver(KontextConstants.forwardedURLNotification)
+
+        XCTAssertTrue(firstURLs.value.isEmpty, "Replaced forwarded-URL observer must not fire")
+        XCTAssertEqual(secondURLs.value, [url])
+    }
+
+    func testEnqueueRejectsRootDirectoryAsUnavailableQueueDirectory() {
+        let queue = ForwardedURLQueue(directoryURL: URL(fileURLWithPath: "/", isDirectory: true))
+        let url = URL(string: "kontext://run?action=copyPath&token=abc&target=%2Ftmp")!
+        XCTAssertThrowsError(try queue.enqueue(url)) { error in
+            XCTAssertEqual(error as? ForwardedURLQueue.QueueError, .unavailableQueueDirectory)
+        }
+    }
+
     private func makeChannel(
         center: NotificationCenterSpy,
         pendingDirectory: URL
@@ -1054,5 +1163,63 @@ final class DistributedActivationChannelTests: XCTestCase {
             try? FileManager.default.removeItem(at: directory.deletingLastPathComponent())
         }
         return directory
+    }
+}
+
+private final class TrackingNotificationCenterSpy: InstanceNotificationCenter, Sendable {
+    private struct State {
+        var activeByToken: [ObjectIdentifier: Notification.Name?] = [:]
+        var removedCount = 0
+    }
+
+    private let inner = NotificationCenterSpy()
+    private let state = LockedTestState(State())
+
+    var removedObserverCount: Int {
+        state.value.removedCount
+    }
+
+    func activeObserverCount(for name: Notification.Name) -> Int {
+        state.value.activeByToken.values.filter { $0 == name }.count
+    }
+
+    func addObserver(
+        forName name: Notification.Name?,
+        object: Any?,
+        queue: OperationQueue?,
+        using block: @escaping @Sendable (Notification) -> Void
+    ) -> any NSObjectProtocol {
+        let token = inner.addObserver(forName: name, object: object, queue: queue, using: block)
+        state.withLock { $0.activeByToken[ObjectIdentifier(token)] = name }
+        return token
+    }
+
+    func removeObserver(_ observer: Any) {
+        if let object = observer as? NSObject {
+            state.withLock {
+                if $0.activeByToken.removeValue(forKey: ObjectIdentifier(object)) != nil {
+                    $0.removedCount += 1
+                }
+            }
+        }
+        inner.removeObserver(observer)
+    }
+
+    func postNotificationName(
+        _ name: Notification.Name,
+        object: String?,
+        userInfo: [AnyHashable: Any]?,
+        deliverImmediately: Bool
+    ) {
+        inner.postNotificationName(
+            name,
+            object: object,
+            userInfo: userInfo,
+            deliverImmediately: deliverImmediately
+        )
+    }
+
+    func deliver(_ name: Notification.Name) {
+        inner.deliver(name)
     }
 }

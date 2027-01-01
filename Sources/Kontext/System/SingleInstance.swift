@@ -388,55 +388,15 @@ final class ForwardedURLQueue: @unchecked Sendable {
     }
 
     private func openPinnedQueueDirectory() throws -> Int32 {
-        let dirDescriptor: Int32
-        let existingDescriptor = open(
-            directoryURL.path,
-            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-        )
-        if existingDescriptor >= 0 {
-            dirDescriptor = existingDescriptor
-        } else if errno == ENOENT {
-            do {
-                try fileManager.createDirectory(
-                    at: directoryURL.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
-            } catch {
-                throw QueueError.unavailableQueueDirectory
-            }
-            if mkdir(directoryURL.path, 0o700) != 0 && errno != EEXIST {
-                throw QueueError.unavailableQueueDirectory
-            }
-            let createdDescriptor = open(
-                directoryURL.path,
-                O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        do {
+            return try KontextConstants.openOrCreatePrivateDirectory(
+                at: directoryURL,
+                fileManager: fileManager,
+                onDirectoryOpened: onDirectoryOpened
             )
-            guard createdDescriptor >= 0 else {
-                throw QueueError.unavailableQueueDirectory
-            }
-            dirDescriptor = createdDescriptor
-        } else {
+        } catch {
             throw QueueError.unavailableQueueDirectory
         }
-
-        var dirStat = stat()
-        guard fstat(dirDescriptor, &dirStat) == 0,
-              (dirStat.st_mode & S_IFMT) == S_IFDIR,
-              dirStat.st_uid == getuid() else {
-            close(dirDescriptor)
-            throw QueueError.unavailableQueueDirectory
-        }
-
-        onDirectoryOpened()
-
-        if (dirStat.st_mode & 0o7777) != 0o700 {
-            guard fchmod(dirDescriptor, 0o700) == 0 else {
-                close(dirDescriptor)
-                throw QueueError.unavailableQueueDirectory
-            }
-        }
-
-        return dirDescriptor
     }
 }
 
@@ -445,6 +405,13 @@ protocol InstanceActivationChannel: AnyObject {
     func postActivationRequest()
     func observeForwardedURLs(_ handler: @escaping @Sendable (URL) -> Void)
     func postForwardedURL(_ url: URL)
+    func drainPendingForwardedURLs() -> [URL]
+}
+
+extension InstanceActivationChannel {
+    func drainPendingForwardedURLs() -> [URL] {
+        []
+    }
 }
 
 final class DistributedActivationChannel: InstanceActivationChannel {
@@ -479,6 +446,10 @@ final class DistributedActivationChannel: InstanceActivationChannel {
     }
 
     func observeActivationRequests(_ handler: @escaping @Sendable () -> Void) {
+        if let activationObserver {
+            center.removeObserver(activationObserver)
+            self.activationObserver = nil
+        }
         activationObserver = center.addObserver(
             forName: name,
             object: nil,
@@ -498,6 +469,10 @@ final class DistributedActivationChannel: InstanceActivationChannel {
     }
 
     func observeForwardedURLs(_ handler: @escaping @Sendable (URL) -> Void) {
+        if let forwardedURLObserver {
+            center.removeObserver(forwardedURLObserver)
+            self.forwardedURLObserver = nil
+        }
         let pendingURLs = pendingURLs
         let deliverPendingURLs: @Sendable () -> Void = {
             for url in pendingURLs.drain() {
@@ -512,6 +487,10 @@ final class DistributedActivationChannel: InstanceActivationChannel {
             deliverPendingURLs()
         }
         deliverPendingURLs()
+    }
+
+    func drainPendingForwardedURLs() -> [URL] {
+        pendingURLs.drain()
     }
 
     func postForwardedURL(_ url: URL) {
@@ -564,14 +543,19 @@ final class SingleInstanceGate {
 
     var onForwardedURL: ((URL) -> Void)? {
         didSet {
-            guard let handler = onForwardedURL,
-                  !pendingForwardedURLs.isEmpty else {
+            guard let handler = onForwardedURL else {
                 return
             }
             let urls = pendingForwardedURLs
             pendingForwardedURLs.removeAll()
             for url in urls {
                 handler(url)
+            }
+            guard claim == .primary else {
+                return
+            }
+            for url in channel.drainPendingForwardedURLs() {
+                handleForwardedURL(url)
             }
         }
     }

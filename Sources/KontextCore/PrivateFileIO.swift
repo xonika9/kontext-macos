@@ -24,7 +24,8 @@ extension KontextConstants {
     /// Intermediate parent directories are created with default permissions and never chmodded.
     public static func openOrCreatePrivateDirectory(
         at directoryURL: URL,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        onDirectoryOpened: (@Sendable () -> Void)? = nil
     ) throws -> Int32 {
         let path = EnclosingHost.normalizedPathWithoutTrailingSlashes(directoryURL.standardizedFileURL.path)
         guard !path.isEmpty, path != "/" else {
@@ -65,6 +66,8 @@ extension KontextConstants {
             close(descriptor)
             throw KontextPrivateDirectoryError.invalidDirectory
         }
+
+        onDirectoryOpened?()
 
         if (directoryStat.st_mode & 0o7777) != 0o700 {
             guard fchmod(descriptor, 0o700) == 0 else {
