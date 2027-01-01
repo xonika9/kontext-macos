@@ -16,6 +16,8 @@ cleanup() {
   rm -rf "$staging_root"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 content_dir="$staging_root/content"
 staged_dmg="$staging_root/$dmg_name"

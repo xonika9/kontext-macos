@@ -1223,6 +1223,119 @@ EOF
             (self.root / "dist/release" / self.dmg_name).read_text(), TEST_MESSAGE
         )
 
+    def test_make_dmg_cleans_up_staging_dir_on_sigterm(self):
+        self.install_dist_app()
+        ready = self.root / "dmg-ready"
+        dmg_tmp = self.root / "dmg-tmp"
+        dmg_tmp.mkdir()
+        fake_bin = self.root / "dmg-term-bin"
+        fake_bin.mkdir()
+        write_executable(
+            fake_bin / "hdiutil",
+            f'''#!/bin/zsh
+if [[ "$1" == "create" ]]; then
+  : > '{ready}'
+  exec sleep 30
+fi
+exit 1
+''',
+        )
+        env = env_with_path(fake_bin, TMPDIR=dmg_tmp)
+        proc = subprocess.Popen(
+            ["/bin/zsh", str(self.scripts / "make-dmg.sh")],
+            cwd=self.root,
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(ready.exists(), "hdiutil create stub did not start")
+            self.assertEqual(len(list(dmg_tmp.glob("kontext-dmg.*"))), 1)
+            os.killpg(proc.pid, signal.SIGTERM)
+            _, stderr = proc.communicate(timeout=10)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate(timeout=5)
+        self.assertEqual(proc.returncode, 143, stderr)
+        self.assertEqual(list(dmg_tmp.glob("kontext-dmg.*")), [])
+
+    def test_package_app_cleans_up_staging_dir_on_sigterm(self):
+        _, fake_bin = self.prepare_package_fixture()
+        prev_app = self.install_dist_app()
+        before = self.snapshot_directory_hashes(prev_app)
+        ready = self.root / "package-ready"
+        pkg_tmp = self.root / "package-tmp"
+        pkg_tmp.mkdir()
+        write_executable(
+            fake_bin / "ditto",
+            f'''#!/bin/zsh
+: > '{ready}'
+exec sleep 30
+''',
+        )
+        env = env_with_path(fake_bin, TMPDIR=pkg_tmp)
+        proc = subprocess.Popen(
+            ["/bin/zsh", str(self.scripts / "package-app.sh")],
+            cwd=self.root,
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(ready.exists(), "ditto stub did not start")
+            dist_dir = self.root / "dist"
+            self.assertEqual(len(list(dist_dir.glob(".kontext-package.*"))), 1)
+            os.killpg(proc.pid, signal.SIGTERM)
+            _, stderr = proc.communicate(timeout=10)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.communicate(timeout=5)
+        self.assertEqual(proc.returncode, 143, stderr)
+        self.assertEqual([entry.name for entry in (self.root / "dist").iterdir()], ["Kontext.app"])
+        self.assertEqual(self.snapshot_directory_hashes(prev_app), before)
+        self.assertEqual(list(pkg_tmp.glob("kontext-package.*")), [])
+
+    def test_package_app_atomic_swap_restores_previous_and_cleans_up(self):
+        _, fake_bin = self.prepare_package_fixture()
+        prev_app = self.install_dist_app()
+        marker = prev_app / "Contents/Resources/previous-marker.txt"
+        marker.write_text("previous-bundle\n")
+        before = self.snapshot_directory_hashes(prev_app)
+
+        swap_bin = self.root / "package-swap-fail-bin"
+        swap_bin.mkdir()
+        write_executable(
+            swap_bin / "mv",
+            '''#!/bin/zsh
+if [[ "$1" == *".kontext-package."* && "$2" == *"/dist/Kontext.app" ]]; then
+  exit 1
+fi
+exec /bin/mv "$@"
+''',
+        )
+        failed = self.run_script("package-app.sh", env=env_with_path(swap_bin, fake_bin))
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("restored previous bundle", failed.stderr)
+        self.assertEqual(self.snapshot_directory_hashes(prev_app), before)
+        self.assertEqual([entry.name for entry in (self.root / "dist").iterdir()], ["Kontext.app"])
+
+        succeeded = self.run_script("package-app.sh", env=env_with_path(fake_bin))
+        self.assertEqual(succeeded.returncode, 0, succeeded.stdout + succeeded.stderr)
+        self.assertFalse(marker.exists())
+        self.assertEqual([entry.name for entry in (self.root / "dist").iterdir()], ["Kontext.app"])
+
     def test_build_release_artifacts_atomic_staging_preserves_previous_on_every_failure(self):
         self.git("init", "-q")
         self.install_dist_app()

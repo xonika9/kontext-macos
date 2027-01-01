@@ -11,15 +11,32 @@ executable_path="$bin_path/Kontext"
 extension_executable_path="$bin_path/KontextFinderSync"
 sparkle_framework_path="$bin_path/Sparkle.framework"
 extension_entitlements_path="$release_repo_root/Sources/KontextFinderSync/Resources/KontextFinderSync.entitlements"
-staging_root=$(mktemp -d "${TMPDIR:-/tmp}/kontext-package.XXXXXX")
+dist_dir=${app_path:h}
+install -d "$dist_dir"
+staging_root=$(mktemp -d "$dist_dir/.kontext-package.XXXXXX")
 staging_app="$staging_root/Kontext.app"
 staging_appex="$staging_app/Contents/PlugIns/KontextFinderSync.appex"
 staged_sparkle="$staging_app/Contents/Frameworks/Sparkle.framework"
+backup_root=
+backup_app=
+swapped=0
 
 cleanup() {
-  rm -rf "$staging_root"
+  if [[ -n "$staging_root" && -e "$staging_root" ]]; then
+    rm -rf "$staging_root"
+  fi
+  if (( ! swapped )) && [[ -n "$backup_app" && -e "$backup_app" && ! -e "$app_path" ]]; then
+    mv "$backup_app" "$app_path" || true
+  fi
+  if [[ -n "$backup_root" && -e "$backup_root" ]]; then
+    if (( swapped )) || [[ ! -e "$backup_app" ]]; then
+      rm -rf "$backup_root"
+    fi
+  fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 validate_sparkle_and_list_macho() {
   python3 - "$1" "$2" <<'PY'
@@ -191,8 +208,22 @@ plutil -lint "$staging_app/Contents/Info.plist"
 plutil -lint "$staging_appex/Contents/Info.plist"
 KONTEXT_SMOKE_STATIC_ONLY=1 "$release_repo_root/scripts/smoke-test-app.sh" "$staging_app"
 
-install -d "$release_repo_root/dist"
-rm -rf "$app_path"
-mv "$staging_app" "$app_path"
+if [[ -e "$app_path" ]]; then
+  backup_root=$(mktemp -d "$dist_dir/.kontext-backup.XXXXXX")
+  backup_app="$backup_root/Kontext.app"
+  mv "$app_path" "$backup_app"
+  if ! mv "$staging_app" "$app_path"; then
+    mv "$backup_app" "$app_path" \
+      || fail "Failed to replace $app_path and could not restore previous bundle from $backup_app"
+    fail "Failed to replace $app_path; restored previous bundle"
+  fi
+  swapped=1
+  rm -rf "$backup_root"
+  backup_root=
+  backup_app=
+else
+  mv "$staging_app" "$app_path"
+  swapped=1
+fi
 
 print "Packaged $app_path"
