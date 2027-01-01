@@ -50,16 +50,26 @@ final class UpdateErrorMappingTests: XCTestCase {
     )
     private let readDataFailure = UpdateReport.failed(message: "Couldn't read the update information.")
     private let authenticityFailure = UpdateReport.failed(message: "Couldn't verify the update's authenticity.")
+    private let installationFailure = UpdateReport.failed(message: "Couldn't install the update.")
+    private let translocatedFailure = UpdateReport.failed(
+        message: "Copy the app to Applications and launch it from there, otherwise updates can't be installed."
+    )
 
     func testSparkleErrorCodesMapToStableReports() {
         let cases: [(code: Int, expected: UpdateReport)] = [
             (Int(SUError.noUpdateError.rawValue), .noUpdateFound),
             (Int(SUError.installationCanceledError.rawValue), .cancelledByUser),
             (Int(SUError.installationAuthorizeLaterError.rawValue), .cancelledByUser),
+            (Int(SUError.runningTranslocated.rawValue), translocatedFailure),
+            (Int(SUError.resumeAppcastError.rawValue), readDataFailure),
             (Int(SUError.signatureError.rawValue), authenticityFailure),
             (Int(SUError.downloadError.rawValue), connectivityFailure),
             (Int(SUError.temporaryDirectoryError.rawValue), temporaryDirectoryFailure),
             (Int(SUError.insecureFeedURLError.rawValue), .failed(message: "The update feed URL must use HTTPS.")),
+            (4000, installationFailure),
+            (Int(SUError.installationError.rawValue), installationFailure),
+            (4999, installationFailure),
+            (5000, genericFailure),
             (99_999, genericFailure)
         ]
         for testCase in cases {
@@ -119,7 +129,10 @@ final class UpdateErrorMappingTests: XCTestCase {
             NSURLErrorCannotFindHost,
             NSURLErrorCannotConnectToHost,
             NSURLErrorNetworkConnectionLost,
-            NSURLErrorDNSLookupFailed
+            NSURLErrorDNSLookupFailed,
+            NSURLErrorInternationalRoamingOff,
+            NSURLErrorCallIsActive,
+            NSURLErrorDataNotAllowed
         ] {
             let systemDescription = "Synthetic URLSession failure \(code) for \(syntheticURL)"
             let error = NSError(
@@ -200,12 +213,89 @@ final class UpdateErrorMappingTests: XCTestCase {
             ("appcastParseError without underlying", sparkleError(.appcastParseError), readDataFailure),
             ("appcastParseError with XML underlying", sparkleError(.appcastParseError, underlying: xmlUnderlying), readDataFailure),
             ("appcastError without network", sparkleError(.appcastError), readDataFailure),
+            ("resumeAppcastError without network", sparkleError(.resumeAppcastError), readDataFailure),
             ("signatureError with network underlying", sparkleError(.signatureError, underlying: offlineUnderlying), authenticityFailure),
             ("installationCanceledError with network underlying", sparkleError(.installationCanceledError, underlying: offlineUnderlying), .cancelledByUser)
         ]
         for (name, error, expected) in cases {
             XCTAssertEqual(UpdateErrorMapping.report(forError: error), expected, name)
         }
+    }
+
+    func testNestedAuthenticityErrorPreventsConnectivityOverrideUnderFeedError() {
+        let offlineUnderlying = NSError(
+            domain: NSURLErrorDomain,
+            code: NSURLErrorNotConnectedToInternet
+        )
+
+        for authCode in [3000, Int(SUError.signatureError.rawValue), 3999] {
+            let authError = NSError(
+                domain: SUSparkleErrorDomain,
+                code: authCode,
+                userInfo: [NSUnderlyingErrorKey: offlineUnderlying]
+            )
+            for feedCode in [
+                Int(SUError.appcastError.rawValue),
+                Int(SUError.appcastParseError.rawValue),
+                Int(SUError.resumeAppcastError.rawValue)
+            ] {
+                let outer = NSError(
+                    domain: SUSparkleErrorDomain,
+                    code: feedCode,
+                    userInfo: [NSUnderlyingErrorKey: authError]
+                )
+                XCTAssertEqual(
+                    UpdateErrorMapping.report(forError: outer),
+                    readDataFailure,
+                    "feedCode=\(feedCode) authCode=\(authCode)"
+                )
+            }
+        }
+
+        let neutralIntermediate = NSError(
+            domain: "KontextTestDomain",
+            code: 1,
+            userInfo: [NSUnderlyingErrorKey: offlineUnderlying]
+        )
+        let appcastWithNeutralWrapper = NSError(
+            domain: SUSparkleErrorDomain,
+            code: Int(SUError.appcastError.rawValue),
+            userInfo: [NSUnderlyingErrorKey: neutralIntermediate]
+        )
+        XCTAssertEqual(
+            UpdateErrorMapping.report(forError: appcastWithNeutralWrapper),
+            connectivityFailure
+        )
+    }
+
+    func testUnderlyingConnectivityTraversalStopsAtDepthLimit() {
+        func wrappedAppcastError(intermediateWrappers: Int) -> NSError {
+            var current = NSError(
+                domain: NSURLErrorDomain,
+                code: NSURLErrorNotConnectedToInternet
+            )
+            for index in 0..<intermediateWrappers {
+                current = NSError(
+                    domain: "KontextTestDomain",
+                    code: index,
+                    userInfo: [NSUnderlyingErrorKey: current]
+                )
+            }
+            return NSError(
+                domain: SUSparkleErrorDomain,
+                code: Int(SUError.appcastError.rawValue),
+                userInfo: [NSUnderlyingErrorKey: current]
+            )
+        }
+
+        XCTAssertEqual(
+            UpdateErrorMapping.report(forError: wrappedAppcastError(intermediateWrappers: 7)),
+            connectivityFailure
+        )
+        XCTAssertEqual(
+            UpdateErrorMapping.report(forError: wrappedAppcastError(intermediateWrappers: 8)),
+            readDataFailure
+        )
     }
 
     func testTemporaryDirectoryErrorMapsToLocalStorageFailureRatherThanConnectivity() {
@@ -289,6 +379,100 @@ final class UpdateViewModelTests: XCTestCase {
         model.handle(.cancelledByUser)
 
         XCTAssertEqual(model.state, .idle)
+    }
+
+    func testUserChoiceMappingCoversChoicesAcrossStages() {
+        let stages: [SPUUserUpdateStage] = [.notDownloaded, .downloaded, .installing]
+        for stage in stages {
+            XCTAssertEqual(
+                SparkleUpdaterService.report(forUserChoice: .skip, stage: stage),
+                .cancelledByUser,
+                "skip at stage \(stage.rawValue)"
+            )
+            XCTAssertNil(
+                SparkleUpdaterService.report(forUserChoice: .install, stage: stage),
+                "install at stage \(stage.rawValue)"
+            )
+        }
+
+        XCTAssertEqual(
+            SparkleUpdaterService.report(forUserChoice: .dismiss, stage: .notDownloaded),
+            .cancelledByUser
+        )
+        XCTAssertEqual(
+            SparkleUpdaterService.report(forUserChoice: .dismiss, stage: .downloaded),
+            .cancelledByUser
+        )
+        XCTAssertNil(
+            SparkleUpdaterService.report(forUserChoice: .dismiss, stage: .installing)
+        )
+    }
+
+    func testSkippingOrNonInstallingDismissClearsAvailableUpdateToIdle() {
+        let cancellingCases: [(choice: SPUUserUpdateChoice, stage: SPUUserUpdateStage)] = [
+            (.skip, .notDownloaded),
+            (.skip, .downloaded),
+            (.skip, .installing),
+            (.dismiss, .notDownloaded),
+            (.dismiss, .downloaded)
+        ]
+
+        for testCase in cancellingCases {
+            let checker = UpdateCheckerSpy()
+            let model = makeModel(checker: checker)
+
+            model.checkForUpdates()
+            model.handle(.foundUpdate(version: "26.12.18.1"))
+            XCTAssertEqual(model.state, .available(version: "26.12.18.1"))
+
+            if let report = SparkleUpdaterService.report(
+                forUserChoice: testCase.choice,
+                stage: testCase.stage
+            ) {
+                model.handle(report)
+            }
+            model.handle(.updateCycleFinished)
+
+            XCTAssertEqual(
+                model.state,
+                .idle,
+                "choice=\(testCase.choice.rawValue) stage=\(testCase.stage.rawValue)"
+            )
+            XCTAssertTrue(model.canCheck)
+        }
+    }
+
+    func testInstallAndInstallingDismissPreserveAvailableUpdateState() {
+        let preservingCases: [(choice: SPUUserUpdateChoice, stage: SPUUserUpdateStage)] = [
+            (.install, .notDownloaded),
+            (.install, .downloaded),
+            (.install, .installing),
+            (.dismiss, .installing)
+        ]
+
+        for testCase in preservingCases {
+            let checker = UpdateCheckerSpy()
+            let model = makeModel(checker: checker)
+
+            model.checkForUpdates()
+            model.handle(.foundUpdate(version: "26.12.18.1"))
+            XCTAssertEqual(model.state, .available(version: "26.12.18.1"))
+
+            if let report = SparkleUpdaterService.report(
+                forUserChoice: testCase.choice,
+                stage: testCase.stage
+            ) {
+                model.handle(report)
+            }
+            model.handle(.updateCycleFinished)
+
+            XCTAssertEqual(
+                model.state,
+                .available(version: "26.12.18.1"),
+                "choice=\(testCase.choice.rawValue) stage=\(testCase.stage.rawValue)"
+            )
+            XCTAssertTrue(model.canCheck)
+        }
     }
 
     func testFailureIsShownAndDoesNotBlockTheNextCheck() {

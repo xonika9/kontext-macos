@@ -44,6 +44,22 @@ final class SparkleUpdaterService: UpdateChecking {
         NSApplication.shared.activate()
         controller.updater.checkForUpdates()
     }
+
+    nonisolated static func report(
+        forUserChoice choice: SPUUserUpdateChoice,
+        stage: SPUUserUpdateStage
+    ) -> UpdateReport? {
+        switch choice {
+        case .skip:
+            return .cancelledByUser
+        case .dismiss:
+            return stage == .installing ? nil : .cancelledByUser
+        case .install:
+            return nil
+        @unknown default:
+            return nil
+        }
+    }
 }
 
 @MainActor
@@ -83,6 +99,20 @@ private final class SparkleDelegateBridge: NSObject, SPUUpdaterDelegate,
 
     func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
         report(.foundUpdate(version: item.displayVersionString))
+    }
+
+    func updater(
+        _ updater: SPUUpdater,
+        userDidMake choice: SPUUserUpdateChoice,
+        forUpdate updateItem: SUAppcastItem,
+        state: SPUUserUpdateState
+    ) {
+        if let updateReport = SparkleUpdaterService.report(
+            forUserChoice: choice,
+            stage: state.stage
+        ) {
+            report(updateReport)
+        }
     }
 
     func updaterDidNotFindUpdate(_ updater: SPUUpdater) {
