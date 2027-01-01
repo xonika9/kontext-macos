@@ -2,8 +2,10 @@
 
 import atexit
 import base64
+import concurrent.futures
 import fcntl
 import hashlib
+import multiprocessing
 import os
 from pathlib import Path
 import plistlib
@@ -19,11 +21,18 @@ import unittest
 REPOSITORY = Path(__file__).resolve().parent.parent
 
 
+_PYTHON3_SHIM_ENV = "_KONTEXT_TEST_PYTHON3_SHIM_DIR"
+
+
 def _expose_running_interpreter_as_python3():
     """Resolve child-script python3 calls to this interpreter, skipping PATH shims."""
+    existing = os.environ.get(_PYTHON3_SHIM_ENV)
+    if existing and os.path.islink(os.path.join(existing, "python3")):
+        return
     bin_dir = tempfile.mkdtemp(prefix="kontext-python3-")
     os.symlink(sys.executable, os.path.join(bin_dir, "python3"))
     atexit.register(shutil.rmtree, bin_dir, ignore_errors=True)
+    os.environ[_PYTHON3_SHIM_ENV] = bin_dir
     os.environ["PATH"] = os.pathsep.join([bin_dir, os.environ.get("PATH", "")])
 
 
@@ -365,9 +374,9 @@ class ReleaseScriptTests(unittest.TestCase):
         )
 
     def stub_signature_verifier(self):
-        """Accept every signature so secret-scan cases skip compiling CryptoKit code."""
+        """Accept every signature so non-crypto cases skip compiling CryptoKit code."""
         fake_bin = self.root / "fake-swift-bin"
-        fake_bin.mkdir()
+        fake_bin.mkdir(exist_ok=True)
         write_executable(fake_bin / "swift", "#!/bin/sh\nexit 0\n")
         return env_with_path(fake_bin)
 
@@ -1444,23 +1453,30 @@ exec /bin/mv "$@"
         self.assert_no_staging_leftovers()
 
     def test_verify_release_artifacts_require_notes_flag_preserves_downloaded_mode(self):
+        env = self.stub_signature_verifier()
         staged = self.root / "staged release"
         self.make_artifacts(staged)
 
-        result = self.run_script("verify-release-artifacts.sh", staged)
+        result = self.run_script("verify-release-artifacts.sh", staged, env=env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-        result = self.run_script("verify-release-artifacts.sh", "--require-release-notes", staged)
+        result = self.run_script(
+            "verify-release-artifacts.sh", "--require-release-notes", staged, env=env
+        )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Release notes are missing", result.stderr)
 
         (staged / "RELEASE_NOTES.md").write_text("")
-        result = self.run_script("verify-release-artifacts.sh", "--require-release-notes", staged)
+        result = self.run_script(
+            "verify-release-artifacts.sh", "--require-release-notes", staged, env=env
+        )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Release notes are empty", result.stderr)
 
         (staged / "RELEASE_NOTES.md").write_text("Fixture notes\n")
-        result = self.run_script("verify-release-artifacts.sh", "--require-release-notes", staged)
+        result = self.run_script(
+            "verify-release-artifacts.sh", "--require-release-notes", staged, env=env
+        )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_next_version_continues_todays_sequence(self):
@@ -1608,9 +1624,10 @@ exec /bin/mv "$@"
         )
         self.assertEqual(metadata_check.returncode, 0, metadata_check.stdout + metadata_check.stderr)
 
+        env = self.stub_signature_verifier()
         for mode, _, arguments in self.artifact_modes():
             with self.subTest(mode=mode):
-                result = self.run_script("verify-release-artifacts.sh", *arguments)
+                result = self.run_script("verify-release-artifacts.sh", *arguments, env=env)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_missing_signature_tool_blocks_verification(self):
@@ -1705,14 +1722,15 @@ exec /bin/mv "$@"
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_default_verification_still_requires_local_notes(self):
+        env = self.stub_signature_verifier()
         artifacts = self.root / "dist/release"
         self.make_artifacts(artifacts)
         notes = artifacts / "RELEASE_NOTES.md"
         notes.write_text("Fixture notes\n")
-        result = self.run_script("verify-release-artifacts.sh")
+        result = self.run_script("verify-release-artifacts.sh", env=env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         notes.unlink()
-        result = self.run_script("verify-release-artifacts.sh")
+        result = self.run_script("verify-release-artifacts.sh", env=env)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Release notes", result.stderr)
 
@@ -2501,6 +2519,7 @@ exit 0
                 self.assert_static_smoke_fails(app, *messages)
 
     def test_varied_xml_formatting_and_checksum_order_pass_in_both_modes(self):
+        env = self.stub_signature_verifier()
         for mode, directory, arguments in self.artifact_modes():
             length = (directory / self.dmg_name).stat().st_size
             formatted = f"""<?xml version='1.0' encoding='UTF-8'?>
@@ -2531,7 +2550,7 @@ exit 0
             ):
                 with self.subTest(mode=mode, order=order):
                     self.write_checksums(directory, order=order)
-                    result = self.run_script("verify-release-artifacts.sh", *arguments)
+                    result = self.run_script("verify-release-artifacts.sh", *arguments, env=env)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_fields_split_across_two_items_are_rejected(self):
@@ -2634,6 +2653,7 @@ exit 0
             lines[0] = "0" * 64 + "  " + name
             checksums.write_text("\n".join(lines) + "\n")
 
+        env = self.stub_signature_verifier()
         for label, mutate, reason in (
             ("missing appcast", without("appcast.xml"), "missing an entry for: appcast.xml"),
             ("missing dmg", without(self.dmg_name), "missing an entry for: " + self.dmg_name),
@@ -2641,10 +2661,10 @@ exit 0
             ("wrong digest", wrong_digest, "Checksums do not match the artifacts"),
         ):
             with self.subTest(case=label):
-                self.assert_verification_fails_in_modes(mutate, reason, ("local",))
+                self.assert_verification_fails_in_modes(mutate, reason, ("local",), env=env)
         with self.subTest(case="missing appcast"):
             self.assert_verification_fails_in_modes(
-                without("appcast.xml"), "missing an entry for: appcast.xml", ("downloaded",)
+                without("appcast.xml"), "missing an entry for: appcast.xml", ("downloaded",), env=env
             )
 
     def test_checksum_entries_are_validated_before_shasum_runs(self):
@@ -2729,6 +2749,7 @@ exit 0
         finally:
             write_executable(self.tools / "sign_update", original_sign_update)
 
+        self.stub_signature_verifier()
         fake_bin = self.root / "fake-shasum-bin"
         fake_bin.mkdir()
         write_executable(
@@ -2737,7 +2758,7 @@ exit 0
         )
         self.assert_verification_fails_in_modes(
             None, "Checksums do not match", ("downloaded",),
-            hidden=marker, env=env_with_path(fake_bin),
+            hidden=marker, env=env_with_path(fake_bin, self.root / "fake-swift-bin"),
         )
 
     def test_malformed_signature_fails_before_invoking_external_verifier(self):
@@ -3526,5 +3547,245 @@ sys.exit(result.returncode)
         self.assertFalse((self.state / "signal.marker").exists())
 
 
+_WORKER_SETUP_CLASSES = {}
+
+
+def _teardown_worker_class(cls):
+    try:
+        cls.tearDownClass()
+    finally:
+        cls.doClassCleanups()
+
+
+def _ensure_worker_class_setup(cls):
+    cached = _WORKER_SETUP_CLASSES.get(cls)
+    if cached is not None:
+        return cached
+    try:
+        cls.setUpClass()
+    except unittest.SkipTest as error:
+        cls.doClassCleanups()
+        cached = ("skip", str(error))
+    except BaseException:
+        import traceback
+        cls.doClassCleanups()
+        cached = ("error", traceback.format_exc())
+    else:
+        atexit.register(_teardown_worker_class, cls)
+        cached = ("ok", None)
+    _WORKER_SETUP_CLASSES[cls] = cached
+    return cached
+
+
+class _SubTestProxy:
+    def __init__(self, description):
+        self._description = description
+
+    def __str__(self):
+        return self._description
+
+    def shortDescription(self):
+        return None
+
+
+class _CapturedTestResult(unittest.TestResult):
+    def __init__(self, *, buffer=False, tb_locals=False):
+        super().__init__()
+        self.buffer = buffer
+        self.tb_locals = tb_locals
+        self.events = []
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self.events.append(("success", None, None))
+
+    def addFailure(self, test, err):
+        self.events.append(("failure", None, self._exc_info_to_string(err, test)))
+        super().addFailure(test, err)
+
+    def addError(self, test, err):
+        self.events.append(("error", None, self._exc_info_to_string(err, test)))
+        super().addError(test, err)
+
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        self.events.append(("skip", reason, None))
+
+    def addExpectedFailure(self, test, err):
+        self.events.append(("expected_failure", None, self._exc_info_to_string(err, test)))
+        super().addExpectedFailure(test, err)
+
+    def addUnexpectedSuccess(self, test):
+        super().addUnexpectedSuccess(test)
+        self.events.append(("unexpected_success", None, None))
+
+    def addSubTest(self, test, subtest, err):
+        if err is not None:
+            kind = "failure" if issubclass(err[0], test.failureException) else "error"
+            self.events.append((
+                f"subtest_{kind}",
+                str(subtest),
+                self._exc_info_to_string(err, test),
+            ))
+        super().addSubTest(test, subtest, err)
+
+
+def _run_test_in_worker(test_id, *, buffer=False, tb_locals=False, failfast=False):
+    cls_name, method_name = test_id.split(".", 1)
+    cls = globals()[cls_name]
+    case = cls(method_name)
+    started = time.perf_counter()
+    status, detail = _ensure_worker_class_setup(cls)
+    result = _CapturedTestResult(buffer=buffer, tb_locals=tb_locals)
+    result.failfast = failfast
+    if status == "skip":
+        result.startTest(case)
+        result.addSkip(case, detail)
+        result.stopTest(case)
+    elif status == "error":
+        result.startTest(case)
+        result.events.append(("error", None, detail))
+        result.stopTest(case)
+    else:
+        case.run(result)
+    return test_id, time.perf_counter() - started, result.events
+
+
+def _iter_tests(suite):
+    for item in suite:
+        if isinstance(item, unittest.BaseTestSuite):
+            yield from _iter_tests(item)
+        else:
+            yield item
+
+
+def _replay_test_result(result, case, elapsed, events):
+    result.startTest(case)
+    for kind, detail, tb_text in events:
+        if kind == "success":
+            result.addSuccess(case)
+        elif kind == "skip":
+            result.addSkip(case, detail)
+        elif kind == "unexpected_success":
+            result.addUnexpectedSuccess(case)
+        elif kind == "expected_failure":
+            result.expectedFailures.append((case, tb_text))
+            if result.showAll:
+                result.stream.writeln("expected failure")
+            elif result.dots:
+                result.stream.write("x")
+                result.stream.flush()
+        elif kind in ("failure", "subtest_failure"):
+            target = case if kind == "failure" else _SubTestProxy(detail)
+            result.failures.append((target, tb_text))
+            if result.showAll:
+                result.stream.writeln("FAIL")
+            elif result.dots:
+                result.stream.write("F")
+                result.stream.flush()
+        elif kind in ("error", "subtest_error"):
+            target = case if kind == "error" else _SubTestProxy(detail)
+            result.errors.append((target, tb_text))
+            if result.showAll:
+                result.stream.writeln("ERROR")
+            elif result.dots:
+                result.stream.write("E")
+                result.stream.flush()
+    if hasattr(result, "collectedDurations"):
+        result.collectedDurations.append((str(case), elapsed))
+    result.stopTest(case)
+
+
+class _ParallelSuite:
+    def __init__(self, work_items, *, workers, buffer, tb_locals, failfast):
+        self._work_items = work_items
+        self._workers = workers
+        self._buffer = buffer
+        self._tb_locals = tb_locals
+        self._failfast = failfast
+
+    def __call__(self, result):
+        context = multiprocessing.get_context("spawn")
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=min(self._workers, len(self._work_items)),
+            mp_context=context,
+        ) as executor:
+            futures = {
+                executor.submit(
+                    _run_test_in_worker,
+                    test_id,
+                    buffer=self._buffer,
+                    tb_locals=self._tb_locals,
+                    failfast=self._failfast,
+                ): case
+                for test_id, case in self._work_items
+            }
+            try:
+                for future in concurrent.futures.as_completed(futures):
+                    case = futures[future]
+                    _, elapsed, events = future.result()
+                    _replay_test_result(result, case, elapsed, events)
+                    if self._failfast and any(
+                        kind in ("failure", "error", "subtest_failure", "subtest_error")
+                        for kind, _, _ in events
+                    ):
+                        result.shouldStop = True
+                    if result.shouldStop:
+                        for pending in futures:
+                            pending.cancel()
+                        break
+            except BaseException:
+                for pending in futures:
+                    pending.cancel()
+                raise
+
+
+class _ParallelTextTestRunner(unittest.TextTestRunner):
+    workers = 1
+
+    def run(self, test):
+        tests = list(_iter_tests(test))
+        runnable = (
+            self.workers > 1
+            and len(tests) > 1
+            and all(
+                isinstance(case, unittest.TestCase)
+                and type(case).__name__ in globals()
+                for case in tests
+            )
+        )
+        if not runnable:
+            return super().run(test)
+
+        # Schedule SmokeTestScriptTests first so the 5s timeout test never lands in the tail.
+        work_items = sorted(
+            ((f"{type(case).__name__}.{case._testMethodName}", case) for case in tests),
+            key=lambda item: 0 if type(item[1]) is SmokeTestScriptTests else 1,
+        )
+        return super().run(_ParallelSuite(
+            work_items,
+            workers=self.workers,
+            buffer=self.buffer,
+            tb_locals=self.tb_locals,
+            failfast=self.failfast,
+        ))
+
+
+def _resolve_worker_count():
+    raw = os.environ.get("KONTEXT_TEST_WORKERS", "").strip()
+    if not raw:
+        return min(4, os.cpu_count() or 1)
+    try:
+        value = int(raw)
+    except ValueError:
+        raise SystemExit(f"KONTEXT_TEST_WORKERS must be a positive integer, got: {raw!r}")
+    if value < 1:
+        raise SystemExit(f"KONTEXT_TEST_WORKERS must be a positive integer, got: {raw!r}")
+    return value
+
+
 if __name__ == "__main__":
-    unittest.main()
+    class _ConfiguredRunner(_ParallelTextTestRunner):
+        workers = _resolve_worker_count()
+
+    unittest.main(testRunner=_ConfiguredRunner)
