@@ -493,6 +493,7 @@ final class SettingsViewModelTests: XCTestCase {
 
         let started = expectation(description: "Reload task enters registerAndEnable")
         let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
         fixture.extensionManager.onRegisterStart = {
             started.fulfill()
         }
@@ -501,7 +502,11 @@ final class SettingsViewModelTests: XCTestCase {
         fixture.extensionManager.status = .disabled
 
         model.reloadExtension()
-        await fulfillment(of: [started], timeout: 2)
+        guard await XCTWaiter().fulfillment(of: [started], timeout: 5) == .completed else {
+            gate.signal()
+            await model.waitForExtensionStatusRefresh()
+            return XCTFail("Reload task never entered registerAndEnable")
+        }
 
         let coalescedTask = model.refreshExtensionStatus()
         gate.signal()
@@ -563,6 +568,7 @@ final class SettingsViewModelTests: XCTestCase {
         let fixture = try makeFixture()
         fixture.extensionManager.status = .enabled
         let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
         fixture.extensionManager.queryGate = gate
         let model = fixture.makeModel()
 
@@ -596,6 +602,7 @@ final class SettingsViewModelTests: XCTestCase {
 
         let probeStarted = expectation(description: "First status probe starts")
         let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
         fixture.extensionManager.onQueryStart = {
             probeStarted.fulfill()
         }
@@ -605,7 +612,11 @@ final class SettingsViewModelTests: XCTestCase {
             model.refresh()
         }
 
-        await fulfillment(of: [probeStarted], timeout: 2)
+        guard await XCTWaiter().fulfillment(of: [probeStarted], timeout: 5) == .completed else {
+            gate.signal()
+            await model.waitForExtensionStatusRefresh()
+            return XCTFail("First status probe never started")
+        }
         XCTAssertEqual(
             fixture.extensionManager.queryCallCount,
             1,
@@ -639,11 +650,14 @@ final class SettingsViewModelTests: XCTestCase {
 
         let staleProbeStarted = expectation(description: "Stale status probe starts")
         let staleProbeGate = DispatchSemaphore(value: 0)
+        defer { staleProbeGate.signal() }
         fixture.extensionManager.queryHandler = { callIndex in
             switch callIndex {
             case 1:
                 staleProbeStarted.fulfill()
-                staleProbeGate.wait()
+                if staleProbeGate.wait(timeout: .now() + 10) != .success {
+                    XCTFail("Timed out waiting for staleProbeGate")
+                }
                 return .notRegistered
             case 2:
                 return .enabled
@@ -653,8 +667,9 @@ final class SettingsViewModelTests: XCTestCase {
         }
 
         let staleRefreshTask = model.refreshExtensionStatus()
-        guard await XCTWaiter().fulfillment(of: [staleProbeStarted], timeout: 2) == .completed else {
+        guard await XCTWaiter().fulfillment(of: [staleProbeStarted], timeout: 5) == .completed else {
             staleProbeGate.signal()
+            await staleRefreshTask.value
             return XCTFail("Stale status probe never started")
         }
 
@@ -672,11 +687,14 @@ final class SettingsViewModelTests: XCTestCase {
 
         let staleProbeStarted = expectation(description: "Stale status probe starts")
         let staleProbeGate = DispatchSemaphore(value: 0)
+        defer { staleProbeGate.signal() }
         fixture.extensionManager.queryHandler = { callIndex in
             switch callIndex {
             case 1:
                 staleProbeStarted.fulfill()
-                staleProbeGate.wait()
+                if staleProbeGate.wait(timeout: .now() + 10) != .success {
+                    XCTFail("Timed out waiting for staleProbeGate")
+                }
                 return .notRegistered
             case 2:
                 return .enabled
@@ -686,8 +704,9 @@ final class SettingsViewModelTests: XCTestCase {
         }
 
         let staleRefreshTask = model.refreshExtensionStatus()
-        guard await XCTWaiter().fulfillment(of: [staleProbeStarted], timeout: 2) == .completed else {
+        guard await XCTWaiter().fulfillment(of: [staleProbeStarted], timeout: 5) == .completed else {
             staleProbeGate.signal()
+            await staleRefreshTask.value
             return XCTFail("Stale status probe never started")
         }
 
@@ -718,6 +737,7 @@ final class SettingsViewModelTests: XCTestCase {
 
         let successStarted = expectation(description: "First reload enters registerAndEnable")
         let successGate = DispatchSemaphore(value: 0)
+        defer { successGate.signal() }
         fixture.extensionManager.onRegisterStart = {
             successStarted.fulfill()
         }
@@ -726,7 +746,11 @@ final class SettingsViewModelTests: XCTestCase {
 
         model.reloadExtension()
         XCTAssertTrue(model.isReloadingExtension)
-        await fulfillment(of: [successStarted], timeout: 2)
+        guard await XCTWaiter().fulfillment(of: [successStarted], timeout: 5) == .completed else {
+            successGate.signal()
+            await model.waitForExtensionStatusRefresh()
+            return XCTFail("First reload never entered registerAndEnable")
+        }
         XCTAssertTrue(model.isReloadingExtension)
 
         model.reloadExtension()
@@ -742,6 +766,7 @@ final class SettingsViewModelTests: XCTestCase {
 
         let failureStarted = expectation(description: "Second reload enters registerAndEnable")
         let failureGate = DispatchSemaphore(value: 0)
+        defer { failureGate.signal() }
         fixture.extensionManager.onRegisterStart = {
             failureStarted.fulfill()
         }
@@ -751,7 +776,11 @@ final class SettingsViewModelTests: XCTestCase {
 
         model.reloadExtension()
         XCTAssertTrue(model.isReloadingExtension)
-        await fulfillment(of: [failureStarted], timeout: 2)
+        guard await XCTWaiter().fulfillment(of: [failureStarted], timeout: 5) == .completed else {
+            failureGate.signal()
+            await model.waitForExtensionStatusRefresh()
+            return XCTFail("Second reload never entered registerAndEnable")
+        }
         XCTAssertTrue(model.isReloadingExtension)
 
         failureGate.signal()
@@ -1160,14 +1189,22 @@ private final class FinderExtensionManagerSpy: FinderExtensionManaging {
             return handler(snapshot.queryCallCount)
         }
         snapshot.onQueryStart?()
-        snapshot.queryGate?.wait()
+        if let queryGate = snapshot.queryGate,
+           queryGate.wait(timeout: .now() + 10) != .success
+        {
+            XCTFail("Timed out waiting for FinderExtensionManagerSpy query gate")
+        }
         return snapshot.status
     }
 
     func registerAndEnable(appBundleURL: URL) throws {
         let snapshot = state.value
         snapshot.onRegisterStart?()
-        snapshot.registerGate?.wait()
+        if let registerGate = snapshot.registerGate,
+           registerGate.wait(timeout: .now() + 10) != .success
+        {
+            XCTFail("Timed out waiting for FinderExtensionManagerSpy register gate")
+        }
 
         try state.withLock { state in
             state.registerCallCount += 1

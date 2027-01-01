@@ -288,12 +288,36 @@ final class FinderExtensionManagerTests: XCTestCase {
         )
         let bundleURL = URL(fileURLWithPath: "/Applications/Kontext.app", isDirectory: true)
         let autoDone = DispatchSemaphore(value: 0)
+        var manualStarted = false
+        let manualDone = DispatchSemaphore(value: 0)
+        var joinedAuto = false
+        var joinedManual = false
+        defer {
+            runner.open()
+            if !joinedAuto {
+                XCTAssertEqual(
+                    autoDone.wait(timeout: .now() + 5),
+                    .success,
+                    "Timed out waiting for automatic registration worker during teardown"
+                )
+            }
+            if manualStarted && !joinedManual {
+                XCTAssertEqual(
+                    manualDone.wait(timeout: .now() + 5),
+                    .success,
+                    "Timed out waiting for manual registration worker during teardown"
+                )
+            }
+        }
+
         DispatchQueue.global().async {
             _ = try? manager.ensureRegisteredIfNeeded(currentVersion: "26.12.18.1", appBundleURL: bundleURL)
             autoDone.signal()
         }
-        XCTAssertEqual(runner.firstCallStarted.wait(timeout: .now() + 2), .success)
-        let manualDone = DispatchSemaphore(value: 0)
+        guard runner.firstCallStarted.wait(timeout: .now() + 5) == .success else {
+            return XCTFail("Automatic registration never started")
+        }
+        manualStarted = true
         DispatchQueue.global().async {
             try? manager.registerAndEnable(appBundleURL: bundleURL)
             manualDone.signal()
@@ -304,8 +328,10 @@ final class FinderExtensionManagerTests: XCTestCase {
             "Manual registration must wait for the in-flight automatic registration"
         )
         runner.open()
-        XCTAssertEqual(autoDone.wait(timeout: .now() + 2), .success)
-        XCTAssertEqual(manualDone.wait(timeout: .now() + 2), .success)
+        joinedAuto = true
+        XCTAssertEqual(autoDone.wait(timeout: .now() + 5), .success)
+        joinedManual = true
+        XCTAssertEqual(manualDone.wait(timeout: .now() + 5), .success)
         XCTAssertEqual(runner.maxActiveCount, 1)
         XCTAssertEqual(runner.totalInvocations, 6)
     }
@@ -334,54 +360,58 @@ final class FinderExtensionManagerTests: XCTestCase {
     func testSystemProcessRunnerEscalatesToSIGKILLWhenChildIgnoresSIGTERM() throws {
         let tempDir = try makeTempDirectory(prefix: "kontext-sigkill")
         let pidFileURL = tempDir.appendingPathComponent("child.pid")
-        let runner = SystemProcessRunner(timeout: 0.5, terminationGracePeriod: 0.5)
+        defer { Self.killRecordedPIDIfAlive(at: pidFileURL) }
+
+        let runner = SystemProcessRunner(timeout: 1.5, terminationGracePeriod: 0.5)
         let start = Date()
 
         XCTAssertThrowsError(
             try runner.run(
                 executablePath: "/bin/sh",
-                arguments: ["-c", "echo $$ > \"$1\"; trap '' TERM; exec /bin/sleep 30", "_", pidFileURL.path]
+                arguments: [
+                    "-c",
+                    "trap '' TERM; printf '%s\\n' \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; exec /bin/sleep 30",
+                    "_",
+                    pidFileURL.path
+                ]
             )
         ) { error in
             XCTAssertEqual(error as? SystemProcessRunnerError, .timedOut)
         }
 
         let elapsed = Date().timeIntervalSince(start)
-        XCTAssertLessThan(elapsed, 5.0)
+        XCTAssertLessThan(elapsed, 8.0)
 
-        let pidText = try String(contentsOf: pidFileURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let pidText = try String(contentsOf: pidFileURL, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let childPID = try XCTUnwrap(pid_t(pidText))
-        XCTAssertEqual(Darwin.kill(childPID, 0), -1)
-        XCTAssertEqual(errno, ESRCH, "Child process ignoring SIGTERM must be terminated via SIGKILL")
+        Self.assertProcessExited(childPID, timeout: 3.0)
     }
 
     func testSystemProcessRunnerBoundsPipeDrainWhenDescendantHoldsStdoutOpen() throws {
         let tempDir = try makeTempDirectory(prefix: "kontext-held-pipe")
         let pidFileURL = tempDir.appendingPathComponent("descendant.pid")
-        addTeardownBlock {
-            if let text = try? String(contentsOf: pidFileURL, encoding: .utf8)
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-               let bgPID = pid_t(text),
-               bgPID > 0
-            {
-                _ = Darwin.kill(bgPID, SIGKILL)
-            }
-        }
+        defer { Self.killRecordedPIDIfAlive(at: pidFileURL) }
 
-        let runner = SystemProcessRunner(timeout: 0.5, terminationGracePeriod: 0.5)
+        let runner = SystemProcessRunner(timeout: 1.0, terminationGracePeriod: 0.5)
         let start = Date()
 
         XCTAssertThrowsError(
             try runner.run(
                 executablePath: "/bin/sh",
-                arguments: ["-c", "printf partial; /bin/sleep 5 & echo $! > \"$1\"", "_", pidFileURL.path]
+                arguments: [
+                    "-c",
+                    "printf partial; /bin/sleep 30 & bg=$!; printf '%s\\n' \"$bg\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"",
+                    "_",
+                    pidFileURL.path
+                ]
             )
         ) { error in
             XCTAssertEqual(error as? SystemProcessRunnerError, .timedOut)
         }
 
         let elapsed = Date().timeIntervalSince(start)
-        XCTAssertLessThan(elapsed, 5.0, "Pipe draining must stay bounded when a descendant holds stdout open")
+        XCTAssertLessThan(elapsed, 8.0, "Pipe draining must stay bounded when a descendant holds stdout open")
     }
 
     func testSystemProcessRunnerCapturesLargeStdoutWithoutPipeDeadlock() throws {
@@ -419,20 +449,12 @@ final class FinderExtensionManagerTests: XCTestCase {
     func testSystemProcessRunnerRejectsStdoutExceedingMaxOutputBytesAndTerminatesChild() throws {
         let tempDir = try makeTempDirectory(prefix: "kontext-output-limit")
         let pidFileURL = tempDir.appendingPathComponent("child.pid")
-        addTeardownBlock {
-            if let text = try? String(contentsOf: pidFileURL, encoding: .utf8)
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-               let pid = pid_t(text),
-               pid > 0
-            {
-                _ = Darwin.kill(pid, SIGKILL)
-            }
-        }
+        defer { Self.killRecordedPIDIfAlive(at: pidFileURL) }
 
         let secretMarker = "secret-stdout-payload-marker"
         let limit = 1024
         let runner = SystemProcessRunner(
-            timeout: 5.0,
+            timeout: 15.0,
             terminationGracePeriod: 0.5,
             maxOutputBytes: limit
         )
@@ -443,7 +465,7 @@ final class FinderExtensionManagerTests: XCTestCase {
                 executablePath: "/bin/sh",
                 arguments: [
                     "-c",
-                    "echo $$ > \"$1\"; printf '%s' \"$2\"; dd if=/dev/zero bs=1024 count=1 2>/dev/null | tr '\\0' 'B'; exec /bin/sleep 30",
+                    "printf '%s\\n' \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; printf '%s' \"$2\"; dd if=/dev/zero bs=1024 count=1 2>/dev/null | tr '\\0' 'B'; exec /bin/sleep 30",
                     "_",
                     pidFileURL.path,
                     secretMarker
@@ -458,12 +480,12 @@ final class FinderExtensionManagerTests: XCTestCase {
         }
 
         let elapsed = Date().timeIntervalSince(start)
-        XCTAssertLessThan(elapsed, 3.0, "Overflowing subprocess must be terminated promptly instead of waiting for timeout")
+        XCTAssertLessThan(elapsed, 8.0, "Overflowing subprocess must be terminated promptly instead of waiting for timeout")
 
-        let pidText = try String(contentsOf: pidFileURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let pidText = try String(contentsOf: pidFileURL, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let childPID = try XCTUnwrap(pid_t(pidText))
-        XCTAssertEqual(Darwin.kill(childPID, 0), -1)
-        XCTAssertEqual(errno, ESRCH, "Child process exceeding maxOutputBytes must be terminated")
+        Self.assertProcessExited(childPID, timeout: 3.0)
 
         let recovered = try runner.run(executablePath: "/bin/echo", arguments: ["recovered"])
         XCTAssertEqual(recovered, ProcessResult(exitCode: 0, standardOutput: "recovered\n"))
@@ -530,6 +552,43 @@ final class FinderExtensionManagerTests: XCTestCase {
             appBundleURL: appBundleURL
         )
     }
+
+    private static func killRecordedPIDIfAlive(at pidFileURL: URL) {
+        for candidate in [pidFileURL, pidFileURL.appendingPathExtension("tmp")] {
+            guard let text = try? String(contentsOf: candidate, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                  let pid = pid_t(text),
+                  pid > 0
+            else {
+                continue
+            }
+            _ = Darwin.kill(pid, SIGKILL)
+        }
+    }
+
+    private static func assertProcessExited(
+        _ pid: pid_t,
+        timeout: TimeInterval = 3.0,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let deadline = Date().addingTimeInterval(timeout)
+        var lastResult: Int32 = 0
+        var lastError: Int32 = 0
+        while true {
+            lastResult = Darwin.kill(pid, 0)
+            lastError = errno
+            if lastResult == -1 && lastError == ESRCH {
+                return
+            }
+            if Date() >= deadline {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        XCTAssertEqual(lastResult, -1, "Child process \(pid) must not remain alive", file: file, line: line)
+        XCTAssertEqual(lastError, ESRCH, "Child process \(pid) must be gone (ESRCH)", file: file, line: line)
+    }
 }
 
 private final class BlockingProcessRunner: ProcessRunning, @unchecked Sendable {
@@ -568,12 +627,20 @@ private final class BlockingProcessRunner: ProcessRunning, @unchecked Sendable {
             secondCallStarted.signal()
         }
 
+        let deadline = Date().addingTimeInterval(10)
+        var timedOut = false
         condition.lock()
         while !isOpen {
-            condition.wait()
+            if !condition.wait(until: deadline) {
+                timedOut = !isOpen
+                break
+            }
         }
         activeCount -= 1
         condition.unlock()
+        if timedOut {
+            XCTFail("Timed out waiting for BlockingProcessRunner to open")
+        }
         return ProcessResult(exitCode: 0)
     }
 

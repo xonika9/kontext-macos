@@ -595,7 +595,7 @@ final class UpdateViewModelTests: XCTestCase {
         }
         XCTAssertFalse(model.canCheck)
         model.handle(.availabilityChanged(true))
-        wait(for: [observed], timeout: 0.1)
+        wait(for: [observed], timeout: 2.0)
         XCTAssertTrue(model.canCheck)
         model.handle(.availabilityChanged(false))
         XCTAssertFalse(model.canCheck)

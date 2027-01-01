@@ -171,7 +171,9 @@ final class TemplateCacheTests: XCTestCase {
                 }
                 if call == 1 {
                     firstLoadEntered.signal()
-                    allowFirstLoadToFinish.wait()
+                    if allowFirstLoadToFinish.wait(timeout: .now() + 10) != .success {
+                        XCTFail("Timed out waiting to release first template load", file: file, line: line)
+                    }
                     return TemplateLoadResult(templates: staleTemplates, isComplete: true)
                 }
                 return TemplateLoadResult(templates: freshTemplates, isComplete: true)
@@ -185,8 +187,24 @@ final class TemplateCacheTests: XCTestCase {
             firstLoadDone.signal()
         }
 
+        var releasedFirstLoad = false
+        var joinedFirstLoad = false
+        defer {
+            if !releasedFirstLoad {
+                allowFirstLoadToFinish.signal()
+            }
+            if !joinedFirstLoad {
+                XCTAssertEqual(
+                    firstLoadDone.wait(timeout: .now() + 5),
+                    .success,
+                    "Timed out waiting for first template load to exit during teardown",
+                    file: file,
+                    line: line
+                )
+            }
+        }
+
         guard firstLoadEntered.wait(timeout: .now() + 5) == .success else {
-            allowFirstLoadToFinish.signal()
             return XCTFail("First load never reached the loader", file: file, line: line)
         }
 
@@ -198,7 +216,9 @@ final class TemplateCacheTests: XCTestCase {
         XCTAssertEqual(freshLoad, freshTemplates, file: file, line: line)
         XCTAssertEqual(loadCount.value, 2, file: file, line: line)
 
+        releasedFirstLoad = true
         allowFirstLoadToFinish.signal()
+        joinedFirstLoad = true
         XCTAssertEqual(firstLoadDone.wait(timeout: .now() + 5), .success, file: file, line: line)
         XCTAssertEqual(staleResult.value, staleTemplates, file: file, line: line)
 
