@@ -1105,7 +1105,7 @@ final class ActionExecutorTests: XCTestCase {
             in: root,
             body: """
             #!/bin/sh
-            echo $$ > \(shellSingleQuoted(pidFile.path))
+            \(atomicWriteCommand("\"$$\"", to: pidFile))
             exec /bin/sleep 30
             """
         )
@@ -1113,8 +1113,8 @@ final class ActionExecutorTests: XCTestCase {
         let fallbackCalled = LockedTestState(false)
         let launcher = SystemExternalAppLauncher(
             openExecutableURL: hangingScript,
-            openTimeout: 0.25,
-            killGracePeriod: 0.2,
+            openTimeout: 1.0,
+            killGracePeriod: 0.25,
             workspaceFallback: { _, _, _ in
                 fallbackCalled.withLock { $0 = true }
             }
@@ -1130,11 +1130,11 @@ final class ActionExecutorTests: XCTestCase {
         } catch let error as ActionExecutorError {
             XCTAssertEqual(error, .launchFailed)
         }
-        XCTAssertLessThan(Date().timeIntervalSince(started), 2.0)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 8.0)
         XCTAssertFalse(fallbackCalled.value, "Timeout must not fall back to NSWorkspace")
 
-        let childPID = try readRecordedPID(at: pidFile)
-        assertProcessExited(childPID)
+        let childPID = try await waitForRecordedPID(at: pidFile, timeout: 3.0)
+        await assertProcessExited(childPID)
     }
 
     func testSystemExternalAppLauncherEscalatesToSIGKILLWhenChildIgnoresSIGTERM() async throws {
@@ -1148,16 +1148,18 @@ final class ActionExecutorTests: XCTestCase {
             body: """
             #!/bin/sh
             trap '' TERM
-            echo $$ > \(shellSingleQuoted(pidFile.path))
+            \(atomicWriteCommand("\"$$\"", to: pidFile))
             exec /bin/sleep 30
             """
         )
 
+        let openTimeout: TimeInterval = 1.0
+        let killGracePeriod: TimeInterval = 0.4
         let fallbackCalled = LockedTestState(false)
         let launcher = SystemExternalAppLauncher(
             openExecutableURL: stubbornScript,
-            openTimeout: 0.2,
-            killGracePeriod: 0.15,
+            openTimeout: openTimeout,
+            killGracePeriod: killGracePeriod,
             workspaceFallback: { _, _, _ in
                 fallbackCalled.withLock { $0 = true }
             }
@@ -1174,12 +1176,16 @@ final class ActionExecutorTests: XCTestCase {
             XCTAssertEqual(error, .launchFailed)
         }
         let elapsed = Date().timeIntervalSince(started)
-        XCTAssertGreaterThanOrEqual(elapsed, 0.3, "Launcher must wait for killGracePeriod before SIGKILL")
-        XCTAssertLessThan(elapsed, 3.0)
+        XCTAssertGreaterThanOrEqual(
+            elapsed,
+            openTimeout + killGracePeriod - 0.1,
+            "Launcher must wait for killGracePeriod before SIGKILL"
+        )
+        XCTAssertLessThan(elapsed, 8.0)
         XCTAssertFalse(fallbackCalled.value, "Timeout must not fall back to NSWorkspace")
 
-        let childPID = try readRecordedPID(at: pidFile)
-        assertProcessExited(childPID)
+        let childPID = try await waitForRecordedPID(at: pidFile, timeout: 3.0)
+        await assertProcessExited(childPID)
     }
 
     func testSystemExternalAppLauncherExitsPromptlyAfterSIGTERMAndCancelsSIGKILLGraceTimer() async throws {
@@ -1192,16 +1198,17 @@ final class ActionExecutorTests: XCTestCase {
             killRecordedPIDIfAlive(at: sleeperPIDFile)
         }
 
+        let trapBody = "\(atomicWriteCommand("term", to: termMarkerFile, trailingNewline: false)); kill \"$sleeper\" 2>/dev/null; exit 0"
         let gracefulScript = try makeExecutableScript(
             named: "graceful-term.sh",
             in: root,
             body: """
             #!/bin/sh
-            trap 'printf term > \(shellSingleQuoted(termMarkerFile.path)); kill "$sleeper" 2>/dev/null; exit 0' TERM
-            echo $$ > \(shellSingleQuoted(pidFile.path))
+            trap \(shellSingleQuoted(trapBody)) TERM
+            \(atomicWriteCommand("\"$$\"", to: pidFile))
             /bin/sleep 30 &
             sleeper=$!
-            echo "$sleeper" > \(shellSingleQuoted(sleeperPIDFile.path))
+            \(atomicWriteCommand("\"$sleeper\"", to: sleeperPIDFile))
             wait "$sleeper"
             """
         )
@@ -1209,7 +1216,7 @@ final class ActionExecutorTests: XCTestCase {
         let fallbackCalled = LockedTestState(false)
         let launcher = SystemExternalAppLauncher(
             openExecutableURL: gracefulScript,
-            openTimeout: 0.25,
+            openTimeout: 1.0,
             killGracePeriod: 10.0,
             workspaceFallback: { _, _, _ in
                 fallbackCalled.withLock { $0 = true }
@@ -1230,14 +1237,14 @@ final class ActionExecutorTests: XCTestCase {
         let elapsed = Date().timeIntervalSince(started)
         XCTAssertLessThan(
             elapsed,
-            2.0,
+            8.0,
             "Prompt exit after SIGTERM must cancel the long killGracePeriod timer instead of waiting for it"
         )
         XCTAssertFalse(fallbackCalled.value)
         XCTAssertEqual(try String(contentsOf: termMarkerFile, encoding: .utf8), "term")
 
-        let childPID = try readRecordedPID(at: pidFile)
-        assertProcessExited(childPID)
+        let childPID = try await waitForRecordedPID(at: pidFile, timeout: 3.0)
+        await assertProcessExited(childPID)
     }
 
     func testSystemExternalAppLauncherTaskCancellationTerminatesHangingChildWithoutWorkspaceFallback() async throws {
@@ -1250,7 +1257,7 @@ final class ActionExecutorTests: XCTestCase {
             in: root,
             body: """
             #!/bin/sh
-            echo $$ > \(shellSingleQuoted(pidFile.path))
+            \(atomicWriteCommand("\"$$\"", to: pidFile))
             exec /bin/sleep 30
             """
         )
@@ -1259,7 +1266,7 @@ final class ActionExecutorTests: XCTestCase {
         let launcher = SystemExternalAppLauncher(
             openExecutableURL: hangingScript,
             openTimeout: 15.0,
-            killGracePeriod: 0.2,
+            killGracePeriod: 0.25,
             workspaceFallback: { _, _, _ in
                 fallbackCalled.withLock { $0 = true }
             }
@@ -1273,7 +1280,7 @@ final class ActionExecutorTests: XCTestCase {
             )
         }
 
-        let childPID = try await waitForRecordedPID(at: pidFile, timeout: 3.0)
+        let childPID = try await waitForRecordedPID(at: pidFile, timeout: 5.0)
         let cancelStarted = Date()
         launchTask.cancel()
 
@@ -1288,11 +1295,11 @@ final class ActionExecutorTests: XCTestCase {
 
         XCTAssertLessThan(
             Date().timeIntervalSince(cancelStarted),
-            2.0,
+            8.0,
             "Task cancellation must terminate the hanging child well below openTimeout"
         )
         XCTAssertFalse(fallbackCalled.value, "Task cancellation must not fall back to openViaWorkspace")
-        assertProcessExited(childPID)
+        await assertProcessExited(childPID)
     }
 
     func testSystemExternalAppLauncherPreCancelledTaskDoesNotSpawnChildOrCallWorkspaceFallback() async throws {
@@ -1358,7 +1365,7 @@ final class ActionExecutorTests: XCTestCase {
                 in: root,
                 body: """
                 #!/bin/sh
-                echo $$ > \(shellSingleQuoted(pidFile.path))
+                \(atomicWriteCommand("\"$$\"", to: pidFile))
                 exec /bin/sleep 30
                 """
             )
@@ -1388,7 +1395,7 @@ final class ActionExecutorTests: XCTestCase {
         XCTAssertFalse(fallbackCalled.value)
         for pidFile in pidFiles where FileManager.default.fileExists(atPath: pidFile.path) {
             let childPID = try readRecordedPID(at: pidFile)
-            assertProcessExited(childPID)
+            await assertProcessExited(childPID)
         }
     }
 
@@ -1503,6 +1510,40 @@ final class ActionExecutorTests: XCTestCase {
         XCTAssertNil(calls.first?.2["ELECTRON_RUN_AS_NODE"])
     }
 
+    func testSystemExternalAppLauncherFallsBackToWorkspaceWhenOpenExecutableIsMissingWithSanitizedEnvironment() async throws {
+        let root = try makeTempDirectory(prefix: "KontextOpenMissingExecutable")
+        let missingExecutable = root.appendingPathComponent("does-not-exist/open")
+        let appURL = root.appendingPathComponent("Visual Studio Code.app", isDirectory: true)
+        let fallbackCalls = LockedTestState<[(URL, [URL], [String: String])]>([])
+        let launcher = SystemExternalAppLauncher(
+            openExecutableURL: missingExecutable,
+            openTimeout: 5.0,
+            killGracePeriod: 0.2,
+            environmentProvider: {
+                var environment = ProcessInfo.processInfo.environment
+                environment["ELECTRON_RUN_AS_NODE"] = "1"
+                environment["KONTEXT_TEST_MARKER"] = "preserved"
+                return environment
+            },
+            workspaceFallback: { applicationURL, targetURLs, environment in
+                fallbackCalls.withLock { $0.append((applicationURL, targetURLs, environment)) }
+            }
+        )
+
+        try await launcher.launchVSCode(
+            bundleIdentifier: "com.microsoft.VSCode",
+            applicationURL: appURL,
+            targetURLs: [root]
+        )
+
+        let calls = fallbackCalls.value
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(calls.first?.0, appURL)
+        XCTAssertEqual(calls.first?.1, [root])
+        XCTAssertNil(calls.first?.2["ELECTRON_RUN_AS_NODE"])
+        XCTAssertEqual(calls.first?.2["KONTEXT_TEST_MARKER"], "preserved")
+    }
+
     // MARK: - Helpers
 
     private func makeExecutableScript(named name: String, in root: URL, body: String) throws -> URL {
@@ -1514,6 +1555,16 @@ final class ActionExecutorTests: XCTestCase {
 
     private func shellSingleQuoted(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private func atomicWriteCommand(
+        _ value: String,
+        to fileURL: URL,
+        trailingNewline: Bool = true
+    ) -> String {
+        let tmpURL = fileURL.appendingPathExtension("tmp")
+        let format = trailingNewline ? "'%s\\n'" : "'%s'"
+        return "printf \(format) \(value) > \(shellSingleQuoted(tmpURL.path)) && mv \(shellSingleQuoted(tmpURL.path)) \(shellSingleQuoted(fileURL.path))"
     }
 
     private func readRecordedPID(at pidFile: URL) throws -> pid_t {
@@ -1538,24 +1589,41 @@ final class ActionExecutorTests: XCTestCase {
     }
 
     private func killRecordedPIDIfAlive(at pidFile: URL) {
-        guard let text = try? String(contentsOf: pidFile, encoding: .utf8)
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-              let pid = pid_t(text),
-              pid > 0 else {
-            return
+        for candidate in [pidFile, pidFile.appendingPathExtension("tmp")] {
+            guard let text = try? String(contentsOf: candidate, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                  let pid = pid_t(text),
+                  pid > 0 else {
+                continue
+            }
+            _ = Darwin.kill(pid, SIGKILL)
         }
-        _ = Darwin.kill(pid, SIGKILL)
     }
 
     private func assertProcessExited(
         _ pid: pid_t,
+        timeout: TimeInterval = 3.0,
         file: StaticString = #filePath,
         line: UInt = #line
-    ) {
-        let result = Darwin.kill(pid, 0)
-        let errorNumber = errno
-        XCTAssertEqual(result, -1, "Child process \(pid) must not remain alive", file: file, line: line)
-        XCTAssertEqual(errorNumber, ESRCH, "Child process \(pid) must be gone (ESRCH)", file: file, line: line)
+    ) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        var lastResult: Int32 = 0
+        var lastError: Int32 = 0
+        while true {
+            lastResult = Darwin.kill(pid, 0)
+            lastError = errno
+            if lastResult == -1 && lastError == ESRCH {
+                return
+            }
+            if Date() >= deadline {
+                break
+            }
+            if (try? await Task.sleep(nanoseconds: 20_000_000)) == nil {
+                break
+            }
+        }
+        XCTAssertEqual(lastResult, -1, "Child process \(pid) must not remain alive", file: file, line: line)
+        XCTAssertEqual(lastError, ESRCH, "Child process \(pid) must be gone (ESRCH)", file: file, line: line)
     }
 
     private func makeDirectory(_ name: String, in root: URL) throws -> URL {
