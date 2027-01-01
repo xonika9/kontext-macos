@@ -384,37 +384,47 @@ extract_release_notes() {
       }
       return 1
     }
-    function strip_comments(line,    visible, close_idx, open_idx) {
+    function html_comment_block_start(s,    i, n, spaces) {
+      n = length(s)
+      i = 1
+      spaces = 0
+      while (i <= n && substr(s, i, 1) == " ") {
+        spaces++
+        i++
+      }
+      if (spaces > 3) return 0
+      if (substr(s, i, 4) == "<!--") return i
+      return 0
+    }
+    function strip_inline_comments(line,    visible, open_idx, rest, close_idx) {
       visible = ""
       while (length(line) > 0) {
-        if (in_comment) {
-          close_idx = index(line, "-->")
-          if (close_idx == 0) {
-            line = ""
-          } else {
-            line = substr(line, close_idx + 3)
-            in_comment = 0
-          }
-        } else {
-          open_idx = index(line, "<!--")
-          if (open_idx == 0) {
-            visible = visible line
-            line = ""
-          } else {
-            visible = visible substr(line, 1, open_idx - 1)
-            line = substr(line, open_idx + 4)
-            in_comment = 1
-          }
+        open_idx = index(line, "<!--")
+        if (open_idx == 0) {
+          visible = visible line
+          break
         }
+        rest = substr(line, open_idx + 4)
+        close_idx = index(rest, "-->")
+        if (close_idx == 0) {
+          visible = visible line
+          break
+        }
+        visible = visible substr(line, 1, open_idx - 1)
+        line = substr(rest, close_idx + 3)
       }
       return visible
+    }
+    function is_visible_substantive(visible) {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", visible)
+      return (visible != "" && visible !~ /^###+([[:space:]]|$)/)
     }
     BEGIN {
       prefix = "## " version
       in_fence = 0
       fence_char = ""
       fence_len = 0
-      in_comment = 0
+      in_block_comment = 0
     }
     {
       lines[NR] = $0
@@ -427,15 +437,28 @@ extract_release_notes() {
           fence_char = ""
           fence_len = 0
         }
-      } else if (in_comment) {
-        visible = strip_comments($0)
-        gsub(/^[[:space:]]+|[[:space:]]+$/, "", visible)
-        if (visible != "" && visible !~ /^###+([[:space:]]|$)/) {
-          is_substantive[NR] = 1
+      } else if (in_block_comment) {
+        close_idx = index($0, "-->")
+        if (close_idx > 0) {
+          in_block_comment = 0
+          visible = strip_inline_comments(substr($0, close_idx + 3))
+          if (is_visible_substantive(visible)) {
+            is_substantive[NR] = 1
+          }
         }
       } else if (try_open_fence($0)) {
         in_fence = 1
         is_substantive[NR] = 1
+      } else if ((comment_start = html_comment_block_start($0)) > 0) {
+        close_idx = index(substr($0, comment_start + 2), "-->")
+        if (close_idx == 0) {
+          in_block_comment = 1
+        } else {
+          visible = strip_inline_comments(substr($0, comment_start + 2 + close_idx + 2))
+          if (is_visible_substantive(visible)) {
+            is_substantive[NR] = 1
+          }
+        }
       } else {
         if ($0 ~ /^## /) {
           is_h2[NR] = 1
@@ -445,9 +468,8 @@ extract_release_notes() {
             if (count == 1) start = NR
           }
         }
-        visible = strip_comments($0)
-        gsub(/^[[:space:]]+|[[:space:]]+$/, "", visible)
-        if (visible != "" && visible !~ /^###+([[:space:]]|$)/) {
+        visible = strip_inline_comments($0)
+        if (is_visible_substantive(visible)) {
           is_substantive[NR] = 1
         }
       }

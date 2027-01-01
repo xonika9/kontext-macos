@@ -1374,6 +1374,39 @@ print -r -- fixture-disk-image > "$dmg_path"
         self.assertEqual(result.stdout, "")
         self.assertIn("duplicate sections", result.stderr)
 
+        # Inline `<!--` mentions (before and inside the target section) must not open
+        # a block-level comment, suppress subsequent headings, or drop substantive bullets.
+        inline_opener_body = "\n- Documented `<!--` opener handling."
+        (self.root / "CHANGELOG.md").write_text(
+            "## Unreleased\n\n"
+            "- Documented `<!--` opener before the target section.\n\n"
+            f"## 26.11.22.1 — 2026-11-22\n{inline_opener_body}\n\n"
+            "## 26.11.21.1 — 2026-11-21\n\n- Older note.\n"
+        )
+        result = run_extract()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, inline_opener_body + "\n")
+        self.assertNotIn("Older note.", result.stdout)
+        self.assertNotIn("before the target section", result.stdout)
+
+        # Only 0-3 leading spaces open a CommonMark HTML comment block; 4 spaces do not.
+        indented_comment_body = "\n    <!-- indented code block, not a comment block"
+        (self.root / "CHANGELOG.md").write_text(
+            "## Unreleased\n\n"
+            "    <!-- indented opener in earlier section\n\n"
+            "   <!--\n"
+            "## 26.11.22.1 — 2026-11-22\n"
+            "- Suppressed by 3-space HTML comment block.\n"
+            "-->\n\n"
+            f"## 26.11.22.1 — 2026-11-22\n{indented_comment_body}\n\n"
+            "## 26.11.21.1 — 2026-11-21\n\n- Older note.\n"
+        )
+        result = run_extract()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, indented_comment_body + "\n")
+        self.assertNotIn("Older note.", result.stdout)
+        self.assertNotIn("Suppressed", result.stdout)
+
     def test_build_release_artifacts_rejects_bad_changelog_before_touching_artifacts(self):
         self.git("init", "-q")
         write_executable(self.tools / "generate_appcast", '''#!/bin/zsh
