@@ -549,6 +549,289 @@ final class ActionExecutorTests: XCTestCase {
         )
     }
 
+    func testCreateFileFallsBackToExclusiveOpenForBuiltInTemplateWhenRenameAndLinkReturnENOTSUP() throws {
+        let root = try makeTempDirectory()
+        let destination = try makeDirectory("Destination", in: root)
+        let preExisting = destination.appendingPathComponent("Untitled.md")
+        try Data("pre-existing".utf8).write(to: preExisting)
+
+        let renameCalls = LockedTestState(0)
+        let linkCalls = LockedTestState(0)
+        let collider = ForcedCollisionInjector(maxCollisions: 1)
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(
+            revealer: revealer,
+            root: root,
+            beforeCreateCandidate: { candidate in
+                collider.maybeCollide(at: candidate)
+            },
+            exclusivePublisher: ActionExecutor.ExclusiveFilePublisher(
+                renameExclusive: { _, _, _ in
+                    renameCalls.withLock { $0 += 1 }
+                    return ENOTSUP
+                },
+                link: { _, _, _ in
+                    linkCalls.withLock { $0 += 1 }
+                    return ENOTSUP
+                }
+            )
+        )
+
+        let created = try executor.createFile(destination: destination, templateID: "md")
+
+        XCTAssertEqual(renameCalls.value, 1)
+        XCTAssertEqual(linkCalls.value, 1)
+        XCTAssertEqual(collider.collisionCount, 1)
+        XCTAssertEqual(created.lastPathComponent, "Untitled 3.md")
+        XCTAssertEqual(try Data(contentsOf: created), Data())
+        XCTAssertEqual(try posixPermissions(at: created), 0o644)
+        XCTAssertEqual(try Data(contentsOf: preExisting), Data("pre-existing".utf8))
+        XCTAssertEqual(
+            try Data(contentsOf: destination.appendingPathComponent("Untitled 2.md")),
+            Data("concurrent creator".utf8)
+        )
+        XCTAssertEqual(
+            Set(try FileManager.default.contentsOfDirectory(atPath: destination.path)),
+            ["Untitled.md", "Untitled 2.md", "Untitled 3.md"]
+        )
+        XCTAssertEqual(revealer.revealedBatches, [[created]])
+    }
+
+    func testCreateFileFallsBackToExclusiveOpenForCustomTemplateCopiesExactBytesAndCleansStagingTemp() throws {
+        let root = try makeTempDirectory()
+        let destination = try makeDirectory("Destination", in: root)
+        let templatesDirectory = try makeDirectory("Templates", in: root)
+        let templateURL = templatesDirectory.appendingPathComponent("Payload.bin")
+        let bytes = (0..<(150 * 1024)).map { UInt8(($0 &* 31 &+ 17) & 0xFF) }
+        let templateContent = Data(bytes)
+        try templateContent.write(to: templateURL)
+
+        let renameCalls = LockedTestState(0)
+        let linkCalls = LockedTestState(0)
+        let collider = ForcedCollisionInjector(maxCollisions: 1)
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(
+            revealer: revealer,
+            root: root,
+            templatesDirectory: templatesDirectory,
+            beforeCreateCandidate: { candidate in
+                collider.maybeCollide(at: candidate)
+            },
+            exclusivePublisher: ActionExecutor.ExclusiveFilePublisher(
+                renameExclusive: { _, _, _ in
+                    renameCalls.withLock { $0 += 1 }
+                    return ENOTSUP
+                },
+                link: { _, _, _ in
+                    linkCalls.withLock { $0 += 1 }
+                    return ENOTSUP
+                }
+            )
+        )
+
+        let created = try executor.createFile(destination: destination, templateID: "custom:Payload.bin")
+
+        XCTAssertEqual(renameCalls.value, 1)
+        XCTAssertEqual(linkCalls.value, 1)
+        XCTAssertEqual(collider.collisionCount, 1)
+        XCTAssertEqual(created.lastPathComponent, "Payload 2.bin")
+        XCTAssertEqual(try Data(contentsOf: created), templateContent)
+        XCTAssertEqual(try posixPermissions(at: created), 0o644)
+        XCTAssertEqual(
+            try Data(contentsOf: destination.appendingPathComponent("Payload.bin")),
+            Data("concurrent creator".utf8)
+        )
+        XCTAssertEqual(
+            Set(try FileManager.default.contentsOfDirectory(atPath: destination.path)),
+            ["Payload.bin", "Payload 2.bin"]
+        )
+        XCTAssertEqual(revealer.revealedBatches, [[created]])
+    }
+
+    func testCreateFileFallbackCleansUpPartialFileOnWriteFailure() throws {
+        let root = try makeTempDirectory()
+        let destination = try makeDirectory("Destination", in: root)
+        let preExisting = destination.appendingPathComponent("Report.bin")
+        try Data("pre-existing".utf8).write(to: preExisting)
+
+        let templatesDirectory = try makeDirectory("Templates", in: root)
+        let templateURL = templatesDirectory.appendingPathComponent("Report.bin")
+        let templateContent = Data(repeating: 0xAB, count: 128 * 1024)
+        try templateContent.write(to: templateURL)
+
+        let fallbackStarted = LockedTestState(false)
+        let fallbackWrites = LockedTestState(0)
+        let sawPartialOnDisk = LockedTestState(false)
+        let expectedPartial = destination.appendingPathComponent("Report 2.bin")
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(
+            revealer: revealer,
+            root: root,
+            templatesDirectory: templatesDirectory,
+            writeChunk: { fd, buffer, count in
+                if fallbackStarted.value {
+                    let callNumber = fallbackWrites.withLock { count -> Int in
+                        count += 1
+                        return count
+                    }
+                    if callNumber == 2 {
+                        if FileManager.default.fileExists(atPath: expectedPartial.path) {
+                            sawPartialOnDisk.withLock { $0 = true }
+                        }
+                        errno = ENOSPC
+                        return -1
+                    }
+                }
+                return Darwin.write(fd, buffer, count)
+            },
+            exclusivePublisher: ActionExecutor.ExclusiveFilePublisher(
+                renameExclusive: { _, _, _ in ENOTSUP },
+                link: { _, _, _ in
+                    fallbackStarted.withLock { $0 = true }
+                    return ENOTSUP
+                }
+            )
+        )
+
+        XCTAssertThrowsError(
+            try executor.createFile(destination: destination, templateID: "custom:Report.bin"),
+            "Expected creationFailed on fallback write error"
+        ) { error in
+            XCTAssertEqual(error as? ActionExecutorError, .creationFailed)
+        }
+
+        XCTAssertTrue(sawPartialOnDisk.value, "Test must exercise cleanup after a partial destination file exists")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: expectedPartial.path))
+        XCTAssertEqual(try Data(contentsOf: preExisting), Data("pre-existing".utf8))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.path), ["Report.bin"])
+        XCTAssertTrue(revealer.revealedBatches.isEmpty)
+    }
+
+    func testCreateFileFallbackCleansUpPartialFileOnTaskCancellation() async throws {
+        let root = try makeTempDirectory()
+        let destination = try makeDirectory("Destination", in: root)
+        let preExisting = destination.appendingPathComponent("Notes.bin")
+        try Data("pre-existing".utf8).write(to: preExisting)
+
+        let templatesDirectory = try makeDirectory("Templates", in: root)
+        let templateURL = templatesDirectory.appendingPathComponent("Notes.bin")
+        let templateContent = Data(repeating: 0xCD, count: 128 * 1024)
+        try templateContent.write(to: templateURL)
+
+        let fallbackStarted = LockedTestState(false)
+        let fallbackWrites = LockedTestState(0)
+        let sawPartialOnDisk = LockedTestState(false)
+        let expectedPartial = destination.appendingPathComponent("Notes 2.bin")
+        let revealer = FakeFileRevealer()
+        let executor = makeExecutor(
+            revealer: revealer,
+            root: root,
+            templatesDirectory: templatesDirectory,
+            writeChunk: { fd, buffer, count in
+                let written = Darwin.write(fd, buffer, count)
+                if fallbackStarted.value {
+                    let callNumber = fallbackWrites.withLock { count -> Int in
+                        count += 1
+                        return count
+                    }
+                    if callNumber == 1 {
+                        if FileManager.default.fileExists(atPath: expectedPartial.path) {
+                            sawPartialOnDisk.withLock { $0 = true }
+                        }
+                        withUnsafeCurrentTask { $0?.cancel() }
+                    }
+                }
+                return written
+            },
+            exclusivePublisher: ActionExecutor.ExclusiveFilePublisher(
+                renameExclusive: { _, _, _ in ENOTSUP },
+                link: { _, _, _ in
+                    fallbackStarted.withLock { $0 = true }
+                    return ENOTSUP
+                }
+            )
+        )
+
+        let task = Task {
+            try executor.createFile(destination: destination, templateID: "custom:Notes.bin")
+        }
+
+        do {
+            _ = try await task.value
+            XCTFail("Expected creationFailed when task is cancelled during fallback copy")
+        } catch let error as ActionExecutorError {
+            XCTAssertEqual(error, .creationFailed)
+        }
+
+        XCTAssertTrue(sawPartialOnDisk.value, "Test must exercise cleanup after a partial destination file exists")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: expectedPartial.path))
+        XCTAssertEqual(try Data(contentsOf: preExisting), Data("pre-existing".utf8))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.path), ["Notes.bin"])
+        XCTAssertTrue(revealer.revealedBatches.isEmpty)
+    }
+
+    func testCreateFileDoesNotFallBackToExclusiveOpenOnNonENOTSUPErrors() throws {
+        let root = try makeTempDirectory()
+
+        let renameDeniedDir = try makeDirectory("RenameDenied", in: root)
+        let linkCallsOnRenameDenied = LockedTestState(0)
+        let renameDeniedExecutor = makeExecutor(
+            root: root,
+            exclusivePublisher: ActionExecutor.ExclusiveFilePublisher(
+                renameExclusive: { _, _, _ in EACCES },
+                link: { _, _, _ in
+                    linkCallsOnRenameDenied.withLock { $0 += 1 }
+                    return ENOTSUP
+                }
+            )
+        )
+        XCTAssertThrowsError(
+            try renameDeniedExecutor.createFile(destination: renameDeniedDir, templateID: "txt")
+        ) { error in
+            XCTAssertEqual(error as? ActionExecutorError, .creationFailed)
+        }
+        XCTAssertEqual(linkCallsOnRenameDenied.value, 0)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: renameDeniedDir.path).isEmpty)
+
+        let linkDeniedDir = try makeDirectory("LinkDenied", in: root)
+        let linkDeniedExecutor = makeExecutor(
+            root: root,
+            exclusivePublisher: ActionExecutor.ExclusiveFilePublisher(
+                renameExclusive: { _, _, _ in ENOTSUP },
+                link: { _, _, _ in EACCES }
+            )
+        )
+        XCTAssertThrowsError(
+            try linkDeniedExecutor.createFile(destination: linkDeniedDir, templateID: "txt")
+        ) { error in
+            XCTAssertEqual(error as? ActionExecutorError, .creationFailed)
+        }
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: linkDeniedDir.path).isEmpty)
+
+        let linkFallbackDir = try makeDirectory("LinkFallback", in: root)
+        let linkCalls = LockedTestState(0)
+        let linkFallbackExecutor = makeExecutor(
+            root: root,
+            exclusivePublisher: ActionExecutor.ExclusiveFilePublisher(
+                renameExclusive: { _, _, _ in ENOTSUP },
+                link: { directoryFD, fromPath, toPath in
+                    linkCalls.withLock { $0 += 1 }
+                    return ActionExecutor.ExclusiveFilePublisher.system.link(directoryFD, fromPath, toPath)
+                }
+            )
+        )
+        let createdViaLink = try linkFallbackExecutor.createFile(
+            destination: linkFallbackDir,
+            templateID: "txt"
+        )
+        XCTAssertEqual(linkCalls.value, 1)
+        XCTAssertEqual(createdViaLink.lastPathComponent, "Untitled.txt")
+        XCTAssertEqual(
+            try FileManager.default.contentsOfDirectory(atPath: linkFallbackDir.path),
+            ["Untitled.txt"]
+        )
+    }
+
     // MARK: - execute IPC boundaries
 
     func testExecuteIgnoresCopyPathCommand() async throws {
@@ -1214,7 +1497,8 @@ final class ActionExecutorTests: XCTestCase {
         beforeCreateCandidate: @escaping @Sendable (URL) -> Void = { _ in },
         writeChunk: @escaping @Sendable (Int32, UnsafeRawPointer, Int) -> Int = { fd, buffer, count in
             Darwin.write(fd, buffer, count)
-        }
+        },
+        exclusivePublisher: ActionExecutor.ExclusiveFilePublisher = .system
     ) -> ActionExecutor {
         ActionExecutor(
             vsCodeLocator: locator,
@@ -1224,7 +1508,8 @@ final class ActionExecutorTests: XCTestCase {
             templatesDirectoryURL: templatesDirectory
                 ?? root.appendingPathComponent("Templates", isDirectory: true),
             beforeCreateCandidate: beforeCreateCandidate,
-            writeChunk: writeChunk
+            writeChunk: writeChunk,
+            exclusivePublisher: exclusivePublisher
         )
     }
 }

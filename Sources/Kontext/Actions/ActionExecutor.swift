@@ -438,6 +438,28 @@ struct SystemTemplateCatalog: TemplateCatalogProviding, @unchecked Sendable {
 }
 
 final class ActionExecutor: @unchecked Sendable {
+    struct ExclusiveFilePublisher: Sendable {
+        /// Returns `0` on success or a POSIX `errno` code on failure.
+        let renameExclusive: @Sendable (Int32, UnsafePointer<CChar>, UnsafePointer<CChar>) -> Int32
+        /// Returns `0` on success or a POSIX `errno` code on failure.
+        let link: @Sendable (Int32, UnsafePointer<CChar>, UnsafePointer<CChar>) -> Int32
+
+        static let system = ExclusiveFilePublisher(
+            renameExclusive: { directoryFD, fromPath, toPath in
+                Darwin.renameatx_np(
+                    directoryFD,
+                    fromPath,
+                    directoryFD,
+                    toPath,
+                    UInt32(RENAME_EXCL)
+                ) == 0 ? 0 : errno
+            },
+            link: { directoryFD, fromPath, toPath in
+                Darwin.linkat(directoryFD, fromPath, directoryFD, toPath, 0) == 0 ? 0 : errno
+            }
+        )
+    }
+
     private let vsCodeLocator: any VSCodeLocating
     private let launcher: any ExternalAppLaunching
     private let fileRevealer: any FileRevealing
@@ -446,6 +468,7 @@ final class ActionExecutor: @unchecked Sendable {
     private let templatesDirectoryURL: URL
     private let beforeCreateCandidate: @Sendable (URL) -> Void
     private let writeChunk: @Sendable (Int32, UnsafeRawPointer, Int) -> Int
+    private let exclusivePublisher: ExclusiveFilePublisher
 
     init(
         vsCodeLocator: any VSCodeLocating = VSCodeLocator(),
@@ -459,7 +482,8 @@ final class ActionExecutor: @unchecked Sendable {
         beforeCreateCandidate: @escaping @Sendable (URL) -> Void = { _ in },
         writeChunk: @escaping @Sendable (Int32, UnsafeRawPointer, Int) -> Int = { fd, buffer, count in
             Darwin.write(fd, buffer, count)
-        }
+        },
+        exclusivePublisher: ExclusiveFilePublisher = .system
     ) {
         self.vsCodeLocator = vsCodeLocator
         self.launcher = launcher
@@ -469,6 +493,7 @@ final class ActionExecutor: @unchecked Sendable {
         self.templatesDirectoryURL = templatesDirectoryURL
         self.beforeCreateCandidate = beforeCreateCandidate
         self.writeChunk = writeChunk
+        self.exclusivePublisher = exclusivePublisher
     }
 
     func openInVSCode(targets: [URL]) async throws {
@@ -527,6 +552,13 @@ final class ActionExecutor: @unchecked Sendable {
     private enum PublishResult {
         case published
         case alreadyExists
+        case unsupported
+        case failed
+    }
+
+    private enum ExclusiveOpenResult {
+        case opened(Int32)
+        case alreadyExists
         case failed
     }
 
@@ -563,12 +595,14 @@ final class ActionExecutor: @unchecked Sendable {
         )
 
         let tempName = ".kontext-new-\(UUID().uuidString).tmp"
-        let tempFD = Self.openExclusiveFile(in: directoryFD, named: tempName)
-        guard tempFD >= 0 else {
+        guard case .opened(let tempFD) = Self.openExclusiveFile(in: directoryFD, named: tempName) else {
             throw ActionExecutorError.creationFailed
         }
+        var tempCleanedUp = false
         defer {
-            _ = Self.unlinkEntry(at: tempName, in: directoryFD)
+            if !tempCleanedUp {
+                _ = Self.unlinkEntry(at: tempName, in: directoryFD)
+            }
         }
 
         if let sourceFD, !copyBytes(from: sourceFD, to: tempFD) {
@@ -579,7 +613,7 @@ final class ActionExecutor: @unchecked Sendable {
             _ = Darwin.close(tempFD)
             throw ActionExecutorError.creationFailed
         }
-        if Darwin.fchmod(tempFD, mode_t(0o644)) != 0 {
+        if !Self.setStandardFilePermissions(on: tempFD) {
             _ = Darwin.close(tempFD)
             throw ActionExecutorError.creationFailed
         }
@@ -588,6 +622,7 @@ final class ActionExecutor: @unchecked Sendable {
             throw ActionExecutorError.creationFailed
         }
 
+        var useDirectExclusiveFallback = false
         var collisionRetries = 0
         while true {
             if Self.isTaskCancelled {
@@ -606,7 +641,34 @@ final class ActionExecutor: @unchecked Sendable {
             )
             beforeCreateCandidate(candidate)
 
-            switch Self.publishExclusive(in: directoryFD, from: tempName, to: candidateName) {
+            let result: PublishResult
+            if useDirectExclusiveFallback {
+                result = createExclusiveFallback(
+                    in: directoryFD,
+                    named: candidateName,
+                    sourceFD: sourceFD
+                )
+            } else {
+                switch publishExclusive(in: directoryFD, from: tempName, to: candidateName) {
+                case .published:
+                    result = .published
+                case .alreadyExists:
+                    result = .alreadyExists
+                case .unsupported:
+                    useDirectExclusiveFallback = true
+                    _ = Self.unlinkEntry(at: tempName, in: directoryFD)
+                    tempCleanedUp = true
+                    result = createExclusiveFallback(
+                        in: directoryFD,
+                        named: candidateName,
+                        sourceFD: sourceFD
+                    )
+                case .failed:
+                    result = .failed
+                }
+            }
+
+            switch result {
             case .published:
                 return candidate
             case .alreadyExists:
@@ -621,7 +683,7 @@ final class ActionExecutor: @unchecked Sendable {
                     existingNames: existingNames,
                     caseSensitive: caseSensitive
                 )
-            case .failed:
+            case .unsupported, .failed:
                 throw ActionExecutorError.creationFailed
             }
         }
@@ -675,7 +737,7 @@ final class ActionExecutor: @unchecked Sendable {
         }
     }
 
-    private static func openExclusiveFile(in directoryFD: Int32, named name: String) -> Int32 {
+    private static func openExclusiveFile(in directoryFD: Int32, named name: String) -> ExclusiveOpenResult {
         name.withCString { path in
             while true {
                 let descriptor = Darwin.openat(
@@ -685,12 +747,30 @@ final class ActionExecutor: @unchecked Sendable {
                     mode_t(0o644)
                 )
                 if descriptor >= 0 {
-                    return descriptor
+                    return .opened(descriptor)
                 }
-                if errno != EINTR {
-                    return -1
+                let code = errno
+                if code == EINTR {
+                    continue
                 }
+                if code == EEXIST {
+                    return .alreadyExists
+                }
+                return .failed
             }
+        }
+    }
+
+    private static func setStandardFilePermissions(on fd: Int32) -> Bool {
+        while true {
+            if Darwin.fchmod(fd, mode_t(0o644)) == 0 {
+                return true
+            }
+            let code = errno
+            if code == EINTR {
+                continue
+            }
+            return code == ENOTSUP
         }
     }
 
@@ -698,7 +778,7 @@ final class ActionExecutor: @unchecked Sendable {
         withUnsafeCurrentTask { $0?.isCancelled ?? false }
     }
 
-    private static func publishExclusive(
+    private func publishExclusive(
         in directoryFD: Int32,
         from tempName: String,
         to destinationName: String
@@ -706,16 +786,10 @@ final class ActionExecutor: @unchecked Sendable {
         tempName.withCString { fromPath in
             destinationName.withCString { toPath in
                 while true {
-                    if Darwin.renameatx_np(
-                        directoryFD,
-                        fromPath,
-                        directoryFD,
-                        toPath,
-                        UInt32(RENAME_EXCL)
-                    ) == 0 {
+                    let code = exclusivePublisher.renameExclusive(directoryFD, fromPath, toPath)
+                    if code == 0 {
                         return .published
                     }
-                    let code = errno
                     if code == EINTR {
                         continue
                     }
@@ -731,23 +805,104 @@ final class ActionExecutor: @unchecked Sendable {
         }
     }
 
-    private static func linkExclusive(
+    private func linkExclusive(
         in directoryFD: Int32,
         fromPath: UnsafePointer<CChar>,
         toPath: UnsafePointer<CChar>
     ) -> PublishResult {
         while true {
-            if Darwin.linkat(directoryFD, fromPath, directoryFD, toPath, 0) == 0 {
+            let code = exclusivePublisher.link(directoryFD, fromPath, toPath)
+            if code == 0 {
                 return .published
             }
-            let code = errno
             if code == EINTR {
                 continue
             }
             if code == EEXIST {
                 return .alreadyExists
             }
+            if code == ENOTSUP {
+                return .unsupported
+            }
             return .failed
+        }
+    }
+
+    private func createExclusiveFallback(
+        in directoryFD: Int32,
+        named destinationName: String,
+        sourceFD: Int32?
+    ) -> PublishResult {
+        let destinationFD: Int32
+        switch Self.openExclusiveFile(in: directoryFD, named: destinationName) {
+        case .opened(let fd):
+            destinationFD = fd
+        case .alreadyExists:
+            return .alreadyExists
+        case .failed:
+            return .failed
+        }
+
+        var createdStat = stat()
+        let hasCreatedIdentity = Darwin.fstat(destinationFD, &createdStat) == 0
+        var shouldCleanup = true
+        var isClosed = false
+
+        defer {
+            if shouldCleanup && hasCreatedIdentity {
+                // Verify device/inode while destinationFD is still open so we never unlink a foreign file.
+                Self.unlinkIfMatching(
+                    destinationName,
+                    in: directoryFD,
+                    expectedDevice: createdStat.st_dev,
+                    expectedInode: createdStat.st_ino
+                )
+            }
+            if !isClosed {
+                _ = Darwin.close(destinationFD)
+            }
+        }
+
+        if let sourceFD {
+            guard Darwin.lseek(sourceFD, 0, SEEK_SET) == 0 else {
+                return .failed
+            }
+            guard copyBytes(from: sourceFD, to: destinationFD) else {
+                return .failed
+            }
+        }
+
+        if Self.isTaskCancelled {
+            return .failed
+        }
+
+        guard Self.setStandardFilePermissions(on: destinationFD) else {
+            return .failed
+        }
+
+        isClosed = true
+        if Darwin.close(destinationFD) != 0 && errno != EINTR {
+            return .failed
+        }
+
+        shouldCleanup = false
+        return .published
+    }
+
+    private static func unlinkIfMatching(
+        _ name: String,
+        in directoryFD: Int32,
+        expectedDevice: dev_t,
+        expectedInode: ino_t
+    ) {
+        name.withCString { path in
+            var currentStat = stat()
+            guard Darwin.fstatat(directoryFD, path, &currentStat, AT_SYMLINK_NOFOLLOW) == 0,
+                  currentStat.st_dev == expectedDevice,
+                  currentStat.st_ino == expectedInode else {
+                return
+            }
+            _ = Darwin.unlinkat(directoryFD, path, 0)
         }
     }
 
